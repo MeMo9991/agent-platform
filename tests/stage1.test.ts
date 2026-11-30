@@ -5,16 +5,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
 import { createEventIngress } from '../src/event/ingress.js';
-import { normalizedEvent } from '../src/event/model.js';
+import { normalizedSourceEvent } from '../src/event/model.js';
 import { mandate as mandateSchema, taskRecord, type Task } from '../src/agent/task/model.js';
 import { reopenTask, transitionTask } from '../src/agent/task/transition.js';
 import { agentEvent, agentInput, agentUsage, run } from '../src/agent/worker/model.js';
 import { approvalDecision, approvalRequest, humanResponse, routeReviewDecision } from '../src/interaction/model.js';
 import { routeDecision } from '../src/agent/router/model.js';
 import { skillRef } from '../src/skills/model.js';
-import { configuredLocalVerification, platformConfig, selectAgentRunner, selectCodeHost, selectReleasePipeline, selectSource, stage5PreflightRepositories } from '../src/bootstrap/config/config.js';
+import { configuredLocalVerification, platformConfig, selectAgentRunner, selectCodeHost, selectReleasePipeline, selectSource, stage5PreflightRepositories } from '../src/configuration/config.js';
 import { denyUnconfigured, investigationMandate } from '../src/authorization/model.js';
-import { unavailableAgent, unavailableCodeHost, unavailableReleasePipeline } from '../src/bootstrap/config/ports.js';
+import { unavailableAgent, unavailableCodeHost, unavailableReleasePipeline } from '../src/configuration/ports.js';
 import { releaseRequest, releaseSnapshot } from '../src/repository-ci/model.js';
 import { kernelSignal } from '../src/agent/kernel/model.js';
 
@@ -60,11 +60,11 @@ test('event ingress preserves facts, deduplicates by source identity and survive
 });
 
 test('invalid event identity, unsafe attachment and secret metadata are rejected', async () => {
-  assert.equal(normalizedEvent.safeParse({ ...event, externalId: '' }).success, false);
-  assert.equal(normalizedEvent.safeParse({ ...event, attachments: [{ id: 'x', kind: 'image', sourceRef: 'https://host/file?token=x' }] }).success, false);
-  assert.equal(normalizedEvent.safeParse({ ...event, metaData: { accessToken: 'secret' } }).success, false);
-  assert.equal(normalizedEvent.safeParse({ ...event, metaData: { token: 'secret' } }).success, false);
-  assert.equal(normalizedEvent.safeParse({ ...event, metaData: { credential: 'plain-secret' } }).success, false);
+  assert.equal(normalizedSourceEvent.safeParse({ ...event, externalId: '' }).success, false);
+  assert.equal(normalizedSourceEvent.safeParse({ ...event, attachments: [{ id: 'x', kind: 'image', sourceRef: 'https://host/file?token=x' }] }).success, false);
+  assert.equal(normalizedSourceEvent.safeParse({ ...event, metaData: { accessToken: 'secret' } }).success, false);
+  assert.equal(normalizedSourceEvent.safeParse({ ...event, metaData: { token: 'secret' } }).success, false);
+  assert.equal(normalizedSourceEvent.safeParse({ ...event, metaData: { credential: 'plain-secret' } }).success, false);
   const store = new SqliteStore(':memory:', allowedMetaDataFields);
   try {
     store.registerSource('page', 'page', 'page-config', true);

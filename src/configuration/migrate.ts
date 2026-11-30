@@ -16,24 +16,28 @@ export function previewConfigMigration(root: string, legacy: ReturnType<typeof l
     return { yaml, ignored, requiredEnvironment: [...requiredEnvironment] };
   }
 
-  if ('local' in legacy.paths) {
-    if (!legacy.paths.local.endsWith('.json')) throw new Error('No JSON configuration was selected for migration');
-    return preview(legacy.local);
-  }
   const unresolved = platform.projectGroups.filter(group => group.verification === true);
   if (unresolved.length) throw new Error(
     `Choose verification.type before migrating these project groups: ${unresolved.map(group => group.projectKey).join(', ')}`);
   const ignored = Object.keys(legacy.platformRaw).filter(key => !Object.hasOwn(platformFields, key));
 
+  const migratedPlatform = { ...platform,
+    interaction: platform.interaction ?? false,
+    repositories: platform.repositories.filter(repo => !('credentialGroupKey' in repo)),
+    projectGroups: platform.projectGroups.map(group => ({ ...group,
+      repoKeys: group.repositories.length ? undefined : group.repoKeys,
+      repositories: group.repositories.map(({ credentialGroupKey: _, ...repo }) => repo),
+    })),
+  };
+  if ('local' in legacy.paths) {
+    if (!legacy.paths.local.endsWith('.json')) throw new Error('No JSON configuration was selected for migration');
+    return preview({ ...legacy.local, platform: { ...legacy.local!.platform,
+      ...(Array.isArray(legacy.local!.platform.repositories) ? { repositories: migratedPlatform.repositories } : {}),
+      ...(Array.isArray(legacy.local!.platform.projectGroups) ? { projectGroups: migratedPlatform.projectGroups } : {}),
+    } });
+  }
   const document = {
-    platform: { ...platform,
-      interaction: platform.interaction ?? false,
-      repositories: platform.repositories.filter(repo => !('credentialGroupKey' in repo)),
-      projectGroups: platform.projectGroups.map(group => ({ ...group,
-        repoKeys: group.repositories.length ? undefined : group.repoKeys,
-        repositories: group.repositories.map(({ credentialGroupKey: _, ...repo }) => repo),
-      })),
-    },
+    platform: migratedPlatform,
     schedules: schedules.tasks,
     instance: { runtimeRoot: legacy.runtimeRoot, database: legacy.database },
     capabilities: legacy.capabilities,

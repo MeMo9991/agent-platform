@@ -1,6 +1,8 @@
+import type { NormalizedEvent } from '../../event/message.js';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { associationFor, normalizedEvent, sourceEvent, validateMetadataFields, type EventRepository, type MetadataFields, type NormalizedSourceEvent, type SourceEvent } from '../../event/model.js';
+import { associationFor, normalizedSourceEvent, validateMetadataFields, type EventRepository, type MetadataFields, type NormalizedSourceEvent } from '../../event/model.js';
+import { sourceEvent, sourceEventMessage, type SourceEvent } from '../../agent/kernel/source-event.js';
 import { task, taskRecord, type Task, type TaskRecord } from '../../agent/task/model.js';
 import { subscription, type Subscription } from '../../agent/task/model.js';
 import { routeDecision } from '../../agent/router/model.js';
@@ -26,7 +28,7 @@ import { migration12 } from './migrations/012.js';
 import { migration13 } from './migrations/013.js';
 import { migration14 } from './migrations/014.js';
 import { stopWork, type StopWork } from '../../agent/kernel/stop-work.js';
-import { createInput, inputEntry, type InputEntry, type NormalizedEvent } from '../../agent/kernel/input-inbox.js';
+import { inputEntry, type InputEntry } from '../../agent/kernel/input-inbox.js';
 import { approvalRequest, answer } from '../../interaction/model.js';
 import { validateApprovalRequest, type ApprovalPlan } from '../../authorization/human-approval.js';
 import type { routeReviewDecision } from '../../interaction/model.js';
@@ -34,7 +36,7 @@ import type { RoutePlan } from '../../agent/kernel/task-loop.js';
 import { linkedEventStage, taskIntakeTransitions } from '../../agent/kernel/task-lifecycle.js';
 import { deliveryDispatch, deliveryFactKind, type DeliveryDispatch } from '../../agent/kernel/delivery-input.js';
 import type { CandidateRow } from '../../agent/router/candidate-finder.js';
-import type { DeliveryWork, DeliveryWorkResult } from '../../authorization/scheduled-delivery.js';
+import type { DeliveryWork, DeliveryWorkResult } from '../../authorization/delivery-work.js';
 
 type EffectRecord = Extract<TaskRecord, { kind: 'effect' }>;
 
@@ -83,7 +85,7 @@ export class SqliteStore implements EventRepository {
     } finally { this.transactionDepth--; }
   }
   accept(input: NormalizedSourceEvent): { eventId: string; duplicate: boolean } {
-    const value = normalizedEvent.parse(input);
+    const value = normalizedSourceEvent.parse(input);
     validateMetadataFields(value, this.allowedMetaDataFields);
     return this.transaction(() => {
       const source = this.db.prepare('SELECT enabled FROM event_source WHERE id=?').get(value.sourceId);
@@ -124,7 +126,7 @@ export class SqliteStore implements EventRepository {
         value.kind, value.title, value.body, value.threadKey ?? null, value.objectKey ?? null, value.repoKey ?? null,
         value.url ?? null, value.occurredAt ?? null, JSON.stringify(value.attachments), JSON.stringify(value.metaData),
         'pending', new Date().toISOString());
-      this.enqueueInput(createInput('source_event', { eventId }, value.sourceId));
+      this.enqueueInput(sourceEventMessage.create({ eventId }, value.sourceId));
       return { eventId, duplicate: false };
     });
   }
@@ -225,7 +227,7 @@ export class SqliteStore implements EventRepository {
         if (decision.mandate.sourceEventId !== eventId || decision.mandate.repoKey !== decision.repoKey ||
             (decision.mandate.authority.kind !== 'trusted_rule' &&
               decision.mandate.authority.kind !== 'auto_pr')) throw new Error('Invalid intake Mandate');
-        const expectedSteps = taskIntakeTransitions(Boolean(plan.investigationApprovalId));
+        const expectedSteps = taskIntakeTransitions(Boolean(plan.investigationApproval));
         if (!plan.task || plan.taskId !== plan.task.id ||
             plan.task.repoKey !== decision.repoKey || plan.task.mandate.sourceEventId !== eventId ||
             plan.task.parentTaskId !== decision.parentTaskId ||
@@ -234,7 +236,7 @@ export class SqliteStore implements EventRepository {
             plan.transitions?.length !== expectedSteps.length ||
             expectedSteps.some(({ state, reason }, index) =>
               plan.transitions?.[index]?.state !== state || plan.transitions?.[index]?.reason !== reason) ||
-            (plan.investigationApprovalId ? Boolean(plan.run) : !plan.run || plan.run.taskId !== plan.task.id ||
+            (plan.investigationApproval ? Boolean(plan.run) : !plan.run || plan.run.taskId !== plan.task.id ||
               plan.run.stage !== 'investigate' || plan.run.iteration !== plan.task.iteration || plan.run.status !== 'queued' ||
               plan.run.requestKey !== `${plan.task.id}:1:investigate:${eventId}`))
           throw new Error('Invalid new Task route plan');
@@ -258,10 +260,11 @@ export class SqliteStore implements EventRepository {
             throw new Error('Invalid route subscription');
           this.saveSubscription(item);
         }
-        if (plan.investigationApprovalId) {
-          this.saveApprovalRequest({ kind: 'investigation', id: plan.investigationApprovalId, taskId, eventId,
-            iteration: initial.iteration, policyVersion: initial.mandate.policyVersion,
-            reason: '定时扫描发现此事件，请确认是否开始调查。' });
+        if (plan.investigationApproval) {
+          if (plan.investigationApproval.kind !== 'investigation' ||
+              plan.investigationApproval.taskId !== taskId || plan.investigationApproval.eventId !== eventId)
+            throw new Error('Investigation approval does not belong to this route');
+          this.saveApprovalRequest(plan.investigationApproval);
         } else if (plan.run) this.saveRun(plan.run);
       } else {
         const owner = this.getTask(decision.taskId);
@@ -415,7 +418,7 @@ export class SqliteStore implements EventRepository {
   enqueueInput(event: NormalizedEvent): void {
     const value = inputEntry.parse({ event, status: 'pending' });
     this.db.prepare("INSERT INTO kernel_inbox(id,task_id,idempotency_key,status,payload_json,kind) VALUES (?,'',?,'pending',?,?)")
-      .run(event.id, event.idempotencyKey, JSON.stringify(value), event.kind);
+      .run(value.event.id, value.event.idempotencyKey, JSON.stringify(value), value.event.kind);
   }
   private readKernelInput(row: { payload_json: unknown; idempotency_key: unknown; kind: unknown }): InputEntry {
     const value = JSON.parse(String(row.payload_json));
@@ -503,8 +506,9 @@ export class SqliteStore implements EventRepository {
       AND json_extract(payload_json,'$.ruleId')=? AND json_extract(payload_json,'$.gate')=?`).get(taskId, ruleId, gate));
   }
   firstDevelopmentBase(taskId: string) {
-    return this.db.prepare(`SELECT json_extract(payload_json,'$.baseSha') AS sha FROM task_record
+    const sha = this.db.prepare(`SELECT json_extract(payload_json,'$.baseSha') AS sha FROM task_record
       WHERE task_id=? AND kind='development' ORDER BY at,id LIMIT 1`).get(taskId)?.sha;
+    return sha == null ? undefined : String(sha);
   }
   recoverableRunIds(workerId: string) {
     return this.db.prepare(`SELECT id FROM run WHERE (status='running' AND (worker_id IS NULL OR worker_id<>?)) OR
@@ -540,8 +544,9 @@ export class SqliteStore implements EventRepository {
       .map(row => ({ eventId: String(row.event_id), status: String(row.status) }));
   }
   eventLinkStatus(taskId: string, eventId: string) {
-    return this.db.prepare("SELECT status FROM task_record WHERE task_id=? AND kind='event_link' AND event_id=?")
+    const status = this.db.prepare("SELECT status FROM task_record WHERE task_id=? AND kind='event_link' AND event_id=?")
       .get(taskId, eventId)?.status;
+    return status == null ? undefined : String(status);
   }
   pendingRunAnswers(runId: string) {
     return this.db.prepare("SELECT id FROM task_record WHERE run_id=? AND kind='answer' AND status='pending' ORDER BY at,id")
@@ -1222,7 +1227,7 @@ export class SqliteStore implements EventRepository {
       const changed = this.db.prepare("UPDATE source_event SET status='pending',routing_data=?,lease_until=NULL WHERE id=? AND status='done'")
         .run(JSON.stringify({ excludedTaskId: taskId, handbackReason: reason }), eventId);
       if (changed.changes !== 1) throw new Error('Event was not routed');
-      this.enqueueInput(createInput('source_event', { eventId }, 'event-handback'));
+      this.enqueueInput(sourceEventMessage.create({ eventId }, 'event-handback'));
     });
   }
   getRecord(id: string): TaskRecord | undefined {

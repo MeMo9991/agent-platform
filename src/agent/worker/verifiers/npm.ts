@@ -1,4 +1,4 @@
-import type { GroupVerifier, NpmVerification } from '../group-verifiers.js';
+import type { GroupVerifier, NpmVerification } from '../verification.js';
 
 export function npmVerifier({ checks }: NpmVerification): GroupVerifier {
   return {

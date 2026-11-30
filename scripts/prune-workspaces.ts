@@ -1,4 +1,4 @@
-import { loadConfiguration } from '../src/bootstrap/config/load.js';
+import { loadConfiguration } from '../src/configuration/load.js';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
 import { pruneWorkspaces } from '../src/bootstrap/runtime/prune-workspaces.js';
 

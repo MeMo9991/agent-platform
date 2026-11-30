@@ -1,22 +1,23 @@
 import { createEventIngress } from '../../event/ingress.js';
-import { defectMetadataFields } from '../../event/sources/devops/defects.js';
-import type { MetadataFields } from '../../event/model.js';
+import type { AttachmentReader } from '../../event/model.js';
 import { SqliteStore } from '../../storage/sqlite/store.js';
-import type { PlatformConfig } from '../config/config.js';
-import { readConfigDocuments, validateConfiguredDocuments, type LegacyConfigPaths } from '../config/documents.js';
-import { createDevopsDefectTask } from './devops-task.js';
-import { createGithubPrTask } from './github-pr-task.js';
-import { githubPrMetadataFields } from '../../event/sources/github/pulls.js';
-import { startSchedules, type ScheduleConfig } from './scheduler.js';
+import type { PlatformConfig } from '../../configuration/config.js';
+import { readConfigDocuments, validateConfiguredDocuments, type LegacyConfigPaths } from '../../configuration/documents.js';
+import { resolveDeliveryPolicy } from '../../configuration/delivery-policy.js';
+import { requireSourceAdapter, sourceAdapters, type SourceAdapter } from '../source-adapters.js';
+import { startSchedules } from './scheduler.js';
+import type { ScheduleConfig, TaskHandler } from '../../configuration/schedules.js';
 
-export function withScheduledSources(platform: PlatformConfig, schedule: ScheduleConfig): PlatformConfig {
+export function withScheduledSources(platform: PlatformConfig, schedule: ScheduleConfig,
+  adapters: Readonly<Record<string, SourceAdapter>> = sourceAdapters): PlatformConfig {
   validateConfiguredDocuments(platform, schedule);
-  return { ...platform, sources: [...platform.sources, ...schedule.tasks.map(task => ({
-    id: task.id, kind: task.kind === 'devops-defect-poll' ? 'devops-defect' : 'github-pr',
-    configRef: task.id, enabled: task.enabled, projectKey: task.projectKey,
-    ...(task.kind === 'devops-defect-poll' ? { devops: {
-      businessProjectId: task.businessProjectId, pageSize: task.pageSize } } : {}),
-  }))] };
+  return { ...platform, sources: [...platform.sources, ...schedule.tasks.map(task => {
+    const kind = Object.keys(adapters).find(kind => adapters[kind]!.scheduleKind === task.kind);
+    if (!kind) throw new Error(`Unknown schedule kind ${task.kind}`);
+    return { id: task.id, kind, configRef: task.id, enabled: task.enabled, projectKey: task.projectKey,
+      ...(task.kind === 'devops-defect-poll' ? { devops: {
+        businessProjectId: task.businessProjectId, pageSize: task.pageSize } } : {}) };
+  })] };
 }
 
 export function startConfiguredSchedules(paths: LegacyConfigPaths & { database: string },
@@ -30,10 +31,22 @@ export function startConfiguredSchedules(paths: LegacyConfigPaths & { database: 
 
 export function createScheduledRuntime(database: string, configured: PlatformConfig, schedule: ScheduleConfig,
   authorizationHeaders: () => Promise<HeadersInit>, onError: (taskId: string, error: unknown) => void,
-  request: typeof fetch = fetch) {
-  const platform = withScheduledSources(configured, schedule);
+  request: typeof fetch = fetch, adapters: Readonly<Record<string, SourceAdapter>> = sourceAdapters) {
+  const platform = withScheduledSources(resolveDeliveryPolicy(configured, schedule), schedule, adapters);
   const metadata: Record<string, readonly string[]> = Object.fromEntries(platform.sources.map(source =>
-    [source.id, source.kind === 'devops-defect' ? defectMetadataFields : githubPrMetadataFields])) satisfies MetadataFields;
+    [source.id, requireSourceAdapter(adapters, source.kind).metadataFields]));
+  const sourceRepoKeys = Object.fromEntries(platform.sources.filter(source => source.projectKey)
+    .map(source => [source.id, platform.projectGroups.find(group => group.projectKey === source.projectKey)!.repoKeys]));
+  const attachmentReaders: Record<string, AttachmentReader> = Object.fromEntries(platform.sources.flatMap(source => {
+    // Readers are lazy: stopped scans keep historical attachments readable without loading credentials at startup.
+    const create = requireSourceAdapter(adapters, source.kind).attachmentReader;
+    if (!create) return [];
+    let reader: AttachmentReader | undefined;
+    return [[source.id, { open(sourceId, ref) {
+      reader ??= create(source.id, authorizationHeaders, request);
+      return reader.open(sourceId, ref);
+    } } satisfies AttachmentReader]];
+  }));
   for (const repo of platform.repositories) metadata[`manual:${repo.repoKey}`] = ['contentDigest'];
   const store = new SqliteStore(database, metadata);
   try {
@@ -44,13 +57,19 @@ export function createScheduledRuntime(database: string, configured: PlatformCon
     const ingress = createEventIngress(store, metadata);
     let stopTimers: (() => Promise<void>) | undefined;
     let stopped = false;
-    return { store, platform,
+    return { store, platform, ingress, sourceRepoKeys, attachmentReaders,
       start() {
         if (stopTimers || stopped) throw new Error('Scheduled runtime already started or stopped');
-        stopTimers = startSchedules(schedule, {
-          'devops-defect-poll': createDevopsDefectTask(platform, ingress, authorizationHeaders, request),
-          'github-pr-poll': createGithubPrTask(platform, ingress, (repoKey, changeId) => store.hasOpenedChange(repoKey, changeId), request),
-        }, onError);
+        const handlers: Record<string, TaskHandler> = {};
+        for (const task of schedule.tasks.filter(task => task.enabled)) {
+          if (handlers[task.kind]) continue;
+          const source = platform.sources.find(source => source.id === task.id)!;
+          const create = requireSourceAdapter(adapters, source.kind).createHandler;
+          if (!create) throw new Error(`Source ${source.id} cannot be scheduled`);
+          handlers[task.kind] = create(platform, ingress, authorizationHeaders,
+            (repoKey, changeId) => store.hasOpenedChange(repoKey, changeId), request);
+        }
+        stopTimers = startSchedules(schedule, handlers, onError);
       },
       async stop() { if (stopped) return; stopped = true; try { await stopTimers?.(); } finally { store.close(); } },
     };

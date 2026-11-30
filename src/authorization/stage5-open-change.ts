@@ -1,6 +1,9 @@
+import type { InputSubmitter } from '../event/message.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { SqliteStore } from '../storage/sqlite/store.js';
+import type { Task, TaskRecord } from '../agent/task/model.js';
+import type { Run } from '../agent/worker/model.js';
+import type { SourceFact } from '../event/model.js';
 import type { WorkspaceManager } from '../agent/worker/model.js';
 import type { CodeHost, repositoryConfig } from '../repository-ci/model.js';
 import type { z } from 'zod';
@@ -10,7 +13,7 @@ import { decide, policyWarning, shouldWarn, type PolicyOutcome } from './policy/
 import type { ResolvedReview } from './policy/config.js';
 import { changeRef } from '../repository-ci/model.js';
 import { recordCiObservation } from '../agent/kernel/ci-observation.js';
-import type { InputSubmitter } from '../agent/kernel/input-inbox.js';
+
 import { claimOpenDispatch, openDeliveryBranch, recordDeliveryFact, submitDeliveryCommand, type DeliveryDispatchStore } from '../agent/kernel/delivery-input.js';
 
 type Repository = z.infer<typeof repositoryConfig>;
@@ -22,8 +25,13 @@ export interface DeliveryGit {
   pushBranch(repo: Repository, cwd: string, sourceSha: string, branch: string): Promise<void>;
 }
 
-export type DeliveryStore = DeliveryDispatchStore & Pick<SqliteStore, 'getRun' |
-  'hasPolicyWarning' | 'verifiedDevelopment' | 'verificationChecks' | 'get'>;
+export interface DeliveryStore extends DeliveryDispatchStore {
+  getRun(id: string): Run | undefined;
+  hasPolicyWarning(taskId: string, ruleId: string, gate: string): boolean;
+  verifiedDevelopment(taskId: string, sha: string): Extract<TaskRecord, { kind: 'development' }> | undefined;
+  verificationChecks(taskId: string, iteration: number, sha: string): Extract<TaskRecord, { kind: 'check' }>[];
+  get(id: string): SourceFact | undefined;
+}
 
 async function verifyOpenChange(host: CodeHost, change: z.infer<typeof changeRef>,
   sourceSha: string, targetSha: string): Promise<void> {
@@ -41,8 +49,8 @@ async function verifyOpenChange(host: CodeHost, change: z.infer<typeof changeRef
 export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmitter, repositories: Readonly<Record<string, Repository>>,
   hosts: Readonly<Record<string, CodeHost>>, workspace: WorkspaceManager, policyVersion: string,
   git: DeliveryGit, writableRepos: ReadonlySet<string>, reviewPolicy?: ResolvedReview) {
-  function autoEligible(task: NonNullable<ReturnType<SqliteStore['getTask']>>, repo: Repository,
-    review: NonNullable<ReturnType<SqliteStore['latestReview']>>,
+  function autoEligible(task: Task, repo: Repository,
+    review: Extract<TaskRecord, { kind: 'review' }>,
     changed: readonly string[], diff: string, sourceSha: string, targetSha: string): boolean {
     const context = { gate: 'openPr' as const, repoKey: repo.repoKey,
       taskId: task.id, baseSha: sourceSha, commitSha: sourceSha, paths: changed, diff,

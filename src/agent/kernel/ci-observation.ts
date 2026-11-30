@@ -1,3 +1,4 @@
+import { defineMessage, type InputSubmitter } from '../../event/message.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
@@ -6,13 +7,14 @@ import { changeSnapshot } from '../../repository-ci/model.js';
 import { checksReady } from '../../repository-ci/gate.js';
 import type { TaskRecord } from '../task/model.js';
 import type { DeliveryInputStore } from './delivery-input.js';
-import { createInput, defineInput, type InputInboxStore, type InputSubmitter } from './input-inbox.js';
+import { defineInput, type InputInboxStore } from './input-inbox.js';
 
 const ciObservationKind = 'ci_observed';
 const ciObservation = z.strictObject({
   taskId: id, effectId: id, iteration: z.number().int().positive(), policyVersion: id,
   snapshot: changeSnapshot, requiredChecks: z.array(id),
 });
+const ciObservationMessage = defineMessage('fact', ciObservationKind, ciObservation);
 type CiRecord = Extract<TaskRecord, { kind: 'ci' }>;
 type CiStatus = Omit<CiRecord, 'id' | 'taskId' | 'runId' | 'eventId' | 'kind' | 'at'>;
 
@@ -23,7 +25,7 @@ export interface CiObservationStore extends InputInboxStore, Pick<DeliveryInputS
 }
 
 export function ciObservationHandler(store: CiObservationStore) {
-  return defineInput('fact', ciObservationKind, ciObservation, ({ taskId, effectId, iteration, policyVersion, snapshot, requiredChecks }) => {
+  return defineInput(ciObservationMessage, ({ taskId, effectId, iteration, policyVersion, snapshot, requiredChecks }) => {
     const task = store.getTask(taskId);
     if (!task || task.iteration !== iteration || task.mandate.policyVersion !== policyVersion)
       throw new Error('Task changed while reading CI');
@@ -56,5 +58,5 @@ export function ciObservationHandler(store: CiObservationStore) {
 }
 
 export function recordCiObservation(submit: InputSubmitter, observation: z.infer<typeof ciObservation>): CiStatus {
-  return submit(createInput<CiStatus>(ciObservationKind, observation, 'code-host'));
+  return submit(ciObservationMessage.create<CiStatus>(observation, 'code-host'));
 }

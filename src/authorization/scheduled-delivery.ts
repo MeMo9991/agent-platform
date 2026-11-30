@@ -1,33 +1,38 @@
+import { defineMessage, type InputSubmitter } from '../event/message.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { id, timestamp } from '../shared/model.js';
-import type { SourceEvent } from '../event/model.js';
-import type { SqliteStore } from '../storage/sqlite/store.js';
+import type { SourceFact } from '../event/model.js';
+import type { InputInboxStore } from '../agent/kernel/input-inbox.js';
+import { request, result, type DeliveryRequestOperation, type DeliveryWork, type DeliveryWorkResult } from './delivery-work.js';
 import type { createStage5OpenChange } from './stage5-open-change.js';
-import { defineInput, type InputSubmitter } from '../agent/kernel/input-inbox.js';
+import { defineInput } from '../agent/kernel/input-inbox.js';
 import { applyDeliveryInput, type DeliveryInputStore } from '../agent/kernel/delivery-input.js';
 
 type Delivery = Pick<ReturnType<typeof createStage5OpenChange>,
   'prepare' | 'submitOpen' | 'reconcileOpen' | 'status' | 'prepareMerge' | 'observeManualMerge'>;
-export type ScheduledDeliveryStore = DeliveryInputStore & Pick<SqliteStore,
-  'enqueueInput' | 'getKernelInput' | 'transaction' |
-  'deliveryCandidates' | 'get' | 'hasOpenHumanRequest' | 'scheduledApprovalOutstanding' | 'hasPendingMerge' |
-  'enqueueDeliveryWork' | 'claimDeliveryWork' | 'settleDeliveryWork' | 'recoverDeliveryWork'>;
-type ScheduledApprovalPolicy = (repoKey: string, event: SourceEvent) => boolean;
+export interface DeliveryCandidate {
+  taskId: string; version: number; repoKey: string; authority: string; originEventId?: string;
+  opened: boolean; readyToDeliver: boolean;
+}
+export interface ScheduledDeliveryStore extends DeliveryInputStore,
+  Pick<InputInboxStore, 'enqueueInput' | 'getKernelInput' | 'transaction'> {
+  deliveryCandidates(): DeliveryCandidate[];
+  get(id: string): SourceFact | undefined;
+  hasOpenHumanRequest(taskId: string): boolean;
+  scheduledApprovalOutstanding(taskId: string, reviewId: string, sourceSha: string): boolean;
+  hasPendingMerge(taskId: string): boolean;
+  enqueueDeliveryWork(work: DeliveryWork): string | undefined;
+  claimDeliveryWork(): DeliveryWork | undefined;
+  settleDeliveryWork(id: string, result: DeliveryWorkResult): DeliveryWork | undefined;
+  recoverDeliveryWork(): void;
+}
+type ScheduledApprovalPolicy = (repoKey: string, event: SourceFact) => boolean;
 
-const version = z.number().int().positive();
 export const deliveryScheduleIntervalMs = 30_000;
-const requestOperation = z.enum(['prepare', 'open', 'open_reconcile', 'merge_prepare', 'merge_observe', 'ci_refresh']);
-export type DeliveryRequestOperation = z.infer<typeof requestOperation>;
-const request = z.object({ taskId: id, expectedVersion: version, operation: requestOperation });
-export const deliveryWork = request.extend({ id, effectId: id.optional(), operation: requestOperation.or(z.enum(['scheduled_open', 'observe'])) });
-export type DeliveryWork = z.infer<typeof deliveryWork>;
-const result = z.enum(['scope_request', 'action_request', 'ready', 'queued', 'opened', 'uncertain',
-  'manual_ready', 'pending', 'merged', 'observed', 'failed']);
-export type DeliveryWorkResult = z.infer<typeof result>;
 
 export function scheduledApprovalEligible(store: ScheduledDeliveryStore,
-  candidate: ReturnType<SqliteStore['deliveryCandidates']>[number], allows: ScheduledApprovalPolicy): boolean {
+  candidate: DeliveryCandidate, allows: ScheduledApprovalPolicy): boolean {
   if (candidate.authority !== 'human_approval' || !candidate.originEventId) return false;
   const event = store.get(candidate.originEventId);
   if (!event || !allows(candidate.repoKey, event) ||
@@ -42,7 +47,7 @@ export function createDeliveryRequests(store: ScheduledDeliveryStore, submit: In
   access: { readableRepos: () => ReadonlySet<string>; writableRepos: ReadonlySet<string> },
   allows: ScheduledApprovalPolicy, onError: (taskId: string, error: unknown) => void) {
   const { writableRepos } = access;
-  const requested = defineInput('command', 'delivery_requested', request, work => {
+  const requested = defineInput(defineMessage('command', 'delivery_requested', request), work => {
     const task = store.getTask(work.taskId);
     const ready = task?.state === 'ready_to_merge' || work.operation === 'open_reconcile' || work.operation === 'ci_refresh' ||
       (work.operation === 'merge_observe' && task?.state === 'release_pending');
@@ -70,7 +75,7 @@ export function createDeliveryRequests(store: ScheduledDeliveryStore, submit: In
     if (!workId) throw new Error('Delivery work for another version or intent is still processing');
     return workId;
   });
-  const scheduled = defineInput('trigger', 'delivery_scheduled', z.object({ scheduledAt: timestamp }), () => {
+  const scheduled = defineInput(defineMessage('trigger', 'delivery_scheduled', z.object({ scheduledAt: timestamp })), () => {
     const readable = access.readableRepos();
     for (const candidate of store.deliveryCandidates()) {
       const { taskId, repoKey, authority, opened, readyToDeliver, version: expectedVersion } = candidate;
@@ -85,7 +90,7 @@ export function createDeliveryRequests(store: ScheduledDeliveryStore, submit: In
       store.enqueueDeliveryWork({ id: randomUUID(), taskId, expectedVersion, operation: 'scheduled_open' });
     }
   });
-  const completed = defineInput('fact', 'delivery_work_result', z.object({ workId: id, result }), ({ workId, result }, event) => {
+  const completed = defineInput(defineMessage('fact', 'delivery_work_result', z.object({ workId: id, result })), ({ workId, result }, event) => {
     const work = store.settleDeliveryWork(workId, result);
     if (!work || result !== 'failed' || work.operation !== 'scheduled_open') return;
     const task = store.getTask(work.taskId);

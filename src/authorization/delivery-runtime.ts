@@ -1,5 +1,6 @@
+import type { InputSubmitter } from '../event/message.js';
 import type { z } from 'zod';
-import type { InputHandler, InputSubmitter } from '../agent/kernel/input-inbox.js';
+import type { InputHandler } from '../agent/kernel/input-inbox.js';
 import type { WorkspaceManager } from '../agent/worker/model.js';
 import type { CodeHost, repositoryConfig } from '../repository-ci/model.js';
 import type { ResolvedReview } from './policy/config.js';
@@ -17,7 +18,6 @@ export function createDeliveryRuntime(options: {
   reviewPolicy?: ResolvedReview;
   writableRepos: ReadonlySet<string>;
   reposWithCredentials: () => readonly string[];
-  scheduledDefectSources: ReadonlySet<string>;
 }) {
   const { store, kernel, repositories, hosts, writableRepos } = options;
   const delivery = createStage5OpenChange(store, kernel.submitInput, repositories, hosts,
@@ -34,9 +34,8 @@ export function createDeliveryRuntime(options: {
   const requests = createDeliveryRequests(store, kernel.submitInput, delivery,
     { writableRepos, readableRepos: () => readableRepos }, (repoKey, event) => {
       const repo = repositories[repoKey];
-      if (repo?.scheduledApprovalSources !== undefined) return repo.scheduledApprovalSources.includes(event.sourceId);
-      return repo?.provider === 'gitlab' && repo.autoPr?.enabled === true &&
-        event.kind === 'bug' && options.scheduledDefectSources.has(event.sourceId);
+      return Boolean(repo?.scheduledApprovalSources?.includes(event.sourceId) &&
+        (!repo.scheduledApprovalEventKinds || repo.scheduledApprovalEventKinds.includes(event.kind)));
     }, (taskId, error) => console.error(`Code-host preflight failed for Task ${taskId}`, error));
   kernel.registerInputGroup(requests.handlers);
 

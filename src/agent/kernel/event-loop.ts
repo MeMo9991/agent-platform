@@ -1,4 +1,5 @@
-import type { SourceEvent } from '../../event/model.js';
+import type { SourceFact } from '../../event/model.js';
+import { sourceEventMessage, type SourceEvent } from './source-event.js';
 import type { Subscription, Task } from '../task/model.js';
 import type { TaskMandate } from '../task/model.js';
 import type { RouteDecision, TaskCandidateFinder } from '../router/model.js';
@@ -19,7 +20,7 @@ export interface EventLoopStore {
 
 export function createEventLoop(store: EventLoopStore, trustedRepoBySource: Readonly<Record<string, string | readonly string[]>>,
   policyVersion: string, ruleRef: string, agentKind: string, finder: TaskCandidateFinder, leaseMs = 60_000,
-  autoMandate?: (event: SourceEvent) => TaskMandate | undefined,
+  autoMandate?: (event: SourceFact) => TaskMandate | undefined,
   investigationApprovalSources: ReadonlySet<string> = new Set()) {
   function routeOne(eventId: string): void {
     const now = new Date();
@@ -61,8 +62,6 @@ export function createEventLoop(store: EventLoopStore, trustedRepoBySource: Read
     if (event) store.commitRoute(event.id, { decision: { kind: 'needs_human', candidates: [],
       reason: 'Automatic routing failed; inspect the event and choose a route' } }, now.toISOString());
   }
-  return defineInput('fact', 'source_event', z.object({ eventId: id }),
+  return defineInput(sourceEventMessage,
     ({ eventId }) => routeOne(eventId), { onRejected: deferRejected });
 }
-import { z } from 'zod';
-import { id } from '../../shared/model.js';

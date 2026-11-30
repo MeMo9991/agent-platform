@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadScheduleConfig, scheduleConfig, startSchedules } from '../src/bootstrap/schedules/scheduler.js';
+import { loadScheduleConfig, startSchedules } from '../src/bootstrap/schedules/scheduler.js';
 import { startConfiguredSchedules } from '../src/bootstrap/schedules/start-schedules.js';
 
 test('schedule file binds scans to project groups and rejects duplicate identities', () => {
@@ -62,3 +62,5 @@ test('one scheduler runs independent tasks, skips overlap, reports errors and wa
   await stopping;
   assert.equal(stopped, true);
 });
+
+import { scheduleConfig } from '../src/configuration/schedules.js';

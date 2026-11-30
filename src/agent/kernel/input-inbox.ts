@@ -1,26 +1,12 @@
-import { randomUUID } from 'node:crypto';
 import { types } from 'node:util';
 import { z } from 'zod';
-import { id, timestamp } from '../../shared/model.js';
-
-export const normalizedEvent = z.strictObject({
-  id, kind: id, source: id, schemaVersion: z.number().int().positive(),
-  receivedAt: timestamp.nullable(), idempotencyKey: id, payload: z.unknown(),
-});
-export type NormalizedEvent = z.infer<typeof normalizedEvent>;
-declare const inputResult: unique symbol;
-type SubmittedInput<Result> = NormalizedEvent & { readonly [inputResult]?: Result };
-export type InputSubmitter = <Result>(event: SubmittedInput<Result>) => Result;
+import { normalizedEvent, type NormalizedEvent, type MessageDefinition,
+  type InputSubmitter, type SubmittedInput } from '../../event/message.js';
 export const inputEntry = z.strictObject({
   event: normalizedEvent, status: z.enum(['pending', 'done', 'rejected']), reason: z.string().optional(),
   compensationError: z.string().optional(),
 });
 export type InputEntry = z.infer<typeof inputEntry>;
-
-export function createInput<Result = unknown>(kind: string, payload: unknown, source: string, inputId: string = randomUUID(),
-  idempotencyKey = inputId, schemaVersion = 1): SubmittedInput<Result> {
-  return { id: inputId, kind, source, idempotencyKey, schemaVersion, receivedAt: new Date().toISOString(), payload };
-}
 
 export interface InputInboxStore {
   transaction<T>(apply: () => T): T;
@@ -31,7 +17,7 @@ export interface InputInboxStore {
 }
 
 export type InputHandler = {
-  category: 'command' | 'fact' | 'trigger' | 'legacy';
+  category: MessageDefinition<z.ZodType>['category'];
   kind: string;
   schemaVersion: number;
   apply(event: NormalizedEvent): unknown;
@@ -50,12 +36,13 @@ function runSynchronously<Result>(handler: (...args: never[]) => unknown, apply:
   return result;
 }
 
-export function defineInput<Shape extends z.ZodType, Result>(category: InputHandler['category'], kind: string, schema: Shape,
+export function defineInput<Shape extends z.ZodType, Result>(message: MessageDefinition<Shape>,
   apply: (payload: z.output<Shape>, event: NormalizedEvent) =>
     Result & (Extract<Result, PromiseLike<unknown>> extends never ? unknown : never),
-  options: { schemaVersion?: number; onRejected?: (payload: z.output<Shape>) => void } = {}) {
+  options: { onRejected?: (payload: z.output<Shape>) => void } = {}) {
+  const { category, kind, schema, schemaVersion } = message;
   return {
-    category, kind, schemaVersion: options.schemaVersion ?? 1,
+    category, kind, schemaVersion,
     apply: (event: NormalizedEvent) => runSynchronously(apply, () => apply(schema.parse(event.payload), event)),
     reject: (event: NormalizedEvent) => {
       const onRejected = options.onRejected;
@@ -63,8 +50,7 @@ export function defineInput<Shape extends z.ZodType, Result>(category: InputHand
       const parsed = schema.safeParse(event.payload);
       if (parsed.success) runSynchronously(onRejected, () => onRejected(parsed.data));
     },
-    create: (payload: z.output<Shape>, source: string, inputId?: string, key?: string) =>
-      createInput<Result>(kind, schema.parse(payload), source, inputId, key, options.schemaVersion),
+    create: message.create<Result>,
   };
 }
 
@@ -104,10 +90,11 @@ export function createInputDispatcher(store: InputInboxStore, handlers: readonly
     });
   }
   const submit: InputSubmitter = <Result>(event: SubmittedInput<Result>): Result => {
-    if (registrations.get(key(event))?.category === 'trigger')
+    const value = normalizedEvent.parse(event);
+    if (registrations.get(key(value))?.category === 'trigger')
       throw new Error('Scheduled triggers must be queued for background processing');
-    store.enqueueInput(event);
-    const outcome = consume(event.id);
+    store.enqueueInput(value);
+    const outcome = consume(value.id);
     if (outcome.kind !== 'done')
       throw new Error(outcome.kind === 'rejected' ? outcome.reason : 'Kernel input is no longer pending');
     return outcome.result as Result;

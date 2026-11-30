@@ -1,11 +1,16 @@
+import { defineMessage, type InputSubmitter } from '../../event/message.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { contentReviewRecord, reviewFindingPublicationRecord, type Task, type TaskRecord } from '../task/model.js';
-import { createInput, defineInput, type InputInboxStore, type InputSubmitter } from './input-inbox.js';
+import { defineInput, type InputInboxStore } from './input-inbox.js';
 
 const version = z.number().int().positive();
 const contentReviewKind = 'content_review_published';
 const reviewFindingKind = 'review_finding_published';
+const contentReviewMessage = defineMessage('command', contentReviewKind,
+  z.object({ expectedVersion: version, record: contentReviewRecord }));
+const reviewFindingMessage = defineMessage('command', reviewFindingKind,
+  z.object({ expectedVersion: version, record: reviewFindingPublicationRecord }));
 const assignedFields = { id: true, kind: true, at: true, status: true, actor: true,
   taskId: true, runId: true, eventId: true } as const;
 export const contentReviewRequest = contentReviewRecord.omit(assignedFields).extend({
@@ -30,7 +35,7 @@ export interface ReviewPublicationStore extends InputInboxStore {
 }
 
 function contentReviewHandler(store: ReviewPublicationStore) {
-  return defineInput('command', contentReviewKind, z.object({ expectedVersion: version, record: contentReviewRecord }),
+  return defineInput(contentReviewMessage,
     ({ expectedVersion, record }) => {
       if (store.taskVersion(record.taskId) !== expectedVersion) throw new Error('Task version changed; reload before deciding');
       const target = store.getRecord(record.targetId);
@@ -47,7 +52,7 @@ function contentReviewHandler(store: ReviewPublicationStore) {
 }
 
 function reviewFindingHandler(store: ReviewPublicationStore) {
-  return defineInput('command', reviewFindingKind, z.object({ expectedVersion: version, record: reviewFindingPublicationRecord }),
+  return defineInput(reviewFindingMessage,
     ({ expectedVersion, record }) => {
       const { taskId, reviewRecordId, subjectSha, findingIndex } = record;
       if (store.taskVersion(taskId) !== expectedVersion) throw new Error('Task version changed; reload before deciding');
@@ -75,14 +80,14 @@ export function reviewPublicationHandlers(store: ReviewPublicationStore) {
 
 export function publishContentReview(submit: InputSubmitter,
   { expectedVersion, ...content }: z.infer<typeof contentReviewRequest> & HumanPublication): boolean {
-  return submit(createInput<boolean>(contentReviewKind, { expectedVersion,
+  return submit(contentReviewMessage.create<boolean>({ expectedVersion,
     record: { ...content, id: randomUUID(), kind: 'content_review', status: 'published', at: new Date().toISOString() },
   }, content.actor.id));
 }
 
 export function publishReviewFinding(submit: InputSubmitter,
   { expectedVersion, ...content }: z.infer<typeof reviewFindingRequest> & HumanPublication): boolean {
-  return submit(createInput<boolean>(reviewFindingKind, { expectedVersion,
+  return submit(reviewFindingMessage.create<boolean>({ expectedVersion,
     record: { ...content, id: randomUUID(), kind: 'review_finding_publication', status: 'published', at: new Date().toISOString() },
   }, content.actor.id));
 }

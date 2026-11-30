@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createGitWorkspaceManager } from '../src/agent/worker/workspace.js';
-import { platformConfig, projectGroup, configuredGroupVerifier } from '../src/bootstrap/config/config.js';
+import { platformConfig, projectGroup, configuredGroupVerifier } from '../src/configuration/config.js';
 import { changedMavenModules, changedMavenTests } from '../src/agent/worker/maven-modules.js';
 
 test('changed Maven tests select only added or edited test classes', async () => {

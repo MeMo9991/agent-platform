@@ -1,3 +1,4 @@
+import { createInput, defineMessage } from '../src/event/message.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -6,11 +7,59 @@ import { join } from 'node:path';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
 import { createKernelCoordinator } from './kernel-fixture.js';
 import { createKernelCoordinator as createCoordinatorWithFinder } from '../src/agent/kernel/coordinator.js';
-import { createInput, defineInput } from '../src/agent/kernel/input-inbox.js';
+import { defineInput } from '../src/agent/kernel/input-inbox.js';
 import { deleteTask } from '../src/agent/kernel/task-decisions.js';
 import { publishContentReview } from '../src/agent/kernel/review-publication.js';
 import { bindingOfRun } from '../src/agent/worker/model.js';
 import { z } from 'zod';
+
+test('one business message definition supplies payload validation, version and envelope for every producer', () => {
+  const store = new SqliteStore(':memory:');
+  try {
+    const coordinator = createKernelCoordinator(store, {}, 'test', 'fixture', 'qoder', []);
+    const message = defineMessage('command', 'fixture.declared', z.strictObject({
+      text: z.string().trim().min(1), count: z.number().int().positive().default(1),
+    }), 2);
+    const seen: string[] = [];
+    coordinator.registerInput(defineInput(message, ({ text, count }) => {
+      seen.push(text);
+      return count;
+    }));
+    assert.throws(() => message.create({ text: ' ' }, 'http'));
+    assert.throws(() => message.create({ text: 'valid' }, ' '));
+    assert.equal(store.nextKernelInput(), undefined);
+    const synchronous = message.create<number>({ text: ' first ' }, 'http', 'declared-http');
+    assert.deepEqual(Object.keys(synchronous).sort(),
+      ['id', 'idempotencyKey', 'kind', 'payload', 'receivedAt', 'schemaVersion', 'source']);
+    assert.deepEqual(synchronous.payload, { text: 'first', count: 1 });
+    assert.equal(synchronous.schemaVersion, 2);
+    assert.equal(coordinator.submitInput(synchronous), 1);
+    const invalid = { ...message.create({ text: 'invalid' }, 'queue'), payload: { text: 'invalid', count: 0 } };
+    store.enqueueInput(invalid);
+    store.enqueueInput(message.create({ text: 'second', count: 2 }, 'queue'));
+    assert.equal(coordinator.processPending(100, () => {}), 2);
+    assert.equal(store.getKernelInput(invalid.id)?.status, 'rejected');
+    assert.deepEqual(seen, ['first', 'second']);
+    assert.throws(() => defineMessage('fact', 'fixture.invalid-version', z.object({}), 0));
+  } finally { store.close(); }
+});
+
+test('synchronous and queued entries validate and use the normalized envelope identity', () => {
+  const store = new SqliteStore(':memory:');
+  try {
+    const coordinator = createKernelCoordinator(store, {}, 'test', 'fixture', 'qoder', []);
+    const message = defineMessage('fact', 'fixture.identity', z.object({}));
+    coordinator.registerInput(defineInput(message, () => true));
+    const event = message.create<boolean>({}, 'test', 'normalized-id');
+    assert.throws(() => coordinator.submitInput({ ...event, source: '' }));
+    assert.equal(store.nextKernelInput(), undefined);
+    assert.equal(coordinator.submitInput({ ...event, id: ' normalized-id ' }), true);
+    assert.equal(store.getKernelInput('normalized-id')?.status, 'done');
+    store.enqueueInput({ ...message.create({}, 'queue', 'queued-id'), id: ' queued-id ' });
+    assert.equal(coordinator.processPending(), 1);
+    assert.equal(store.getKernelInput('queued-id')?.status, 'done');
+  } finally { store.close(); }
+});
 
 test('source event and inbox entry commit together, and a duplicate does not queue twice', () => {
   const store = new SqliteStore(':memory:', { sample: [] });
@@ -145,13 +194,13 @@ test('the inbox records a failed rejection callback without blocking later messa
   const store = new SqliteStore(':memory:');
   try {
     const coordinator = createKernelCoordinator(store, {}, 'test', 'fixture', 'qoder', []);
-    const failure = defineInput('command', 'fixture.failed', z.object({}), () => { throw new Error('Handler failed'); }, {
+    const failure = defineInput(defineMessage('command', 'fixture.failed', z.object({})), () => { throw new Error('Handler failed'); }, {
       onRejected() {
         store.registerSource('partial', 'fixture', 'fixture', true);
         throw new Error('Compensation failed');
       },
     });
-    const valid = defineInput('fact', 'fixture.valid', z.object({}), () => true);
+    const valid = defineInput(defineMessage('fact', 'fixture.valid', z.object({})), () => true);
     coordinator.registerInputGroup([failure, valid]);
     const failed = failure.create({}, 'test');
     const next = valid.create({}, 'test');
@@ -214,7 +263,7 @@ test('a registered input validates only its own payload and unknown versions lea
   try {
     const coordinator = createKernelCoordinator(store, {}, 'test', 'fixture', 'qoder', ['repo']);
     const seen: number[] = [];
-    const extension = defineInput('fact', 'fixture.extension', z.object({ count: z.number() }), ({ count }) => seen.push(count));
+    const extension = defineInput(defineMessage('fact', 'fixture.extension', z.object({ count: z.number() })), ({ count }) => seen.push(count));
     coordinator.registerInput(extension);
     assert.throws(() => coordinator.registerInput(extension), /Duplicate inbox handler/);
     store.enqueueInput(createInput('fixture.extension', { count: 0 }, 'test', 'future', 'future', 2));

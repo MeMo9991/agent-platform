@@ -1,16 +1,18 @@
+import { defineMessage, type InputSubmitter } from '../../event/message.js';
 import { z } from 'zod';
 import { id } from '../../shared/model.js';
 import type { Task, TaskRecord } from '../task/model.js';
 import type { Run } from '../worker/model.js';
 import type { approvalRequest } from '../../interaction/model.js';
 import type { StopInboxStore } from './stop-inbox.js';
-import { createInput, defineInput, type InputInboxStore, type InputSubmitter } from './input-inbox.js';
+import { defineInput, type InputInboxStore } from './input-inbox.js';
 import { applyTaskLifecycle, type TaskLifecycleStore } from './task-lifecycle.js';
 
 const localTaskKind = 'task_command';
 const localTaskInput = z.strictObject({ kind: z.enum(['retry', 'resume', 'confirm_termination']),
   taskId: id, actorId: id, expectedVersion: z.number().int().positive(), idempotencyKey: id.max(200), reason: id.max(2000) });
 type LocalTaskInput = z.infer<typeof localTaskInput>;
+const localTaskMessage = defineMessage('command', localTaskKind, z.object({ command: localTaskInput }));
 
 export interface TaskControlStore extends InputInboxStore, TaskLifecycleStore, Pick<StopInboxStore,
   'getTask' | 'taskVersion' | 'stopWorkByKey' | 'taskCommandReceipt' | 'hasInFlightStop' | 'activeTaskRun' |
@@ -27,11 +29,11 @@ export interface TaskControlStore extends InputInboxStore, TaskLifecycleStore, P
 }
 
 export function submitLocalTaskCommand(submit: InputSubmitter, input: LocalTaskInput) {
-  return submit(createInput<ReturnType<typeof applyLocalTaskCommand>>(localTaskKind, { command: input }, input.actorId));
+  return submit(localTaskMessage.create<ReturnType<typeof applyLocalTaskCommand>>({ command: input }, input.actorId));
 }
 
 export function localTaskHandler(store: TaskControlStore) {
-  return defineInput('command', localTaskKind, z.object({ command: localTaskInput }), ({ command }) => applyLocalTaskCommand(store, command));
+  return defineInput(localTaskMessage, ({ command }) => applyLocalTaskCommand(store, command));
 }
 
 export function applyLocalTaskCommand(store: TaskControlStore, input: LocalTaskInput): { taskId: string; version: number } {

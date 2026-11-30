@@ -1,4 +1,4 @@
-import type { GroupVerifier, MavenVerification } from '../group-verifiers.js';
+import type { GroupVerifier, MavenVerification } from '../verification.js';
 
 export function mavenVerifier({ buildFile, scope, testJvmArgs }: MavenVerification,
   tools: { settings?: string; javaHome?: string }): GroupVerifier {

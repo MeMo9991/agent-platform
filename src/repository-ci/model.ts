@@ -26,6 +26,7 @@ export const repositoryConfig = z.object({ repoKey: id, provider: id, hostUrl: z
   projectRef: id, targetBranch: id, requiredChecks: z.array(id).default([]), credentialsRef: id, localPath: id.optional(),
   autoPr: z.object({ enabled: z.boolean(), allowedPrefixes: z.array(z.string().regex(/^(?:[\w-][\w.-]*\/)+$/)) }).optional(),
   scheduledApprovalSources: z.array(id).optional(),
+  scheduledApprovalEventKinds: z.array(id).optional(),
   syncExternalApproval: z.boolean().optional(),
   sensitivePaths: z.array(id).optional(),
   localChecks: z.array(checkCommand).default([]), verify: verifyConfig.optional() });

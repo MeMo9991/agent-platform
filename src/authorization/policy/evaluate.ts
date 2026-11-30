@@ -2,7 +2,7 @@ import type { Decision, Effect, PolicyContext, PolicyHook } from './model.js';
 import type { ResolvedReview } from './config.js';
 import { builtinHooks } from './hooks.js';
 
-export type AuditSink = (entry: Record<string, unknown>) => void;
+import type { AuditSink } from './model.js';
 export const policyModes = ['off', 'shadow', 'warn', 'enforce'] as const;
 export type PolicyMode = typeof policyModes[number];
 export type PolicyOutcome = { decision: Decision; enforced: boolean; mode: PolicyMode; fingerprint: string };

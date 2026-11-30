@@ -1,4 +1,4 @@
-import type { SourceEvent } from '../../event/model.js';
+import type { SourceFact } from '../../event/model.js';
 import type { TaskCandidateFinder } from './model.js';
 
 export type CandidateRow = { id: string; title: string; originEventId: string | null;
@@ -19,7 +19,7 @@ function similarity(left: Set<string>, right: Set<string>): { score: number; sha
 
 export function createTaskCandidateFinder(store: { candidateRows(repoKey: string, excludedTaskId: string,
   limit: number): CandidateRow[] }): TaskCandidateFinder {
-  return { find(event: SourceEvent, repoKey: string, excludedTaskId = '') {
+  return { find(event: SourceFact, repoKey: string, excludedTaskId = '') {
     const rows = store.candidateRows(repoKey, excludedTaskId, 501);
     const title = pairs(event.title);
     const body = pairs(event.body);

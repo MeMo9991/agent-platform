@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import type { AuditSink } from './evaluate.js';
+import type { AuditSink } from './model.js';
 
 export const reviewConfig = z.object({
   bundle: z.string().trim().min(1).default('review-v1'),

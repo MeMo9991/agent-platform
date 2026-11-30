@@ -1,11 +1,16 @@
+import { defineMessage } from '../../event/message.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { id } from '../../shared/model.js';
 import type { Task } from '../task/model.js';
 import type { Run } from '../worker/model.js';
 import { stopCommand, type StopWork, type StopCommand } from './stop-work.js';
-import { createInput, defineInput, type InputInboxStore } from './input-inbox.js';
+import { defineInput, type InputInboxStore } from './input-inbox.js';
 import { applyTaskLifecycle, taskStopStateReason, type TaskLifecycleStore } from './task-lifecycle.js';
+
+const stopRequestMessage = defineMessage('command', 'task_stop_request', z.object({ commandId: id }));
+const stopResultMessage = defineMessage('fact', 'task_stop_result',
+  z.object({ commandId: id, confirmed: z.boolean(), reason: z.string().optional() }));
 
 export interface StopInboxStore extends InputInboxStore, TaskLifecycleStore {
   getTask(id: string): Task | undefined;
@@ -47,7 +52,7 @@ export function submitStopCommand(store: StopInboxStore, input: StopCommand): St
     if (store.hasInFlightStop(command.taskId)) throw new Error('A stop command for this Task is still processing');
     const message: StopWork = { id: randomUUID(), command, status: 'pending' };
     store.enqueueStopWork(message);
-    store.enqueueInput(createInput('task_stop_request', { commandId: message.id }, command.actorId, `stop-request:${message.id}`));
+    store.enqueueInput(stopRequestMessage.create({ commandId: message.id }, command.actorId, `stop-request:${message.id}`));
     return message;
   });
 }
@@ -107,7 +112,7 @@ function applyStop(store: StopInboxStore, message: StopWork,
 
 export function stopHandlers(store: StopInboxStore) {
   return [
-    defineInput('command', 'task_stop_request', z.object({ commandId: id }), ({ commandId }) => {
+    defineInput(stopRequestMessage, ({ commandId }) => {
       const message = store.getStopWork(commandId);
       if (message?.status === 'pending') applyStop(store, message);
     }, { onRejected({ commandId }) {
@@ -115,7 +120,7 @@ export function stopHandlers(store: StopInboxStore) {
       if (message?.status === 'pending')
         store.replaceStopWork({ ...message, status: 'rejected', reason: 'Could not schedule Task stop' }, 'pending');
     } }),
-    defineInput('fact', 'task_stop_result', z.object({ commandId: id, confirmed: z.boolean(), reason: z.string().optional() }),
+    defineInput(stopResultMessage,
       ({ commandId, confirmed, reason }) => {
         const message = store.getStopWork(commandId);
         if (message && ['stopping', 'stop_confirmed', 'stop_unconfirmed'].includes(message.status))
@@ -150,7 +155,7 @@ export function recordStopResult(store: Pick<InputInboxStore, 'getKernelInput' |
   commandId: string, confirmed: boolean, reason?: string): void {
   const eventId = `stop-result:${commandId}`;
   if (!store.getKernelInput(eventId))
-    store.enqueueInput(createInput('task_stop_result', { commandId, confirmed, reason }, 'worker', eventId));
+    store.enqueueInput(stopResultMessage.create({ commandId, confirmed, reason }, 'worker', eventId));
 }
 
 export function recoverStopInbox(store: StopInboxStore & { interruptedStopIds(): string[] }): void {

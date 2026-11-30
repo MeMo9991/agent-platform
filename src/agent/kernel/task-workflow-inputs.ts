@@ -1,3 +1,5 @@
+import { defineMessage } from '../../event/message.js';
+import type { SourceFact } from '../../event/model.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { id } from '../../shared/model.js';
@@ -13,7 +15,7 @@ import type { approvalRequest, routeReviewDecision } from '../../interaction/mod
 import { answer, approvalDecision, routeReviewDecision as routeReviewDecisionSchema, reopenTaskCommand } from '../../interaction/model.js';
 import { decideHumanRoute, planRoute } from './task-loop.js';
 import { applyTaskLifecycle, applyTaskReopen, planExplicitReopen, type TaskLifecycleStore } from './task-lifecycle.js';
-import type { SourceEvent } from '../../event/model.js';
+import type { SourceEvent } from './source-event.js';
 import type { RouteDecision } from '../router/model.js';
 import { recordApproval, type ApprovalStore } from '../../authorization/human-approval.js';
 import { defineInput } from './input-inbox.js';
@@ -48,7 +50,7 @@ export interface TaskWorkflowStore extends Pick<EventLoopStore, 'commitRoute' | 
 }
 
 export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion: string, agentKind: string,
-  allowedRepos: readonly string[], autoMandate: ((event: SourceEvent) => Task['mandate'] | undefined) | undefined,
+  allowedRepos: readonly string[], autoMandate: ((event: SourceFact) => Task['mandate'] | undefined) | undefined,
   sourceRepoKeys: Readonly<Record<string, readonly string[]>>, reviewPolicy: ResolvedReview | undefined,
   verificationConfigured: (repoKey: string) => boolean, developmentChecksRequired: (repoKey: string) => boolean,
   automaticDeliveryConfigured: (repoKey: string) => boolean, functionalVerificationConfigured: (repoKey: string) => boolean,
@@ -140,14 +142,14 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
         const plan = planRoute(event, decision, owner, owner ? store.hasBusyRun(owner.id, owner.iteration) : false,
           agentKind, value.at, investigationApprovalSources.has(event.sourceId));
         const approveInvestigation = value.choice === 'new_task' && value.approveInvestigation;
-        if (approveInvestigation && !plan.investigationApprovalId)
+        if (approveInvestigation && !plan.investigationApproval)
           throw new Error('This route does not require investigation approval');
         store.claimHumanRoute(event.id);
         const taskId = store.commitRoute(event.id, plan, value.at);
         store.auditHumanRoute(event.id, decision, value, taskId);
-        if (approveInvestigation && plan.investigationApprovalId) {
-          const approval = { requestId: plan.investigationApprovalId, actor: value.actor, decision: 'approve' as const,
-            at: value.at, idempotencyKey: `route-investigation:${plan.investigationApprovalId}` };
+        if (approveInvestigation && plan.investigationApproval) {
+          const approval = { requestId: plan.investigationApproval.id, actor: value.actor, decision: 'approve' as const,
+            at: value.at, idempotencyKey: `route-investigation:${plan.investigationApproval.id}` };
           const approved = recordApproval(store, approval);
           if (!approved) throw new Error('Investigation approval was not recorded');
           finishInvestigationApproval(approved, event.id, approval);
@@ -433,25 +435,24 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
         current.sessionId !== binding.sessionId || current.workerId !== binding.workerId)
       throw new Error('Worker input is stale: Run ownership or Session changed');
   }
-  const humanRoute = defineInput('command', 'human_route_decided',
-    z.object({ taskId: id.optional(), value: routeReviewDecisionSchema }),
+  const humanRoute = defineInput(defineMessage('command', 'human_route_decided', z.object({ taskId: id.optional(), value: routeReviewDecisionSchema })),
     ({ taskId, value }) => handlers.decideRoute(taskId, value));
-  const humanAnswer = defineInput('command', 'human_answered', z.object({ taskId: id.optional(), value: answer }),
+  const humanAnswer = defineInput(defineMessage('command', 'human_answered', z.object({ taskId: id.optional(), value: answer })),
     ({ taskId, value }) => handlers.answerQuestion(taskId, value));
-  const humanApproval = defineInput('command', 'human_approval_decided', z.object({ taskId: id.optional(), value: approvalDecision }),
+  const humanApproval = defineInput(defineMessage('command', 'human_approval_decided', z.object({ taskId: id.optional(), value: approvalDecision })),
     ({ taskId, value }) => handlers.decideApproval(taskId, value));
-  const agentInput = defineInput('fact', 'agent_event', agentReport.extend({ binding: runBinding }),
+  const agentInput = defineInput(defineMessage('fact', 'agent_event', agentReport.extend({ binding: runBinding })),
     ({ binding, ...report }) => {
       checkBinding(report.event.runId, binding);
       handlers.reportAgent(report);
     });
-  const recoveryInput = defineInput('fact', 'run_recovered', runRecovery.extend({ binding: runBinding }),
+  const recoveryInput = defineInput(defineMessage('fact', 'run_recovered', runRecovery.extend({ binding: runBinding })),
     ({ binding, ...report }) => {
       checkBinding(report.runId, binding);
       handlers.recoverRun(report);
     });
 
-  const legacySignal = defineInput('legacy', 'signal', z.object({ signal: kernelSignal, binding: runBinding.optional() }),
+  const legacySignal = defineInput(defineMessage('legacy', 'signal', z.object({ signal: kernelSignal, binding: runBinding.optional() })),
     ({ signal, binding }) => {
       if (signal.kind === 'agent_event') {
         checkBinding(signal.event.runId, binding);
@@ -485,23 +486,23 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
     if (response.kind === 'answer') return humanAnswer.create({ taskId, value: response.value }, source);
     return humanApproval.create({ taskId, value: response.value }, source);
   }
-  const questionEnded = defineInput('fact', 'question_process_ended', z.object({ ...bound, sessionId: id }),
+  const questionEnded = defineInput(defineMessage('fact', 'question_process_ended', z.object({ ...bound, sessionId: id })),
     ({ runId, sessionId, binding }) => {
       checkBinding(runId, binding);
       handlers.onQuestionProcessEnded(runId, sessionId);
     });
-  const workerFailure = defineInput('fact', 'worker_failure', z.object({ ...bound, reason: id,
-    disposition: z.enum(['pause', 'missing_skill']), terminationUnconfirmed: z.boolean() }),
+  const workerFailure = defineInput(defineMessage('fact', 'worker_failure', z.object({ ...bound, reason: id,
+    disposition: z.enum(['pause', 'missing_skill']), terminationUnconfirmed: z.boolean() })),
     ({ runId, reason, disposition, terminationUnconfirmed, binding }) => {
       checkBinding(runId, binding);
       handlers.onWorkerFailure(runId, reason, disposition, terminationUnconfirmed);
     });
-  const functionalRecovery = defineInput('command', 'functional_review_recovery', z.object({ ...bound, binding: runBinding.optional(), reason: id }),
+  const functionalRecovery = defineInput(defineMessage('command', 'functional_review_recovery', z.object({ ...bound, binding: runBinding.optional(), reason: id })),
     ({ runId, reason, binding }) => {
       if (binding) checkBinding(runId, binding);
       offerFunctionalReview(runId, reason);
     });
-  const reopenInput = defineInput('command', 'reopen_task', z.object({ command: reopenTaskCommand }),
+  const reopenInput = defineInput(defineMessage('command', 'reopen_task', z.object({ command: reopenTaskCommand })),
     ({ command }) => handlers.reopenTask(command));
   return {
     sourceHandlers: [humanRoute],

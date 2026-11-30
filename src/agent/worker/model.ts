@@ -108,3 +108,10 @@ export interface WorkspaceManager {
   verifyGroupCheckCopy?(run: Run): Promise<void>;
   cleanupCheckCopy?(run: Run): Promise<void>;
 }
+
+export interface AgentLinkStatus {
+  kind: string;
+  linked: boolean;
+  detail: string;
+  checkedAt: string;
+}

@@ -1,8 +1,9 @@
+import type { SourceFact } from '../../event/model.js';
 import type { z } from 'zod';
 import type { KernelCoordinator } from './model.js';
 import type { TaskCandidateFinder } from '../router/model.js';
 import type { Task } from '../task/model.js';
-import type { SourceEvent } from '../../event/model.js';
+import type { SourceEvent } from './source-event.js';
 import type { ResolvedReview } from '../../authorization/policy/config.js';
 import type { routeReviewDecision } from '../../interaction/model.js';
 import { bindingOfRun } from '../worker/model.js';
@@ -22,7 +23,7 @@ export type KernelStore = EventLoopStore & TaskWorkflowStore & TaskControlStore 
 export function createKernelCoordinator(store: KernelStore, trustedRepoBySource: Readonly<Record<string, string | readonly string[]>>,
   policyVersion: string, ruleRef: string, agentKind: string,
   allowedRepos: readonly string[], finder: TaskCandidateFinder,
-  autoMandate?: (event: SourceEvent) => Task['mandate'] | undefined,
+  autoMandate?: (event: SourceFact) => Task['mandate'] | undefined,
   sourceRepoKeys: Readonly<Record<string, readonly string[]>> = {},
   reviewPolicy?: ResolvedReview,
   verificationConfigured: (repoKey: string) => boolean = () => true,

@@ -1,3 +1,4 @@
+import { defineMessage, type InputSubmitter } from '../../event/message.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
@@ -5,7 +6,7 @@ import { id } from '../../shared/model.js';
 import { takeoverResultCommand } from '../../interaction/task-command.js';
 import { reviewResolutionRecord, type TaskRecord } from '../task/model.js';
 import { developmentEvidence, run } from '../worker/model.js';
-import { createInput, defineInput, type InputInboxStore, type InputSubmitter } from './input-inbox.js';
+import { defineInput, type InputInboxStore } from './input-inbox.js';
 import type { TaskControlStore } from './task-control.js';
 import type { StopInboxStore } from './stop-inbox.js';
 import { applyTaskDeletion, applyTaskLifecycle, type TaskDeletionStore, type TaskLifecycleStore } from './task-lifecycle.js';
@@ -17,6 +18,9 @@ const reviewResolution = z.object({ expectedVersion: z.number().int().positive()
 const takeoverResult = z.object({ actorId: id, command: takeoverResultCommand,
   previous: run.optional(), evidence: developmentEvidence.optional() });
 const taskDeletion = z.object({ taskId: id, actorId: id, expectedVersion: z.number().int().positive() });
+const reviewResolutionMessage = defineMessage('command', reviewResolutionKind, reviewResolution);
+const takeoverResultMessage = defineMessage('command', takeoverResultKind, takeoverResult);
+const taskDeletionMessage = defineMessage('command', taskDeletionKind, taskDeletion);
 type ReviewResolution = z.infer<typeof reviewResolution>;
 type TakeoverResult = z.infer<typeof takeoverResult>;
 export interface TaskDecisionStore extends InputInboxStore, TaskDeletionStore, TaskLifecycleStore, Pick<TaskControlStore,
@@ -31,11 +35,11 @@ export function deleteTask(store: Pick<TaskDeletionStore, 'taskVersion'>, submit
   taskId: string, actorId: string): boolean {
   const expectedVersion = store.taskVersion(taskId);
   if (expectedVersion === undefined) return false;
-  return submit(createInput<boolean>(taskDeletionKind, { taskId, actorId, expectedVersion }, actorId));
+  return submit(taskDeletionMessage.create<boolean>({ taskId, actorId, expectedVersion }, actorId));
 }
 
 export function taskDeletionHandler(store: TaskDeletionStore) {
-  return defineInput('command', taskDeletionKind, taskDeletion, ({ taskId, expectedVersion }) =>
+  return defineInput(taskDeletionMessage, ({ taskId, expectedVersion }) =>
     applyTaskDeletion(store, taskId, expectedVersion));
 }
 
@@ -43,11 +47,11 @@ export function resolveReviewFinding(submit: InputSubmitter,
   input: Omit<ReviewResolution['record'], 'id' | 'kind' | 'at'> & { expectedVersion: number }): boolean {
   const { expectedVersion, ...resolution } = input;
   const record: ReviewResolution['record'] = { ...resolution, id: randomUUID(), kind: 'review_resolution', at: new Date().toISOString() };
-  return submit(createInput<boolean>(reviewResolutionKind, { expectedVersion, record }, record.actor.id));
+  return submit(reviewResolutionMessage.create<boolean>({ expectedVersion, record }, record.actor.id));
 }
 
 export function reviewResolutionHandler(store: TaskDecisionStore) {
-  return defineInput('command', reviewResolutionKind, reviewResolution, input => applyReviewResolution(store, input));
+  return defineInput(reviewResolutionMessage, input => applyReviewResolution(store, input));
 }
 
 function applyReviewResolution(store: TaskDecisionStore, { expectedVersion, record }: ReviewResolution): boolean {
@@ -81,11 +85,11 @@ export function existingTakeoverResult(store: TaskDecisionStore, actorId: string
 }
 
 export function takeoverResultHandler(store: TaskDecisionStore) {
-  return defineInput('command', takeoverResultKind, takeoverResult, input => applyTakeoverResult(store, input));
+  return defineInput(takeoverResultMessage, input => applyTakeoverResult(store, input));
 }
 
 export function submitTakeoverResult(submit: InputSubmitter, input: TakeoverResult) {
-  return submit(createInput<ReturnType<typeof applyTakeoverResult>>(takeoverResultKind, input, input.actorId));
+  return submit(takeoverResultMessage.create<ReturnType<typeof applyTakeoverResult>>(input, input.actorId));
 }
 
 function applyTakeoverResult(store: TaskDecisionStore, { actorId, command: input, previous, evidence }: TakeoverResult) {

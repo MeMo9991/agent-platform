@@ -1,6 +1,8 @@
 import type { AgentEvent, Run } from '../worker/model.js';
 import type { Task, TaskState } from './model.js';
-import type { KernelSignal } from '../kernel/model.js';
+export type RecoveryObservation = { kind: 'unknown'; reason: string } |
+  { kind: 'finished'; sessionId: string; exitCode: number };
+
 
 export type WorkflowDecision = { state?: TaskState; queueStage?: 'investigate' | 'develop' | 'verify' | 'functional_verify' | 'review';
   needsScopeApproval?: boolean; needsManualDeliveryApproval?: boolean; reason?: string };
@@ -78,7 +80,7 @@ export function decideAgentEvent(task: Task, run: Run, event: AgentEvent, hasPen
 }
 
 export function decideRunRecovery(task: Task, run: Run,
-  observation: NonNullable<Extract<KernelSignal, { kind: 'recovery' }>['observation']>,
+  observation: RecoveryObservation,
   hasOpenQuestion: boolean): 'pause' | 'keep_paused' | 'confirm_termination' | 'question_wait' | 'result' {
   if (run.taskId !== task.id || run.iteration !== task.iteration)
     throw new Error('Recovery does not match the Task and Run');

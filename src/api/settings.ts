@@ -1,10 +1,10 @@
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
-import { stage5PreflightRepositories, type PlatformConfig } from '../bootstrap/config/config.js';
-import { readConfigDocuments, type ConfigPaths } from '../bootstrap/config/documents.js';
-import { devopsCredentials, readCredentials, writeCredentials } from '../bootstrap/credentials/devops-credentials.js';
-import { readCodeHostGroupToken, readCodeHostToken, writeCodeHostGroupToken } from '../bootstrap/credentials/code-host-credentials.js';
-import { readQoderPat, writeQoderPat } from '../bootstrap/credentials/qoder-credentials.js';
+import { stage5PreflightRepositories, type PlatformConfig } from '../configuration/config.js';
+import { readConfigDocuments, type ConfigPaths } from '../configuration/documents.js';
+import { devopsCredentials, readCredentials, writeCredentials } from '../infrastructure/credentials/devops-credentials.js';
+import { readCodeHostGroupToken, readCodeHostToken, writeCodeHostGroupToken } from '../infrastructure/credentials/code-host-credentials.js';
+import { readQoderPat, writeQoderPat } from '../infrastructure/credentials/qoder-credentials.js';
 
 export const settingsGroup = z.enum(['projectGroupToken', 'qoderPat', 'devopsCredentials']);
 export type SettingsGroup = z.infer<typeof settingsGroup>;
@@ -56,7 +56,7 @@ export function readSettings(paths: SettingsPaths, { active, externalDevopsAuth 
     groups: { projectGroups: publicProjectGroups(platform), schedules: schedules.tasks,
       agents: platform.agents, budget: platform.budget, policyRef: platform.policyRef,
       releasePipelines: platform.releasePipelines, review: platform.review ?? null,
-      instance: { port: platform.interaction?.port, capabilities },
+      instance: { port: platform.interaction?.port, capabilities, delivery: platform.delivery },
     },
     protected: { actorId: platform.interaction?.actorId, roles: platform.interaction?.roles,
       credentialFileConfigured: Boolean(platform.interaction?.credentialFile),

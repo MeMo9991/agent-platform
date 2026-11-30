@@ -1,6 +1,6 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
-import type { AuditSink } from '../../authorization/policy/evaluate.js';
+import type { AuditSink } from '../../authorization/policy/model.js';
 
 export function createPolicyAuditSink(root: string): AuditSink {
   return entry => {

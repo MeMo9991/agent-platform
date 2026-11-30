@@ -1,14 +1,15 @@
 import { z } from 'zod';
 import { statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import { id } from '../../shared/model.js';
-import { repositoryConfig, type CodeHost } from '../../repository-ci/model.js';
-import { groupVerification, groupVerifier } from '../../agent/worker/group-verifiers.js';
-import { readCodeHostGroupToken, readCodeHostToken } from '../credentials/code-host-credentials.js';
-import { reviewConfig } from '../../authorization/policy/config.js';
-import type { ReleasePipeline } from '../../repository-ci/model.js';
-import { agentModel, type AgentRunner } from '../../agent/worker/model.js';
-import type { PollingSource, PushSource } from '../../event/model.js';
+import { id } from '../shared/model.js';
+import { repositoryConfig, type CodeHost } from '../repository-ci/model.js';
+import { groupVerification } from '../agent/worker/verification.js';
+import { groupVerifier } from '../agent/worker/group-verifiers.js';
+import { readCodeHostGroupToken, readCodeHostToken } from '../infrastructure/credentials/code-host-credentials.js';
+import { reviewConfig } from '../authorization/policy/config.js';
+import type { ReleasePipeline } from '../repository-ci/model.js';
+import { agentModel, type AgentRunner } from '../agent/worker/model.js';
+import type { PollingSource, PushSource } from '../event/model.js';
 
 export type RegisteredSource =
   | { mode: 'polling'; source: PollingSource }
@@ -48,7 +49,7 @@ export const projectGroup = z.object({ projectKey: id,
 export const devopsSourceConfig = z.object({
   businessProjectId: z.number().int().positive(), pageSize: z.number().int().positive().optional(),
 }).strict();
-const sourceConfig = z.object({ id, kind: id, configRef: id, enabled: z.boolean(),
+const sourceConfig = z.object({ id: id.refine(value => !value.startsWith('manual:'), 'Reserved source ID'), kind: id, configRef: id, enabled: z.boolean(),
   projectKey: id.optional(), devops: devopsSourceConfig.optional() });
 export const devopsDefectSource = sourceConfig.safeExtend({
   kind: z.literal('devops-defect'), projectKey: id, devops: devopsSourceConfig,
@@ -59,6 +60,7 @@ export const platformFields = { repositories: z.array(repositoryConfig).default(
   interaction: z.object({ actorId: id, roles: z.array(z.enum(['answer', 'route', 'approve', 'reopen', 'submit', 'command', 'configure'])),
     credentialFile: id, port: z.number().int().min(1).max(65535) }).optional(),
   review: reviewConfig.optional(),
+  delivery: z.strictObject({ scheduleEnabled: z.boolean().default(true) }).default({ scheduleEnabled: true }),
   cache: z.object({ root: id.optional() }).optional(),
   releasePipelines: z.array(z.object({ repoKey: id, environment: id, configRef: id })).default([]),
   budget: z.object({ maxRunMs: z.number().int().positive(), maxConcurrentRuns: z.number().int().positive().default(2),
@@ -77,6 +79,7 @@ export const platformConfig = z.object(platformFields)
         new Set(devopsProjects).size !== devopsProjects.length ||
         value.projectGroups.some(group => group.repoKeys.some(repoKey => !repositories.some(repo => repo.repoKey === repoKey)) ||
           (group.defaultRepoKey && !group.repoKeys.includes(group.defaultRepoKey))) ||
+        value.sources.some(source => source.projectKey && !groups.has(source.projectKey)) ||
         value.sources.some(source => source.kind === 'devops-defect' &&
           (!source.projectKey || !source.devops || !groups.has(source.projectKey))) ||
         new Set(value.sources.map(item => item.id)).size !== value.sources.length ||

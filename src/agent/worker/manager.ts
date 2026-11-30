@@ -11,7 +11,8 @@ import { bindingOfRun, reviewEvidence, functionalVerificationEvidence, type exec
 import type { SkillLoader } from '../../skills/model.js';
 import { decide, policyWarning, shouldWarn } from '../../authorization/policy/evaluate.js';
 import type { ResolvedReview } from '../../authorization/policy/config.js';
-import type { SqliteStore } from '../../storage/sqlite/store.js';
+import type { TaskRecord } from '../task/model.js';
+import type { SourceFact } from '../../event/model.js';
 import type { AttachmentReader, AttachmentRef } from '../../event/model.js';
 
 export type ExecutionAttestation = z.infer<typeof executionAttestation>;
@@ -63,11 +64,37 @@ export interface ExecutionBoundary {
     logRef: string; terminationConfirmed: boolean } | undefined>;
   release?(proof: ExecutionAttestation): Promise<void>;
 }
-type WorkerStore = Pick<SqliteStore, 'claimRun' | 'get' | 'getRecord' | 'getRun' | 'getTask' | 'openQuestionForRun' |
-  'renewRunLease' | 'replaceRun' | 'saveRecord' | 'setAnswerStatus' | 'setEventLinkStatus' | 'setTaskBaseRef' |
-  'firstDevelopmentBase' | 'recoverableRunIds' | 'runningRunIds' | 'workerEventLinks' | 'eventLinkStatus' |
-  'pendingRunAnswers' | 'workerAnswers' | 'recentSuccessfulRunIds' | 'recentDevelopmentIds' | 'reopenRecordId' |
-  'checksForSubject' | 'verifiedDevelopment' | 'hasPolicyWarning' | 'hasInFlightStop'> & StopExecutionStore;
+export interface WorkerStore extends StopExecutionStore {
+  claimRun(workerId: string, at: string, leaseUntil: string, limits: {
+    maxConcurrentRuns: number; perRepoConcurrentRuns: number; perAgentConcurrentRuns: number; reservedHumanResume: number;
+  }, agentKinds: readonly string[], stages?: readonly Run['stage'][],
+  stageFilter?: (run: Run, task: Task) => boolean): Run | undefined;
+  get(id: string): SourceFact | undefined;
+  getRecord(id: string): TaskRecord | undefined;
+  getRun(id: string): Run | undefined;
+  openQuestionForRun(runId: string): TaskRecord | undefined;
+  renewRunLease(runId: string, workerId: string, leaseUntil: string): void;
+  replaceRun(run: Run, expectedStatus: Run['status']): void;
+  saveRecord(record: TaskRecord): void;
+  setAnswerStatus(recordId: string, from: 'pending', to: 'delivered' | 'uncertain'): void;
+  setEventLinkStatus(taskId: string, eventId: string, from: 'pending' | 'delivered' | 'uncertain',
+    to: 'delivered' | 'handled' | 'uncertain' | 'handback'): void;
+  setTaskBaseRef(taskId: string, sha: string): void;
+  firstDevelopmentBase(taskId: string): string | undefined;
+  recoverableRunIds(workerId: string): string[];
+  runningRunIds(workerId: string): string[];
+  workerEventLinks(taskId: string): { eventId: string; status: string }[];
+  eventLinkStatus(taskId: string, eventId: string): string | undefined;
+  pendingRunAnswers(runId: string): Extract<TaskRecord, { kind: 'answer' }>[];
+  workerAnswers(taskId: string): Extract<TaskRecord, { kind: 'answer' }>[];
+  recentSuccessfulRunIds(taskId: string, excludedRunId: string): string[];
+  recentDevelopmentIds(taskId: string): string[];
+  reopenRecordId(taskId: string, iteration: number): string | undefined;
+  checksForSubject(taskId: string, sha: string): Extract<TaskRecord, { kind: 'check' }>[];
+  verifiedDevelopment(taskId: string, sha: string): Extract<TaskRecord, { kind: 'development' }> | undefined;
+  hasPolicyWarning(taskId: string, ruleId: string, gate: string): boolean;
+  hasInFlightStop(taskId: string): boolean;
+}
 
 export function createWorkerManager(input: { store: WorkerStore; coordinator: KernelCoordinator;
   runners: Readonly<Record<string, AgentRunner | undefined>>; enabledAgents: readonly string[];

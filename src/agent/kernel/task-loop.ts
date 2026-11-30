@@ -1,11 +1,11 @@
 import type { Subscription, Task, TaskState } from '../task/model.js';
 import type { Run } from '../worker/model.js';
-import type { SourceEvent } from '../../event/model.js';
+import type { SourceEvent } from './source-event.js';
 import type { RouteDecision } from '../router/model.js';
 import { randomUUID } from 'node:crypto';
 import { investigationMandate } from '../../authorization/model.js';
 import { continuationReopenStates } from '../task/transition.js';
-import type { routeReviewDecision } from '../../interaction/model.js';
+import type { approvalRequest, routeReviewDecision } from '../../interaction/model.js';
 import type { z } from 'zod';
 import { planLinkedEventRun, planSourceReopen, planTaskIntake } from './task-lifecycle.js';
 
@@ -23,7 +23,7 @@ export interface RoutePlan {
   taskId?: string;
   transitions?: readonly { state: TaskState; reason: string }[];
   subscriptions?: readonly Subscription[];
-  investigationApprovalId?: string;
+  investigationApproval?: Extract<z.infer<typeof approvalRequest>, { kind: 'investigation' }>;
   continuation?: { policyVersion: string; reopen?: { previous: Task; next: Task; run: Run } };
 }
 
@@ -43,7 +43,9 @@ export function planRoute(event: SourceEvent, decision: RouteDecision, owner: Ta
     if (event.threadKey) subscriptions.push({ taskId: task.id, sourceId: event.sourceId,
       targetKind: 'thread', targetKey: event.threadKey, mode: 'handle' });
     return { decision, task, taskId: task.id, subscriptions,
-      investigationApprovalId: investigationApproval ? randomUUID() : undefined,
+      investigationApproval: investigationApproval ? { kind: 'investigation', id: randomUUID(),
+        taskId: task.id, eventId: event.id, iteration: task.iteration, policyVersion: task.mandate.policyVersion,
+        reason: '定时扫描发现此事件，请确认是否开始调查。' } : undefined,
       ...planTaskIntake(task, event.id, agentKind, at, investigationApproval) };
   }
   if (decision.kind === 'existing_task') {

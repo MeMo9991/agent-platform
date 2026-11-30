@@ -8,3 +8,5 @@ export type PolicyContext = { gate: Gate; repoKey: string; taskId?: string; runI
   checks?: readonly CheckFact[]; review?: ReviewFact };
 export type PolicyHook = { id: string; gates: readonly Gate[];
   evaluate(ctx: PolicyContext, config: import('./config.js').ReviewConfig): Decision | undefined };
+
+export type AuditSink = (entry: Record<string, unknown>) => void;

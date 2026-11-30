@@ -1,17 +1,12 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import type { PlatformConfig } from '../config/config.js';
+import type { PlatformConfig } from '../../configuration/config.js';
 import type { SqliteStore } from '../../storage/sqlite/store.js';
 import { pruneWorkspaces, type PruneWorkspacesResult } from './prune-workspaces.js';
 
 const exec = promisify(execFile);
 
-export interface AgentLinkStatus {
-  kind: string;
-  linked: boolean;
-  detail: string;
-  checkedAt: string;
-}
+import type { AgentLinkStatus } from '../../agent/worker/model.js';
 
 export interface StartupResult {
   prune?: PruneWorkspacesResult;

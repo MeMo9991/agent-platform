@@ -131,7 +131,8 @@ test('verified ordinary diff waits for PR approval before any push and merge sti
     const plan = planRoute(claimed, { kind: 'new_task', repoKey: repo.repoKey, contextTaskIds: [], mandate },
       undefined, false, 'qoder', at, true);
     assert.throws(() => store.saveTask(plan.task!), /intake route/);
-    store.commitRoute(eventId, { ...plan, taskId: 'task', task: { ...plan.task!, id: 'task' }, subscriptions: [] }, at);
+    store.commitRoute(eventId, { ...plan, taskId: 'task', task: { ...plan.task!, id: 'task' },
+      investigationApproval: { ...plan.investigationApproval!, taskId: 'task' }, subscriptions: [] }, at);
     const fixture = { ...store.getTask('task')!, state: 'ready_to_merge', baseRef: baseSha };
     store.db.prepare("UPDATE task SET state='ready_to_merge',base_ref=?,payload_json=? WHERE id='task'")
       .run(baseSha, JSON.stringify(fixture));

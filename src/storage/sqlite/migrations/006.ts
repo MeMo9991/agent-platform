@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { defectRevision } from '../../../event/sources/devops/defects.js';
-import type { SourceEvent } from '../../../event/model.js';
+import type { SourceEvent } from '../../../agent/kernel/source-event.js';
 
 export function migrateSourceRevisions(db: DatabaseSync, readEvent: (id: string) => SourceEvent | undefined): void {
   const rows = db.prepare(`SELECT e.id FROM source_event e JOIN event_source s ON s.id=e.source_id

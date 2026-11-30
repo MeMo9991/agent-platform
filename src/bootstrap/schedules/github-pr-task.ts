@@ -1,8 +1,8 @@
 import type { EventIngress } from '../../event/model.js';
 import { pollSource } from '../../event/poll.js';
 import { createGithubPrSource } from '../../event/sources/github/pulls.js';
-import type { PlatformConfig } from '../config/config.js';
-import type { TaskHandler } from './scheduler.js';
+import type { PlatformConfig } from '../../configuration/config.js';
+import type { TaskHandler } from '../../configuration/schedules.js';
 
 export function createGithubPrTask(platform: PlatformConfig, ingress: EventIngress,
   hasOpenedChange: (repoKey: string, changeId: string) => boolean,

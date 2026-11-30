@@ -1,4 +1,4 @@
-import type { SourceEvent } from '../../event/model.js';
+import type { SourceFact } from '../../event/model.js';
 import type { TaskMandate } from '../task/model.js';
 import { investigationMandate } from '../../authorization/model.js';
 import type { Task, Subscription } from '../task/model.js';
@@ -7,9 +7,9 @@ import type { RouteDecision, TaskCandidateFinder } from './model.js';
 type Match = { task: Task; subscription: Subscription };
 const ended = new Set(['released', 'closed', 'cancelled']);
 
-export function routeEvent(event: SourceEvent, matches: readonly Match[], trustedRepoKey: string | readonly string[] | undefined,
+export function routeEvent(event: SourceFact, matches: readonly Match[], trustedRepoKey: string | readonly string[] | undefined,
   policyVersion: string, ruleRef: string, findCandidates: TaskCandidateFinder['find'],
-  excludedTaskId?: string, autoMandate?: (event: SourceEvent) => TaskMandate | undefined): RouteDecision {
+  excludedTaskId?: string, autoMandate?: (event: SourceFact) => TaskMandate | undefined): RouteDecision {
   const repoKey = typeof trustedRepoKey === 'string' ? trustedRepoKey
     : event.repoKey && trustedRepoKey?.includes(event.repoKey) ? event.repoKey : undefined;
   if (!repoKey || (event.repoKey && event.repoKey !== repoKey))

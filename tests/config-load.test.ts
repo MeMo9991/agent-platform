@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { previewConfigMigration } from '../src/bootstrap/config/migrate.js';
-import { readConfigDocuments } from '../src/bootstrap/config/documents.js';
-import { loadConfiguration } from '../src/bootstrap/config/load.js';
+import { previewConfigMigration } from '../src/configuration/migrate.js';
+import { readConfigDocuments } from '../src/configuration/documents.js';
+import { loadConfiguration } from '../src/configuration/load.js';
 import { readSettings } from '../src/api/settings.js';
 
 test('new instances can load defaults without creating configuration or runtime files', () => {
@@ -152,5 +152,48 @@ test('legacy local JSON migrates to YAML and startup rejects both formats togeth
     assert.throws(() => loadConfiguration(root, {}), /Map keys must be unique/);
     writeFileSync(yaml, 'platform: &platform {}\ntools: *platform\n');
     assert.throws(() => loadConfiguration(root, {}), /alias/i);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('delivery policy compatibility preserves repository, source, event kind and explicit-off boundaries through migration', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-platform-delivery-policy-'));
+  try {
+    mkdirSync(join(root, 'config'));
+    const json = join(root, 'config/local.json');
+    const repository = (repoKey: string, provider = 'gitlab', extra = {}) => ({ repoKey, provider,
+      hostUrl: 'https://example.test', projectRef: `team/${repoKey}`, targetBranch: 'main', credentialsRef: 'unconfigured',
+      autoPr: { enabled: true, allowedPrefixes: [] }, ...extra });
+    writeFileSync(json, JSON.stringify({ platform: { interaction: false, delivery: { scheduleEnabled: false },
+      projectGroups: [{ projectKey: 'project', repositories: [repository('legacy'),
+        repository('off', 'gitlab', { scheduledApprovalSources: [] }),
+        repository('explicit', 'github', { scheduledApprovalSources: ['stopped'] }),
+        repository('github', 'github'), repository('no-auto', 'gitlab', { autoPr: { enabled: false, allowedPrefixes: [] } })] }],
+    }, schedules: [
+      { id: 'active', kind: 'devops-defect-poll', projectKey: 'project', businessProjectId: 1,
+        enabled: true, runOnStart: false, intervalSeconds: 60 },
+      { id: 'stopped', kind: 'devops-defect-poll', projectKey: 'other', businessProjectId: 2,
+        enabled: false, runOnStart: false, intervalSeconds: 60 },
+    ] }));
+    // The second source needs its own project because duplicate scans are rejected.
+    const raw = JSON.parse(readFileSync(json, 'utf8'));
+    raw.platform.projectGroups.push({ projectKey: 'other', repositories: [] });
+    writeFileSync(json, JSON.stringify(raw));
+    const original = loadConfiguration(root, {});
+    const repos = Object.fromEntries(original.platform.repositories.map(repo => [repo.repoKey, repo]));
+    assert.deepEqual(repos.legacy.scheduledApprovalSources, ['active']);
+    assert.deepEqual(repos.legacy.scheduledApprovalEventKinds, ['bug']);
+    assert.deepEqual(repos.off.scheduledApprovalSources, []);
+    assert.deepEqual(repos.explicit.scheduledApprovalSources, ['stopped']);
+    assert.equal(repos.explicit.scheduledApprovalEventKinds, undefined);
+    assert.deepEqual(repos.github.scheduledApprovalSources, []);
+    assert.deepEqual(repos['no-auto'].scheduledApprovalSources, []);
+    const yaml = previewConfigMigration(root, original).yaml;
+    assert.match(yaml, /scheduledApprovalEventKinds:/);
+    writeFileSync(join(root, 'config/local.yaml'), yaml);
+    rmSync(json);
+    const migrated = loadConfiguration(root, {});
+    assert.deepEqual(migrated.platform, original.platform);
+    assert.equal(migrated.platform.delivery.scheduleEnabled, false);
+    assert.equal(migrated.platform.interaction, undefined);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

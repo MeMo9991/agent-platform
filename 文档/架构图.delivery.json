@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "b87fa7ce-61d0-47a6-854f-e9a15213cd21",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "/private/tmp/agent-platform-architecture-html-20261130/candidate.json",
+  "output": "/Users/suijiaxuan/Program/Project/Python/Personal/agent-platform/文档/架构图.html",
+  "specification": {
+    "sha256": "63228be6a8a7c4644c82a2d19460acaf22366247b33cf95d09a00e50e5e7e1b9",
+    "bytes": 17854
+  },
+  "artifact": {
+    "sha256": "f02b99ea5c0a275720573a27b0178e3a45860a90e70906887f77eedff4cd4118",
+    "bytes": 866270
+  }
+}

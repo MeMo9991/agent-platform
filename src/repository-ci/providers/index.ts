@@ -1,4 +1,5 @@
-import type { PlatformConfig } from '../../bootstrap/config/config.js';
+import type { z } from 'zod';
+import type { repositoryConfig } from '../model.js';
 import type { CodeHost } from '../model.js';
 import { createGitHubCodeHost } from './github.js';
 import { createGitLabCodeHost } from './gitlab.js';
@@ -15,9 +16,9 @@ export function codeHostPushUsername(provider: string): string {
   return registered.pushUsername;
 }
 
-export function createCodeHosts(config: PlatformConfig, fetcher: typeof fetch = fetch): Readonly<Record<string, CodeHost>> {
+export function createCodeHosts(repositories: readonly z.infer<typeof repositoryConfig>[], fetcher: typeof fetch = fetch): Readonly<Record<string, CodeHost>> {
   const hosts: Record<string, CodeHost> = {};
-  for (const repo of config.repositories) {
+  for (const repo of repositories) {
     if (hosts[repo.repoKey]) throw new Error(`Duplicate repository ${repo.repoKey}`);
     const provider = providers.get(repo.provider);
     if (!provider) throw new Error(`Unknown provider for ${repo.repoKey}`);

@@ -1,9 +1,10 @@
+import { defineMessage, type InputSubmitter } from '../../event/message.js';
 import { z } from 'zod';
 import { id, timestamp } from '../../shared/model.js';
 import { approvalRequest } from '../../interaction/model.js';
 import { changeRef, changeSnapshot } from '../../repository-ci/model.js';
 import type { Task, TaskRecord } from '../task/model.js';
-import { createInput, defineInput, type InputSubmitter } from './input-inbox.js';
+import { defineInput } from './input-inbox.js';
 import { applyTaskLifecycle, type TaskLifecycleStore } from './task-lifecycle.js';
 
 const sha = z.string().regex(/^[a-f0-9]{40}$/);
@@ -40,6 +41,8 @@ const deliveryFact = z.discriminatedUnion('kind', [
 ]);
 export type DeliveryCommand = z.infer<typeof deliveryCommand>;
 export type DeliveryFact = z.infer<typeof deliveryFact>;
+const deliveryCommandMessage = defineMessage('command', deliveryCommandKind, z.object({ value: deliveryCommand }));
+const deliveryFactMessage = defineMessage('fact', deliveryFactKind, z.object({ value: deliveryFact }));
 type Effect = Extract<TaskRecord, { kind: 'effect' }>;
 type ApprovalRequest = z.infer<typeof approvalRequest>;
 
@@ -83,18 +86,18 @@ export function claimOpenDispatch(store: DeliveryDispatchStore) {
 export function deliveryHandlers(store: DeliveryInputStore, policyVersion: string, canWrite: (repoKey: string) => boolean) {
   const apply = ({ value }: { value: DeliveryCommand | DeliveryFact }) => applyDeliveryInput(store, value, policyVersion, canWrite);
   return [
-    defineInput('command', deliveryCommandKind, z.object({ value: deliveryCommand }), apply),
-    defineInput('fact', deliveryFactKind, z.object({ value: deliveryFact }), apply),
-    defineInput('legacy', 'delivery', z.object({ value: z.union([deliveryCommand, deliveryFact]) }), apply),
+    defineInput(deliveryCommandMessage, apply),
+    defineInput(deliveryFactMessage, apply),
+    defineInput(defineMessage('legacy', 'delivery', z.object({ value: z.union([deliveryCommand, deliveryFact]) })), apply),
   ];
 }
 
 export function submitDeliveryCommand(submit: InputSubmitter, value: DeliveryCommand) {
-  return submit(createInput<Effect | undefined>(deliveryCommandKind, { value }, 'delivery'));
+  return submit(deliveryCommandMessage.create<Effect | undefined>({ value }, 'delivery'));
 }
 
 export function recordDeliveryFact(submit: InputSubmitter, value: DeliveryFact): void {
-  submit(createInput(deliveryFactKind, { value }, 'delivery'));
+  submit(deliveryFactMessage.create({ value }, 'delivery'));
 }
 
 export function openDeliveryBranch(taskId: string, previous: Effect | undefined): string {

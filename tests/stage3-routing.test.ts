@@ -846,7 +846,7 @@ test('trusted image reader stages an image inside the Run clone before Qoder sta
   } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-for (const limit of ['count', 'bytes'] as const) test(`image ${limit} limit stops a Run before Qoder starts`, async () => {
+for (const limit of ['count', 'bytes', 'missing-reader'] as const) test(`image ${limit} preflight stops a Run before Qoder starts`, async () => {
   const root = mkdtempSync(join(tmpdir(), 'agent-image-limit-'));
   const clone = join(root, 'clone');
   mkdirSync(join(clone, '.git'), { recursive: true });
@@ -872,14 +872,20 @@ for (const limit of ['count', 'bytes'] as const) test(`image ${limit} limit stop
       skills: { async load(ref) { return { ref, content: 'Investigate safely' }; } },
       boundary: { async attest(value) { return { verified: true, runId: value.runId, repoKey: value.repoKey,
         workspacePath: value.workspacePath, mode: 'read', adapterVersion: 'test', configDigest: 'test' }; } },
-      attachmentReaders: { [sourceId]: { async open() { reads++;
+      attachmentReaders: limit === 'missing-reader' ? {} : { [sourceId]: { async open() { reads++;
         return new ReadableStream({ start(controller) { controller.enqueue(bytes); controller.close(); } });
       } } },
       skillRepoPath: 'agent-platform', skillCommitSha: 'a'.repeat(40), maxRunMs: 60_000,
       limits: { maxConcurrentRuns: 2, perRepoConcurrentRuns: 2, perAgentConcurrentRuns: 2, reservedHumanResume: 1 } });
     assert.equal(await manager.tick(), true);
     assert.equal(starts, 0);
-    assert.equal(reads, limit === 'count' ? 0 : 3);
+    assert.equal(reads, limit === 'bytes' ? 3 : 0);
+    if (limit === 'missing-reader') {
+      const run = store.latestTaskRun(String(store.db.prepare('SELECT id FROM task').get()?.id))!;
+      assert.equal(run.status, 'paused');
+      const report = store.db.prepare("SELECT payload_json FROM task_record WHERE run_id=? AND kind='agent_report'").get(run.id);
+      assert.match(String(report?.payload_json), /Attachment reader is unavailable/);
+    }
     assert.equal(store.db.prepare("SELECT status FROM task_record WHERE event_id=? AND kind='event_link'").get(incoming.eventId)?.status, 'pending');
     assert.equal(existsSync(join(clone, '.git', 'agent-input')), false);
   } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
@@ -1095,6 +1101,39 @@ test('Source continuation reopens the same completed Task once per observed stat
     const other = store.accept(snapshot('open', '其他项目', '2026-11-25T10:06:00Z', 43));
     assert.equal(loop.processOne(), true);
     assert.equal(store.get(other.eventId)?.status, 'needs_human');
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM task').get()?.n, 1);
+  } finally { store.close(); }
+});
+
+test('kernel supplies investigation approval content and invalid route approvals roll back atomically', () => {
+  const store = new SqliteStore(':memory:', { [sourceId]: [] });
+  try {
+    store.registerSource(sourceId, 'fixture', 'fixture', true);
+    const { eventId } = store.accept(event);
+    const at = new Date().toISOString();
+    const claimed = store.claimEvent(at, new Date(Date.now() + 60_000).toISOString())!;
+    const decision = { kind: 'new_task' as const, repoKey: 'agent-platform', contextTaskIds: [],
+      mandate: investigationMandate(eventId, 'agent-platform', event.title, 'p1', 'test-rule') };
+    const plan = planRoute(claimed, decision, undefined, false, 'qoder', at, true);
+    assert.ok(plan.investigationApproval);
+    assert.equal(plan.run, undefined);
+    for (const patch of [{ taskId: 'other-task' }, { eventId: 'other-event' }, { iteration: 2 }, { policyVersion: 'stale' }]) {
+      assert.throws(() => store.commitRoute(eventId, { ...plan,
+        investigationApproval: { ...plan.investigationApproval!, ...patch } }, at));
+      assert.equal(store.getTask(plan.taskId!), undefined);
+      assert.equal(store.get(eventId)?.status, 'routing');
+      assert.equal(store.db.prepare('SELECT count(*) AS n FROM task_record').get()?.n, 0);
+    }
+    assert.throws(() => store.commitRoute(eventId, { ...plan,
+      investigationApproval: { ...plan.investigationApproval!, kind: 'scope_change' } as unknown as typeof plan.investigationApproval }, at),
+    /does not belong/);
+    const request = { ...plan.investigationApproval!, reason: 'Kernel supplied reason' };
+    store.commitRoute(eventId, { ...plan, investigationApproval: request }, at);
+    const saved = store.getRecord(request.id);
+    assert.equal(saved?.kind, 'approval_request');
+    if (saved?.kind === 'approval_request') assert.deepEqual(saved.request, request);
+    assert.equal(store.getTask(plan.taskId!)?.state, 'waiting_human');
+    assert.throws(() => store.commitRoute(eventId, plan, at), /not claimed/);
     assert.equal(store.db.prepare('SELECT count(*) AS n FROM task').get()?.n, 1);
   } finally { store.close(); }
 });

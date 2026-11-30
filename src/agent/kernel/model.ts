@@ -1,10 +1,11 @@
+import type { InputSubmitter } from '../../event/message.js';
 import { z } from 'zod';
 import { id } from '../../shared/model.js';
 import { agentEvent, developmentEvidence, verificationEvidence, functionalVerificationEvidence, reviewEvidence } from '../worker/model.js';
 import type { RunBinding, RunExecution } from '../worker/model.js';
 import { humanResponse } from '../../interaction/model.js';
 import type { reopenTaskCommand } from '../../interaction/model.js';
-import type { InputSubmitter } from './input-inbox.js';
+
 
 export const agentReport = z.object({ taskId: id, event: agentEvent });
 export const runRecovery = z.object({ taskId: id, runId: id.optional(), effectRecordId: id.optional(),

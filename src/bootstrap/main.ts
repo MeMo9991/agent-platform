@@ -1,8 +1,8 @@
 import { relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createScheduledRuntime } from './schedules/start-schedules.js';
-import { loadConfiguration } from './config/load.js';
-import { previewConfigMigration } from './config/migrate.js';
+import { loadConfiguration } from '../configuration/load.js';
+import { previewConfigMigration } from '../configuration/migrate.js';
 import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { createKernelCoordinator } from '../agent/kernel/coordinator.js';
@@ -16,12 +16,11 @@ import { createMacQoderRuntime } from '../agent/worker/mac-sandbox.js';
 import { createGitWorkspaceManager } from '../agent/worker/workspace.js';
 import { createGitSkillLoader } from '../skills/git-loader.js';
 import { execFileSync } from 'node:child_process';
-import { createDevopsAttachmentReader } from '../event/sources/devops/attachment.js';
 import { startWorkerExecutionLoops, startWorkerLoop } from './runtime/worker-loop.js';
 import { runStartupTasks } from './runtime/startup-tasks.js';
 import { acquireInstanceLock } from './runtime/instance-lock.js';
 import { createManualAttachmentReader } from '../event/sources/manual/attachment.js';
-import { createRepositorySelector } from './config/repository-selection.js';
+import { createRepositorySelector } from '../configuration/repository-selection.js';
 import { codeHostControlPaths, createCodeHosts } from '../repository-ci/providers/index.js';
 import { gitDelivery } from '../repository-ci/providers/git-delivery.js';
 import { createDeliveryRuntime } from '../authorization/delivery-runtime.js';
@@ -29,10 +28,10 @@ import { resolveReview } from '../authorization/policy/config.js';
 import { decide } from '../authorization/policy/evaluate.js';
 import { createPolicyAuditSink } from './runtime/policy-audit.js';
 import { autoPrMandate, autoPrRuleRef } from '../authorization/auto-pr.js';
-import { authorizationHeaders as defaultAuthorizationHeaders } from './credentials/devops-credentials.js';
-import { configuredGroupVerifier, configuredLocalVerification, stage5PreflightRepositories } from './config/config.js';
+import { authorizationHeaders as defaultAuthorizationHeaders } from '../infrastructure/credentials/devops-credentials.js';
+import { configuredGroupVerifier, configuredLocalVerification, stage5PreflightRepositories } from '../configuration/config.js';
 import type { GroupWorkspaceConfig } from '../agent/worker/workspace.js';
-import type { GroupVerifier } from '../agent/worker/group-verifiers.js';
+import type { GroupVerifier } from '../agent/worker/verification.js';
 
 const root = process.cwd();
 const config = loadConfiguration(root);
@@ -63,14 +62,17 @@ const instanceLock = await acquireInstanceLock(database, () => {
 });
 let stopRuntime: (() => Promise<void>) | undefined;
 try {
-const authorizationHeaders = authProvider
-  ? await (async () => {
-      const provider: unknown = await import(pathToFileURL(authProvider).href);
-      const fn = (provider as { authorizationHeaders?: unknown }).authorizationHeaders;
-      if (typeof fn !== 'function') throw new Error('Authorization provider must export authorizationHeaders()');
-      return fn as () => Promise<HeadersInit>;
-    })()
-  : defaultAuthorizationHeaders;
+let authorizationProvider: Promise<() => Promise<HeadersInit>> | undefined;
+const authorizationHeaders = () => {
+  if (!authProvider) return defaultAuthorizationHeaders();
+  authorizationProvider ??= (async () => {
+    const provider: unknown = await import(pathToFileURL(authProvider).href);
+    const fn = (provider as { authorizationHeaders?: unknown }).authorizationHeaders;
+    if (typeof fn !== 'function') throw new Error('Authorization provider must export authorizationHeaders()');
+    return fn as () => Promise<HeadersInit>;
+  })();
+  return authorizationProvider.then(read => read());
+};
 
 const runtime = createScheduledRuntime(database, config.platform, config.schedules, authorizationHeaders,
   (taskId, error) => { console.error(`Scheduled task ${taskId} failed`, error); });
@@ -78,12 +80,10 @@ stopRuntime = runtime.stop;
 const platform = runtime.platform;
 
 const reviewPolicy = resolveReview(platform.review, platform.policyRef, createPolicyAuditSink(runtimeRoot));
-const sourceRepoKeys = Object.fromEntries(platform.sources.filter(source => source.projectKey)
-  .map(source => [source.id, platform.projectGroups.find(group => group.projectKey === source.projectKey)!.repoKeys]));
+const sourceRepoKeys = runtime.sourceRepoKeys;
 const trustedRepoBySource: Record<string, string | readonly string[]> = { ...sourceRepoKeys };
 for (const repo of platform.repositories) trustedRepoBySource[`manual:${repo.repoKey}`] = repo.repoKey;
-const attachmentReaders = Object.fromEntries(platform.sources.filter(item => item.enabled && item.kind === 'devops-defect')
-  .map(item => [item.id, createDevopsAttachmentReader(item.id, authorizationHeaders)]));
+const attachmentReaders = runtime.attachmentReaders;
 const imageDirectory = resolve(runtimeRoot, 'manual-images');
 await mkdir(imageDirectory, { recursive: true, mode: 0o700 });
 for (const repo of platform.repositories) attachmentReaders[`manual:${repo.repoKey}`] =
@@ -103,7 +103,7 @@ const runners = { qoder: createQoderRunner(qoderRuntime?.launcher ?? unavailable
   resolve(runtimeRoot, 'logs'), qoderAgent?.model) };
 const agentKind = 'qoder';
 const stage5WorkerEnabled = capabilities.stage5Worker;
-const codeHosts = createCodeHosts(platform);
+const codeHosts = createCodeHosts(platform.repositories);
 const stage5WritableRepos = new Set<string>();
 if (capabilities.stage5Writes) {
   let checkingRepo: string | undefined;
@@ -192,9 +192,7 @@ const delivery = createDeliveryRuntime({ store: runtime.store, kernel: coordinat
     sensitivePaths: [...codeHostControlPaths, ...(repo.sensitivePaths ?? [])] }])),
   hosts: codeHosts, workspace, policyVersion: platform.policyRef, git: gitDelivery,
   writableRepos: stage5WritableRepos, reviewPolicy,
-  reposWithCredentials: () => stage5PreflightRepositories(platform).map(repo => repo.repoKey),
-  scheduledDefectSources: new Set(config.schedules.tasks.filter(task =>
-    task.enabled && task.kind === 'devops-defect-poll').map(task => task.id)) });
+  reposWithCredentials: () => stage5PreflightRepositories(platform).map(repo => repo.repoKey) });
 const platformVerifyEnabled = platform.repositories.some(repo => repo.verify?.mode === 'platform') ||
   Object.keys(groupChecks).length > 0;
 const enabledStages: readonly Run['stage'][] | undefined = stage5WorkerEnabled
@@ -288,7 +286,7 @@ try { processPendingInputs(); runtime.start(); }
 catch (error) { await api?.stop(); await workerLoop.stop(); await runtime.stop(); throw error; }
 routeTimer = setInterval(processPendingInputs, 1000);
 const deliveryLoop = startWorkerLoop(delivery, 1000, error => console.error('Delivery execution failed', error));
-if (delivery.scheduleIntervalMs !== undefined) {
+if (platform.delivery.scheduleEnabled && delivery.scheduleIntervalMs !== undefined) {
   const scheduleDelivery = () => {
     try { delivery.schedule(new Date().toISOString()); }
     catch (error) { console.error('Could not submit code-host schedule', error); }

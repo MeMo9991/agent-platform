@@ -1,3 +1,4 @@
+import type { InputSubmitter } from '../event/message.js';
 import { stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import type { z } from 'zod';
@@ -5,7 +6,7 @@ import { developmentEvidence, type Run, type WorkspaceManager } from '../agent/w
 import type { Task } from '../agent/task/model.js';
 import type { ExecutionBoundary } from '../agent/worker/manager.js';
 import type { TaskCommand } from './task-command.js';
-import type { InputSubmitter } from '../agent/kernel/input-inbox.js';
+
 import { submitTakeoverResult, existingTakeoverResult, type TaskDecisionStore } from '../agent/kernel/task-decisions.js';
 
 type TakeoverResult = Extract<TaskCommand, { kind: 'takeover_result' }>;

@@ -3,17 +3,17 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readConfigDocuments } from '../src/bootstrap/config/documents.js';
-import { authorizationHeaders } from '../src/bootstrap/credentials/devops-credentials.js';
+import { readConfigDocuments } from '../src/configuration/documents.js';
+import { authorizationHeaders } from '../src/infrastructure/credentials/devops-credentials.js';
 import { readSettings, saveSettings } from '../src/api/settings.js';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
 import { createKernelCoordinator } from '../src/agent/kernel/coordinator.js';
 import { createTaskCandidateFinder } from '../src/agent/router/candidate-finder.js';
 import { startLocalApi } from '../src/api/local.js';
-import { platformConfig, projectGroup, stage5PreflightRepositories } from '../src/bootstrap/config/config.js';
+import { platformConfig, projectGroup, stage5PreflightRepositories } from '../src/configuration/config.js';
 import { credential } from '../src/repository-ci/providers/http.js';
-import { writeCodeHostToken } from '../src/bootstrap/credentials/code-host-credentials.js';
-import { readQoderPat } from '../src/bootstrap/credentials/qoder-credentials.js';
+import { writeCodeHostToken } from '../src/infrastructure/credentials/code-host-credentials.js';
+import { readQoderPat } from '../src/infrastructure/credentials/qoder-credentials.js';
 
 test('Qoder PAT settings persist privately and are readable without restart', () => {
   const directory = mkdtempSync(join(tmpdir(), 'agent-platform-qoder-pat-'));

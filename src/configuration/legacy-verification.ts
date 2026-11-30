@@ -1,4 +1,4 @@
-import type { GroupVerification } from '../../agent/worker/group-verifiers.js';
+import type { GroupVerification } from '../agent/worker/verification.js';
 
 // The old boolean selected these exact commands by key. Keep the mapping at the legacy input.
 export function legacyGroupVerification(projectKey: string): GroupVerification | undefined {

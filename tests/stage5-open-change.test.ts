@@ -1,3 +1,4 @@
+import { createInput } from '../src/event/message.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -12,7 +13,7 @@ import { gitDelivery } from '../src/repository-ci/providers/git-delivery.js';
 import { createDeliveryRequests, deliveryScheduleIntervalMs, scheduledApprovalEligible } from '../src/authorization/scheduled-delivery.js';
 import { createKernelCoordinator } from './kernel-fixture.js';
 import { claimOpenDispatch, deliveryFactKind, submitDeliveryCommand } from '../src/agent/kernel/delivery-input.js';
-import { createInput } from '../src/agent/kernel/input-inbox.js';
+
 import { startLocalApi } from '../src/api/local.js';
 import type { CodeHost } from '../src/repository-ci/model.js';
 
@@ -109,17 +110,25 @@ test('scheduled delivery uses the supplied source policy and skips rejected or s
     assert.equal(eligible(), true);
     const repo = { repoKey: 'repo', provider: 'gitlab', hostUrl: 'https://gitlab.example', projectRef: 'team/repo',
       targetBranch: 'main', credentialsRef: 'env:TEST_TOKEN', requiredChecks: [], localChecks: [],
-      autoPr: { enabled: true, allowedPrefixes: [] }, scheduledApprovalSources: [] as string[] | undefined };
+      autoPr: { enabled: true, allowedPrefixes: [] }, scheduledApprovalSources: [] as string[] | undefined,
+      scheduledApprovalEventKinds: ['other'] };
     const deliveryKernel = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
     const runtime = createDeliveryRuntime({ store, kernel: deliveryKernel, repositories: { repo }, hosts: {},
       workspace: { async prepare() { throw new Error('No clone expected'); }, async verifyAfterChecks() {} },
-      git: gitDelivery, policyVersion: 'v1', writableRepos: writable, reposWithCredentials: () => [],
-      scheduledDefectSources: new Set(['scheduled']) });
+      git: gitDelivery, policyVersion: 'v1', writableRepos: writable, reposWithCredentials: () => [] });
     runtime.schedule(new Date(slotStart + 2 * deliveryScheduleIntervalMs).toISOString());
     deliveryKernel.processPending();
     assert.equal(store.claimDeliveryWork(), undefined);
     repo.scheduledApprovalSources = undefined;
     runtime.schedule(new Date(slotStart + 3 * deliveryScheduleIntervalMs).toISOString());
+    deliveryKernel.processPending();
+    assert.equal(store.claimDeliveryWork(), undefined);
+    repo.scheduledApprovalSources = ['scheduled'];
+    runtime.schedule(new Date(slotStart + 4 * deliveryScheduleIntervalMs).toISOString());
+    deliveryKernel.processPending();
+    assert.equal(store.claimDeliveryWork(), undefined);
+    repo.scheduledApprovalEventKinds = ['bug'];
+    runtime.schedule(new Date(slotStart + 5 * deliveryScheduleIntervalMs).toISOString());
     deliveryKernel.processPending();
     assert.equal(store.claimDeliveryWork()?.operation, 'scheduled_open');
     store.saveRecord({ id: 'effect', taskId: 'task', kind: 'effect', action: 'open_pr',
@@ -241,8 +250,7 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
     const createService = () => createStage5OpenChange(store, coordinator.submitInput, { repo }, { repo: host },
       workspace, 'v1', deliveryGit, writableRepos);
     const createRuntime = () => createDeliveryRuntime({ store, kernel: coordinator, repositories: { repo }, hosts: { repo: host },
-      workspace, git: deliveryGit, policyVersion: 'v1', writableRepos, reposWithCredentials: () => ['repo'],
-      scheduledDefectSources: new Set() });
+      workspace, git: deliveryGit, policyVersion: 'v1', writableRepos, reposWithCredentials: () => ['repo'] });
     let service = createService();
     const version = () => Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('task')?.version);
     repo.requiredChecks = [];

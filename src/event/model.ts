@@ -1,7 +1,5 @@
 import { z } from 'zod';
 import { id, timestamp } from '../shared/model.js';
-import { routeCandidate, routeDecision } from '../agent/router/model.js';
-import { routeReviewDecision } from '../interaction/model.js';
 
 export const attachmentRef = z.object({
   id, kind: z.enum(['image', 'file']), sourceRef: id,
@@ -16,7 +14,7 @@ export function associationFor(event: { association?: z.infer<typeof eventAssoci
   return event.association ?? (event.metaData.association === undefined ? undefined : eventAssociation.parse(event.metaData.association));
 }
 
-export const normalizedEvent = z.object({
+export const normalizedSourceEvent = z.object({
   sourceId: id, externalId: id, revision: id, kind: id, title: id, body: z.string(),
   threadKey: id.optional(), objectKey: id.optional(), repoKey: id.optional(),
   url: z.url().optional(), occurredAt: timestamp.optional(),
@@ -27,7 +25,8 @@ export const normalizedEvent = z.object({
     context.addIssue({ code: 'custom', message: 'metaData contains a secret-shaped key or exceeds 16 KiB' });
   }
 });
-export type NormalizedSourceEvent = z.infer<typeof normalizedEvent>;
+export type NormalizedSourceEvent = z.infer<typeof normalizedSourceEvent>;
+export type SourceFact = NormalizedSourceEvent & { id: string };
 export type MetadataFields = Readonly<Record<string, readonly string[]>>;
 export function validateMetadataFields(event: NormalizedSourceEvent, allowed: MetadataFields): void {
   if (associationFor(event)?.continueTask && !event.objectKey)
@@ -37,21 +36,9 @@ export function validateMetadataFields(event: NormalizedSourceEvent, allowed: Me
       (event.association && (!fields.includes('association') || event.metaData.association !== undefined)))
     throw new Error(`Unapproved or ambiguous metadata for source ${event.sourceId}`);
 }
-export const sourceEvent = normalizedEvent.safeExtend({
-  id, status: z.enum(['pending', 'routing', 'needs_human', 'done']),
-  associationCycleId: id.optional(), leaseUntil: timestamp.optional(), receivedAt: timestamp,
-  routingData: z.looseObject({
-    excludedTaskId: id.optional(), taskId: id.optional(), humanDecision: routeReviewDecision.optional(),
-    decision: routeDecision.optional(), kind: z.enum(['existing_task', 'new_task', 'needs_human', 'ignored']).optional(),
-    candidates: z.array(routeCandidate).optional(), reason: z.string().optional(),
-  }).optional(),
-});
-export type SourceEvent = z.infer<typeof sourceEvent>;
 export const sourceCursor = z.object({ sourceId: id, value: z.string() });
 export interface EventRepository {
   accept(event: NormalizedSourceEvent): { eventId: string; duplicate: boolean };
-  get(id: string): SourceEvent | undefined;
-  listPending(limit: number): SourceEvent[];
 }
 export interface EventIngress {
   accept(event: NormalizedSourceEvent): Promise<{ eventId: string; duplicate: boolean }>;

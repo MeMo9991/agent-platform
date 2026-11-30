@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canInterruptTask } from '../web/src/shared/task-command-availability.ts';
-import type { Detail } from '../web/src/shared/types.ts';
+import { canInterruptTask } from '../web/src/shared/task-command-availability.js';
+import type { Detail } from '../web/src/shared/types.js';
 
 const detail = (state: string, records: Detail['records'] = [], runs: Detail['runs'] = []): Detail => ({
   task: { id: 'task-1', title: 'Task', scope: 'Task', repoKey: 'repo', state, iteration: 1,

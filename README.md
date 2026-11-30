@@ -72,7 +72,7 @@ fi
 
 自动开发通道只接受明确要求改代码的人工提交。按仓库配置 `autoPr.enabled` 和 `autoPr.allowedPrefixes`（以 `/` 结尾的相对目录，如 `src/`）；缺省关闭。服务仍检查独立克隆中的实际 diff、路径和敏感内容、固定 SHA 验证及独立审查。开 PR/MR 须获批准，批准前不推分支。运行时仍需开启阶段五 Worker、Qoder 写入证明和外部写操作，并配置专用 Qoder PAT 与仓库受限写令牌；修改配置后重启生效。合并仍由人在托管平台上操作。
 
-仓库的 `scheduledApprovalSources` 可指定哪些已配置来源的任务进入定时交付审批流程；空数组关闭此入口。省略时保留原 DevOps 定时缺陷到 GitLab 的触发规则。此设置不会替代人工审批。`syncExternalApproval: false` 可停止创建 PR/MR 后同步仓库端审批；默认保留原有尝试行为，尝试结果与创建回执分开记录。`sensitivePaths` 可补充高风险路径：以 `/` 结尾表示目录前缀，否则匹配具体文件；不会覆盖默认的 GitHub/GitLab CI 保护规则。
+仓库的 `scheduledApprovalSources` 可指定哪些已配置来源的任务进入定时交付审批流程；空数组关闭此入口。可用 `scheduledApprovalEventKinds` 进一步限制事件类型；省略来源列表的旧配置在读取时转换为原 DevOps 定时缺陷到 GitLab 的等价策略（仅 `bug`），迁移预览会写出该策略。此设置不会替代人工审批。`syncExternalApproval: false` 可停止创建 PR/MR 后同步仓库端审批；默认保留原有尝试行为，尝试结果与创建回执分开记录。`sensitivePaths` 可补充高风险路径：以 `/` 结尾表示目录前缀，否则匹配具体文件；不会覆盖默认的 GitHub/GitLab CI 保护规则。
 
 GitHub 扫描只按同仓库的已确认创建回执排除平台 PR，不按分支名排除。尚未写入回执的 PR（包括历史无回执的 PR）仍可能进入扫描。删除是永久操作：有排队或运行中的 Run、待处理人工请求或交付记录的任务不可删除；已排队任务需要先取消。
 
@@ -147,3 +147,5 @@ GitHub 扫描只按同仓库的已确认创建回执排除平台 PR，不按分�
 
 
 
+
+扫描、本机 API 和交付定时触发可分别关闭：`schedules[].enabled: false`、本机配置 `platform.interaction: false`、`platform.delivery.scheduleEnabled: false`。这些开关停止新触发，已受理消息和已授权工作继续消费。停扫来源的历史任务与附件读取能力保留；移除适配器的要求见[开发手册](文档/开发手册.md#契约归属与入口启停)。

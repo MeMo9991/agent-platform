@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { z } from 'zod';
-import type { SourceEvent } from '../event/model.js';
+import type { SourceFact } from '../event/model.js';
 import type { repositoryConfig } from '../repository-ci/model.js';
 import type { TaskMandate } from '../agent/task/model.js';
 
@@ -20,12 +20,12 @@ export function autoPrRuleRef(repo: Repository, policyVersion: string): string |
     repo.autoPr.allowedPrefixes, policyVersion])).digest('hex');
 }
 
-export function isManualCodeChange(event: SourceEvent, repoKey: string): boolean {
+export function isManualCodeChange(event: SourceFact, repoKey: string): boolean {
   return event.sourceId === `manual:${repoKey}` && event.repoKey === repoKey &&
     event.kind === 'manual_task' && event.attachments.length === 0 && hasCodeChangeIntent(event.body);
 }
 
-export function autoPrMandate(event: SourceEvent, repo: Repository, policyVersion: string): TaskMandate | undefined {
+export function autoPrMandate(event: SourceFact, repo: Repository, policyVersion: string): TaskMandate | undefined {
   const ruleRef = autoPrRuleRef(repo, policyVersion);
   if (!ruleRef || !isManualCodeChange(event, repo.repoKey)) return undefined;
   return { sourceEventId: event.id, repoKey: repo.repoKey, goal: event.title,
