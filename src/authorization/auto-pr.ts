@@ -15,15 +15,19 @@ export function hasCodeChangeIntent(body: string): boolean {
 }
 
 export function autoPrRuleRef(repo: Repository, policyVersion: string): string | undefined {
-  if (repo.repoKey !== 'agent-platform' || !repo.autoPr?.enabled || !repo.autoPr.allowedPrefixes.length) return undefined;
+  if (!repo.autoPr?.enabled || !repo.autoPr.allowedPrefixes.length) return undefined;
   return createHash('sha256').update(JSON.stringify([repo.repoKey, repo.targetBranch,
     repo.autoPr.allowedPrefixes, policyVersion])).digest('hex');
 }
 
+export function isManualCodeChange(event: SourceEvent, repoKey: string): boolean {
+  return event.sourceId === `manual:${repoKey}` && event.repoKey === repoKey &&
+    event.kind === 'manual_task' && event.attachments.length === 0 && hasCodeChangeIntent(event.body);
+}
+
 export function autoPrMandate(event: SourceEvent, repo: Repository, policyVersion: string): TaskMandate | undefined {
   const ruleRef = autoPrRuleRef(repo, policyVersion);
-  if (!ruleRef || event.sourceId !== `manual:${repo.repoKey}` || event.repoKey !== repo.repoKey ||
-      event.kind !== 'manual_task' || event.attachments.length || !hasCodeChangeIntent(event.body)) return undefined;
+  if (!ruleRef || !isManualCodeChange(event, repo.repoKey)) return undefined;
   return { sourceEventId: event.id, repoKey: repo.repoKey, goal: event.title,
     allowedActions: ['investigate', 'edit', 'open_pr'], maxAutoRisk: 'high', policyVersion,
     authority: { kind: 'auto_pr', ruleRef } };

@@ -22,11 +22,14 @@ export const verifyConfig = z.object({
   }
 });
 export type VerifyConfig = z.infer<typeof verifyConfig>;
-export const repositoryConfig = z.object({ repoKey: id, provider: z.enum(['github', 'gitlab']), hostUrl: z.url(),
+export const repositoryConfig = z.object({ repoKey: id, provider: id, hostUrl: z.url(),
   projectRef: id, targetBranch: id, requiredChecks: z.array(id).default([]), credentialsRef: id, localPath: id.optional(),
-  autoPr: z.object({ enabled: z.boolean(), allowedPrefixes: z.array(z.enum(['src/', 'tests/', 'web/src/'])) }).optional(),
+  autoPr: z.object({ enabled: z.boolean(), allowedPrefixes: z.array(z.string().regex(/^(?:[\w-][\w.-]*\/)+$/)) }).optional(),
+  scheduledApprovalSources: z.array(id).optional(),
+  syncExternalApproval: z.boolean().optional(),
+  sensitivePaths: z.array(id).optional(),
   localChecks: z.array(checkCommand).default([]), verify: verifyConfig.optional() });
-export const changeRef = z.object({ provider: z.enum(['github', 'gitlab']), repoKey: id, id, sourceSha: id, targetSha: id });
+export const changeRef = z.object({ provider: id, repoKey: id, id, sourceSha: id, targetSha: id });
 export const checkResult = z.object({ repoKey: id, commitSha: id, status: z.enum(['pending', 'completed']),
   conclusion: z.enum(['success', 'failure', 'unknown']), name: id.optional(), logRef: id.optional() });
 export const changeSnapshot = z.object({ change: changeRef, state: z.enum(['open', 'merged', 'closed', 'unknown']),
@@ -41,7 +44,7 @@ export const releaseSnapshot = z.object({ runRef: id, requestKey: id.optional(),
 export const releaseResult = z.object({ runRef: id, requestKey: id });
 export interface CodeHost {
   readonly repoKey: string;
-  readonly provider: 'github' | 'gitlab';
+  readonly provider: string;
   readChecks(commitSha: string): Promise<z.infer<typeof checkResult>[]>;
   readTarget?(branch: string): Promise<string>;
   readBranch?(branch: string): Promise<string | undefined>;

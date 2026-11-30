@@ -1,5 +1,3 @@
-import { appendFileSync, mkdirSync } from 'node:fs';
-import { resolve } from 'node:path';
 import type { Decision, Effect, PolicyContext, PolicyHook } from './model.js';
 import type { ResolvedReview } from './config.js';
 import { builtinHooks } from './hooks.js';
@@ -11,17 +9,6 @@ export type PolicyOutcome = { decision: Decision; enforced: boolean; mode: Polic
 
 const rank: Record<Effect, number> = { allow: 0, 'require-approval': 1, deny: 2 };
 
-export function createPolicyAuditSink(root: string): AuditSink {
-  return entry => {
-    try {
-      mkdirSync(root, { recursive: true, mode: 0o700 });
-      appendFileSync(resolve(root, 'policy-decisions.jsonl'), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
-    } catch { /* 审计失败不能影响门禁判定 */ }
-  };
-}
-
-const defaultAudit = createPolicyAuditSink('.runtime');
-let audit: AuditSink = defaultAudit;
 export function shouldWarn(outcome?: PolicyOutcome): boolean {
   return Boolean(outcome && outcome.mode === 'warn' && outcome.decision.effect !== 'allow');
 }
@@ -31,7 +18,6 @@ export function policyWarning(ctx: PolicyContext, outcome: PolicyOutcome) {
     effect: outcome.decision.effect, reason: outcome.decision.reason };
 }
 
-export function setPolicyAuditSink(sink: AuditSink | undefined): void { audit = sink ?? defaultAudit; }
 
 function gateDecision(ctx: PolicyContext, config: ResolvedReview['config']): Decision {
   if (ctx.gate === 'merge')
@@ -49,7 +35,7 @@ function gateDecision(ctx: PolicyContext, config: ResolvedReview['config']): Dec
 
 /** 统一求值入口：跑注册的钩子，取最严格效果，记录审计；未配置策略时返回 undefined（行为不变）。 */
 export function decide(ctx: PolicyContext, resolved: ResolvedReview | undefined,
-  hooks: readonly PolicyHook[] = builtinHooks, sink: AuditSink = audit): PolicyOutcome | undefined {
+  hooks: readonly PolicyHook[] = builtinHooks, sink: AuditSink | undefined = resolved?.audit): PolicyOutcome | undefined {
   if (!resolved || resolved.config.mode === 'off') return undefined;
   const decisions: Decision[] = [];
   for (const hook of hooks) {
@@ -64,7 +50,7 @@ export function decide(ctx: PolicyContext, resolved: ResolvedReview | undefined,
   }
   decisions.push(gateDecision(ctx, resolved.config));
   const strictest = decisions.reduce((left, right) => rank[right.effect] > rank[left.effect] ? right : left);
-  sink({ at: new Date().toISOString(), gate: ctx.gate, repoKey: ctx.repoKey, taskId: ctx.taskId,
+  sink?.({ at: new Date().toISOString(), gate: ctx.gate, repoKey: ctx.repoKey, taskId: ctx.taskId,
     runId: ctx.runId, effect: strictest.effect, ruleId: strictest.ruleId, reason: strictest.reason,
     matches: decisions.map(item => item.ruleId), fingerprint: resolved.fingerprint,
     bundle: resolved.config.bundle, mode: resolved.config.mode,

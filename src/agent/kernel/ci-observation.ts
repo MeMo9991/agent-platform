@@ -1,0 +1,60 @@
+import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { z } from 'zod';
+import { id } from '../../shared/model.js';
+import { changeSnapshot } from '../../repository-ci/model.js';
+import { checksReady } from '../../repository-ci/gate.js';
+import type { TaskRecord } from '../task/model.js';
+import type { DeliveryInputStore } from './delivery-input.js';
+import { createInput, defineInput, type InputInboxStore, type InputSubmitter } from './input-inbox.js';
+
+const ciObservationKind = 'ci_observed';
+const ciObservation = z.strictObject({
+  taskId: id, effectId: id, iteration: z.number().int().positive(), policyVersion: id,
+  snapshot: changeSnapshot, requiredChecks: z.array(id),
+});
+type CiRecord = Extract<TaskRecord, { kind: 'ci' }>;
+type CiStatus = Omit<CiRecord, 'id' | 'taskId' | 'runId' | 'eventId' | 'kind' | 'at'>;
+
+export interface CiObservationStore extends InputInboxStore, Pick<DeliveryInputStore,
+  'getTask' | 'latestDeliveryEffect' | 'latestReviewedSha' | 'saveRecord'> {
+  latestCi(taskId: string, changeId?: string): CiRecord | undefined;
+  refreshCiObservedAt(id: string, at: string): void;
+}
+
+export function ciObservationHandler(store: CiObservationStore) {
+  return defineInput('fact', ciObservationKind, ciObservation, ({ taskId, effectId, iteration, policyVersion, snapshot, requiredChecks }) => {
+    const task = store.getTask(taskId);
+    if (!task || task.iteration !== iteration || task.mandate.policyVersion !== policyVersion)
+      throw new Error('Task changed while reading CI');
+    const effect = store.latestDeliveryEffect(taskId, 'open_pr', true);
+    if (effect?.id !== effectId || !effect.request || !effect.receipt ||
+        effect.request.repoKey !== task.repoKey || snapshot.change.repoKey !== task.repoKey ||
+        snapshot.change.id !== effect.receipt.changeId)
+      throw new Error('CI observation does not match the current change');
+    const at = new Date(snapshot.observedAt).toISOString();
+    const prior = store.latestCi(taskId, snapshot.change.id);
+    if (prior && Date.parse(prior.at) > Date.parse(at))
+      throw new Error('CI observation is older than the latest snapshot');
+    const observation: CiStatus = {
+      subjectSha: snapshot.sourceSha, targetSha: snapshot.targetSha, changeId: snapshot.change.id,
+      state: snapshot.state, gate: snapshot.gate, requiredChecks, checks: snapshot.checks,
+      ready: snapshot.sourceSha === effect.request.sourceSha && snapshot.targetSha === effect.request.targetSha &&
+        store.latestReviewedSha(taskId) === effect.request.sourceSha &&
+        policyVersion === effect.request.policyVersion && checksReady(snapshot, requiredChecks),
+    };
+    if (prior) {
+      const { id, taskId, runId, eventId, kind, at: priorAt, ...status } = prior;
+      if (isDeepStrictEqual(status, observation)) {
+        if (Date.parse(priorAt) < Date.parse(at)) store.refreshCiObservedAt(id, at);
+        return observation;
+      }
+    }
+    store.saveRecord({ ...observation, id: randomUUID(), taskId, kind: 'ci', at });
+    return observation;
+  });
+}
+
+export function recordCiObservation(submit: InputSubmitter, observation: z.infer<typeof ciObservation>): CiStatus {
+  return submit(createInput<CiStatus>(ciObservationKind, observation, 'code-host'));
+}

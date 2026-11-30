@@ -221,7 +221,8 @@ export async function createMacQoderRuntime(input: { cloneRoot: string; profileR
       }
       return { terminated: exited && groupGone(child.pid), logRef: exited ? logRef : undefined };
     } };
-  }, async prepareDependencies({ proof, cwd }) {
+  }, async prepareDependencies({ proof, cwd, commands }) {
+    if (!commands.includes('npm')) return undefined;
     const saved = matchProof(proof, cwd);
     if (!saved.agentRequired || !saved.launched || !saved.agentClosed || saved.checking)
       throw new Error('Dependency preparation is not ready');

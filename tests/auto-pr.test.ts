@@ -7,7 +7,9 @@ import { join } from 'node:path';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
 import { autoPrDiffAllowed, autoPrMandate, autoPrPathsAllowed, autoPrRuleRef } from '../src/authorization/auto-pr.js';
 import { createStage5OpenChange } from '../src/authorization/stage5-open-change.js';
-import { createEventLoop } from '../src/agent/kernel/event-loop.js';
+import { gitDelivery } from '../src/repository-ci/providers/git-delivery.js';
+import { createEventLoopWithFinder as createEventLoop } from './kernel-fixture.js';
+import { planRoute } from '../src/agent/kernel/task-loop.js';
 import { createKernelCoordinator } from '../src/agent/kernel/coordinator.js';
 import { startLocalApi } from '../src/api/local.js';
 import type { CodeHost } from '../src/repository-ci/model.js';
@@ -31,6 +33,8 @@ test('automatic development requires explicit code-change intent and the first t
   assert.equal(autoPrMandate({ ...event, body: '配置内的服务与权限标签去掉' }, repo, 'v1')?.authority.kind, 'auto_pr');
   assert.equal(autoPrMandate({ ...event, sourceId: 'external' }, repo, 'v1'), undefined);
   assert.equal(autoPrMandate(event, { ...repo, repoKey: 'other' }, 'v1'), undefined);
+  assert.equal(autoPrMandate({ ...event, sourceId: 'manual:other', repoKey: 'other' },
+    { ...repo, repoKey: 'other' }, 'v1')?.authority.kind, 'auto_pr');
   assert.equal(autoPrMandate(event, { ...repo, autoPr: { ...repo.autoPr, enabled: false } }, 'v1'), undefined);
   assert.equal(autoPrPathsAllowed(['src/feature.ts', 'tests/feature.test.ts'], repo), true);
   for (const path of ['README.md', 'src/auth.ts', 'src/authorization/gate.ts',
@@ -122,10 +126,15 @@ test('verified ordinary diff waits for PR approval before any push and merge sti
     store.registerSource(event.sourceId, 'manual', 'fixture', true);
     const { id: _id, status: _status, receivedAt: _receivedAt, ...incoming } = event;
     const { eventId } = store.accept(incoming);
-    store.claimEvent(at, new Date(Date.now() + 60_000).toISOString());
-    store.saveTask({ id: 'task', originEventId: eventId, repoKey: repo.repoKey, title: event.title, scope: event.body,
-      state: 'ready_to_merge', iteration: 1, priority: 0, baseRef: baseSha, createdAt: at, updatedAt: at,
-      mandate: { ...autoPrMandate({ ...event, id: eventId }, repo, 'v1')! } });
+    const claimed = store.claimEvent(at, new Date(Date.now() + 60_000).toISOString())!;
+    const mandate = autoPrMandate(claimed, repo, 'v1')!;
+    const plan = planRoute(claimed, { kind: 'new_task', repoKey: repo.repoKey, contextTaskIds: [], mandate },
+      undefined, false, 'qoder', at, true);
+    assert.throws(() => store.saveTask(plan.task!), /intake route/);
+    store.commitRoute(eventId, { ...plan, taskId: 'task', task: { ...plan.task!, id: 'task' }, subscriptions: [] }, at);
+    const fixture = { ...store.getTask('task')!, state: 'ready_to_merge', baseRef: baseSha };
+    store.db.prepare("UPDATE task SET state='ready_to_merge',base_ref=?,payload_json=? WHERE id='task'")
+      .run(baseSha, JSON.stringify(fixture));
     for (const stage of ['develop', 'verify', 'review'] as const) store.saveRun({ id: stage,
       taskId: 'task', iteration: 1, stage, status: 'succeeded', priority: 0, attempt: 0,
       commitSha: sourceSha, workspaceRef: directory, createdAt: at });
@@ -139,30 +148,33 @@ test('verified ordinary diff waits for PR approval before any push and merge sti
     let pushes = 0;
     const host: CodeHost = { repoKey: repo.repoKey, provider: 'github',
       async readTarget() { return targetSha; }, async readChecks() { return []; },
+      async readBranch() { return undefined; },
       async readRequiredChecks() { return ['verify']; }, async findChangeByBranch() { return undefined; },
       async openChange() { return { provider: 'github', repoKey: repo.repoKey, id: '2', sourceSha, targetSha }; },
       async readChange(change) { return { change, state: 'open', sourceSha, targetSha,
         checks: [{ repoKey: repo.repoKey, commitSha: sourceSha, name: 'verify',
           status: 'completed', conclusion: 'success' }], gate: 'ready', observedAt: at }; },
       async merge() { throw new Error('Merge must stay manual'); } };
-    const service = createStage5OpenChange(store, { [repo.repoKey]: repo }, { [repo.repoKey]: host },
+    const coordinator = createKernelCoordinator(store, {}, 'v1', 'intake', 'qoder', [repo.repoKey],
+      { find: () => ({ candidates: [], complete: true }) });
+    const service = createStage5OpenChange(store, coordinator.submitInput, { [repo.repoKey]: repo }, { [repo.repoKey]: host },
       { async prepare() { throw new Error('unexpected'); }, async verifyAfterChecks() {} },
-      'v1', async () => { pushes++; });
+      'v1', { ...gitDelivery, async pushBranch() { pushes++; } }, new Set([repo.repoKey]));
     const version = () => Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('task')?.version);
     assert.equal(store.hasActionApproval({ taskId: 'task', action: 'open_pr', sourceSha,
       targetBranch: 'main', targetSha, policyVersion: 'v1' }), false);
     const request = await service.prepare('task', version());
     assert.equal(request.kind, 'action_request');
     assert.equal(store.getTask('task')?.state, 'waiting_human');
-    await assert.rejects(service.execute('task', version()));
+    await assert.rejects(service.submitOpen('task', version()));
     assert.equal(pushes, 0);
-    const coordinator = createKernelCoordinator(store, {}, 'v1', 'intake', 'qoder', [repo.repoKey],
-      { find: () => ({ candidates: [], complete: true }) });
     await coordinator.onSignal({ kind: 'human_response', response: { kind: 'approval_decision',
       value: { requestId: request.requestId!, decision: 'approve', actor: { kind: 'human', id: 'owner' },
         at, idempotencyKey: 'approve-open-pr' } } });
     assert.equal((await service.prepare('task', version())).kind, 'ready');
-    assert.deepEqual(await service.execute('task', version()), { kind: 'opened', changeId: '2' });
+    assert.deepEqual(await service.submitOpen('task', version()), { kind: 'queued' });
+    assert.equal(pushes, 0);
+    assert.deepEqual(await service.processNextOpen(), { kind: 'opened', changeId: '2' });
     assert.equal(pushes, 1);
     assert.equal((await service.prepareMerge('task', version())).kind, 'scope_request');
     assert.equal(autoPrRuleRef({ ...repo, autoPr: { ...repo.autoPr, enabled: false } }, 'v1'), undefined);

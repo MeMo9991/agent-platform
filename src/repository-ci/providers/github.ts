@@ -3,7 +3,7 @@ import { baseUrl, credential, fullSha, jsonRequest, type Repository } from './ht
 
 type Pull = { number: number; state: string; merged: boolean; mergeable: boolean | null;
   mergeable_state: string; merge_commit_sha?: string | null;
-  head: { sha: string; ref: string }; base: { sha: string; ref: string } };
+  head: { sha: string; ref: string; repo?: { full_name: string } | null }; base: { sha: string; ref: string } };
 type CheckRun = { name: string; status: string; conclusion: string | null; head_sha: string; details_url?: string };
 type Status = { context: string; state: string; sha?: string; target_url?: string };
 
@@ -92,11 +92,17 @@ export function createGitHubCodeHost(repo: Repository, fetcher: typeof fetch = f
     async findChangeByBranch(branch) {
       if (!/^agent-platform\/[A-Za-z0-9_-]+$/.test(branch)) throw new Error('Task branch is invalid');
       const owner = repo.projectRef.split('/')[0]!;
+      let found: Pull | undefined;
       for (let page = 1; page <= 10; page++) {
         const pulls = await request<Pull[]>(`/pulls?state=all&head=${encodeURIComponent(`${owner}:${branch}`)}&per_page=100&page=${page}`);
-        const found = pulls.find(pull => pull.head.ref === branch && pull.base.ref === repo.targetBranch);
-        if (found) return ref(found, await target(repo.targetBranch));
-        if (pulls.length < 100) return undefined;
+        for (const pull of pulls) {
+          if (pull.head.ref !== branch || pull.base.ref !== repo.targetBranch) continue;
+          if (!pull.head.repo?.full_name) throw new Error('GitHub pull request source repository cannot be verified');
+          if (pull.head.repo.full_name.toLowerCase() !== repo.projectRef.toLowerCase()) continue;
+          if (found) throw new Error('Multiple GitHub pull requests match the task branch');
+          found = pull;
+        }
+        if (pulls.length < 100) return found && ref(found, await target(repo.targetBranch));
       }
       throw new Error('GitHub pull-request pagination limit reached');
     },
@@ -114,7 +120,7 @@ export function createGitHubCodeHost(repo: Repository, fetcher: typeof fetch = f
     async approveChange(change) {
       if (change.provider !== 'github' || change.repoKey !== repo.repoKey || !/^\d+$/.test(change.id))
         throw new Error('GitHub change belongs to another repository');
-      await request(`/pulls/${change.id}/reviews`, 'POST', { event: 'APPROVE' });
+      await request(`/pulls/${change.id}/reviews`, 'POST', { event: 'APPROVE', commit_id: fullSha(change.sourceSha) });
     },
     async readChange(change) {
       if (change.provider !== 'github' || change.repoKey !== repo.repoKey || !/^\d+$/.test(change.id))

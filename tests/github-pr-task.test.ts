@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { platformConfig } from '../src/bootstrap/config/config.js';
 import { scheduleConfig } from '../src/bootstrap/schedules/scheduler.js';
-import { createGithubPrTask, githubPrMetadataFields } from '../src/bootstrap/schedules/github-pr-task.js';
+import { createGithubPrTask } from '../src/bootstrap/schedules/github-pr-task.js';
+import { githubPrMetadataFields } from '../src/event/sources/github/pulls.js';
 import { createEventIngress } from '../src/event/ingress.js';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
 
@@ -33,10 +34,16 @@ test('GitHub PR scan creates one read-only event per external PR revision in its
     assert.ok(new Headers(init?.headers).get('Authorization') === 'Bearer test-only', 'Expected the fixture credential');
     const item = (number: number, ref: string, base = 'main') => ({ number, title: `PR ${number}`, body: '修复说明',
       updated_at: '2026-11-10T10:00:00Z', draft: false, head: { sha: headSha, ref }, base: { ref: base } });
-    return Response.json([item(4, 'fix/bug'), item(5, 'agent-platform/task'), item(6, 'fix/other', 'develop')]);
+    return Response.json([item(4, 'agent-platform/external'), item(5, 'agent-platform/task'), item(6, 'fix/other', 'develop')]);
   };
   try {
-    const scan = createGithubPrTask(platform, createEventIngress(store, { [task.id]: githubPrMetadataFields }), request);
+    store.saveRecord({ id: 'delivery', taskId: 'platform-task', kind: 'effect', action: 'open_pr', status: 'done',
+      idempotencyKey: 'delivery', subjectSha: headSha, at: new Date().toISOString(),
+      request: { repoKey: 'agent-platform', sourceSha: headSha, targetSha: headSha, targetBranch: 'main', policyVersion: 'test' },
+      receipt: { changeId: '5', observedSourceSha: headSha, observedTargetSha: headSha, merged: false } });
+    assert.equal(store.hasOpenedChange('other-repo', '5'), false);
+    const scan = createGithubPrTask(platform, createEventIngress(store, { [task.id]: githubPrMetadataFields }),
+      (repoKey, changeId) => store.hasOpenedChange(repoKey, changeId), request);
     await scan(task);
     await scan(task);
     assert.equal(store.listPending(10).length, 1);

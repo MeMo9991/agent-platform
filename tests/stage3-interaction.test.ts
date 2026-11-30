@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
+import { recordApproval } from '../src/authorization/human-approval.js';
 import { createEventLoop, createKernelCoordinator } from './kernel-fixture.js';
 import { startLocalApi } from '../src/api/local.js';
 import { createWorkerManager } from '../src/agent/worker/manager.js';
@@ -88,6 +89,8 @@ test('local API binds human identity and validates current approval and answer',
     assert.equal(store.db.prepare("SELECT status FROM task_record WHERE kind='answer'").get()?.status, 'pending');
     assert.equal(store.getTask(taskId)?.state, 'developing');
     assert.equal((await postAnswer({ ...answerBody, idempotencyKey: 'answer-2' })).status, 409);
+    const kinds = store.db.prepare("SELECT DISTINCT kind FROM kernel_inbox WHERE kind LIKE 'human_%' OR kind = 'signal' ORDER BY kind").all();
+    assert.deepEqual(kinds.map(row => row.kind), ['human_answered', 'human_approval_decided', 'human_route_decided']);
     const delivered: string[] = [];
     const manager = createWorkerManager({ store, coordinator, enabledAgents: ['qoder'],
       runners: { qoder: { capabilities: () => ({ start: 'supported', resume: 'unsupported', send: 'unsupported' }),
@@ -135,7 +138,7 @@ for (const conclusionFails of [false, true]) test(`local API reopens a closed Ta
       iteration: 1, sourceSha: oldSha, policyVersion: 'p1', proposedMandate: {
         ...store.getTask('old-task')!.mandate, allowedActions: ['investigate', 'edit'],
         authority: { kind: 'human_approval', approvalRef: 'old-approval-request' } } });
-    store.recordApproval({ requestId: 'old-approval-request', actor: { kind: 'human', id: 'local-owner' },
+    recordApproval(store, { requestId: 'old-approval-request', actor: { kind: 'human', id: 'local-owner' },
       decision: 'approve', at, idempotencyKey: 'old-approval' });
     for (const [state, recordId] of [['release_pending', 'old-pending'], ['releasing', 'old-releasing'],
       ['released', 'old-released'], ['closed', 'old-closed']] as const)

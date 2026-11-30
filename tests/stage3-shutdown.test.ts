@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { startWorkerLoop } from '../src/bootstrap/runtime/worker-loop.js';
+import { startWorkerExecutionLoops, startWorkerLoop } from '../src/bootstrap/runtime/worker-loop.js';
 import { acquireInstanceLock } from '../src/bootstrap/runtime/instance-lock.js';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { execFileSync } from 'node:child_process';
 
 test('second instance cannot acquire the database lock before recovery', async () => {
@@ -83,4 +84,35 @@ test('shutdown waits for an active Worker tick and poll before database close', 
   await stopping;
   loop.runOnce();
   assert.deepEqual(calls, ['tick', 'poll']);
+});
+
+test('the Worker loop processes a stop while Run polling is still blocked', async () => {
+  const pollStarted = Promise.withResolvers<void>();
+  const pollFinished = Promise.withResolvers<void>();
+  const stopFinished = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  let stopRequested = false;
+  const loop = startWorkerExecutionLoops({
+    async tick() { calls.push('tick'); },
+    async poll() { calls.push('poll'); pollStarted.resolve(); await pollFinished.promise; },
+    async processStop() { if (stopRequested) { calls.push('stop'); stopFinished.resolve(); } },
+  }, () => {}, 60_000, error => { throw error; });
+  try {
+    loop.runOnce();
+    await pollStarted.promise;
+    await setImmediate();
+    stopRequested = true;
+    loop.runOnce();
+    await stopFinished.promise;
+    assert.deepEqual(calls, ['tick', 'poll', 'stop']);
+    let stopped = false;
+    const stopping = loop.stop().then(() => { stopped = true; });
+    await Promise.resolve();
+    assert.equal(stopped, false);
+    pollFinished.resolve();
+    await stopping;
+  } finally {
+    pollFinished.resolve();
+    await loop.stop();
+  }
 });

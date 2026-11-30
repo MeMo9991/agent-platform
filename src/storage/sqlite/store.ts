@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { associationFor, normalizedEvent, sourceEvent, validateMetadataFields, type EventRepository, type MetadataFields, type NormalizedEvent, type SourceEvent } from '../../event/model.js';
+import { associationFor, normalizedEvent, sourceEvent, validateMetadataFields, type EventRepository, type MetadataFields, type NormalizedSourceEvent, type SourceEvent } from '../../event/model.js';
 import { task, taskRecord, type Task, type TaskRecord } from '../../agent/task/model.js';
 import { subscription, type Subscription } from '../../agent/task/model.js';
 import { routeDecision } from '../../agent/router/model.js';
@@ -18,13 +18,25 @@ import { migration4 } from './migrations/004.js';
 import { migration5 } from './migrations/005.js';
 import { migrateSourceRevisions } from './migrations/006.js';
 import { migrateEventAssociations } from './migrations/007.js';
-import { approvalRequest, approvalDecision, answer } from '../../interaction/model.js';
+import { migration8 } from './migrations/008.js';
+import { migration9 } from './migrations/009.js';
+import { migration10 } from './migrations/010.js';
+import { migration11 } from './migrations/011.js';
+import { migration12 } from './migrations/012.js';
+import { migration13 } from './migrations/013.js';
+import { migration14 } from './migrations/014.js';
+import { stopWork, type StopWork } from '../../agent/kernel/stop-work.js';
+import { createInput, inputEntry, type InputEntry, type NormalizedEvent } from '../../agent/kernel/input-inbox.js';
+import { approvalRequest, answer } from '../../interaction/model.js';
+import { validateApprovalRequest, type ApprovalPlan } from '../../authorization/human-approval.js';
 import type { routeReviewDecision } from '../../interaction/model.js';
 import type { RoutePlan } from '../../agent/kernel/task-loop.js';
+import { linkedEventStage, taskIntakeTransitions } from '../../agent/kernel/task-lifecycle.js';
+import { deliveryDispatch, deliveryFactKind, type DeliveryDispatch } from '../../agent/kernel/delivery-input.js';
 import type { CandidateRow } from '../../agent/router/candidate-finder.js';
-import { investigationMandate } from '../../authorization/model.js';
-import { queuedRun } from '../../agent/kernel/task-loop.js';
-import { hasCodeChangeIntent } from '../../authorization/auto-pr.js';
+import type { DeliveryWork, DeliveryWorkResult } from '../../authorization/scheduled-delivery.js';
+
+type EffectRecord = Extract<TaskRecord, { kind: 'effect' }>;
 
 export class SqliteStore implements EventRepository {
   readonly db: DatabaseSync;
@@ -44,6 +56,13 @@ export class SqliteStore implements EventRepository {
         if (version < 5) this.db.exec(migration5);
         if (version < 6) migrateSourceRevisions(this.db, id => this.get(id));
         if (version < 7) migrateEventAssociations(this.db, id => this.get(id));
+        if (version < 8) this.db.exec(migration8);
+        if (version < 9) this.db.exec(migration9);
+        if (version < 10) this.db.exec(migration10);
+        if (version < 11) this.db.exec(migration11);
+        if (version < 12) this.db.exec(migration12);
+        if (version < 13) this.db.exec(migration13);
+        if (version < 14) this.db.exec(migration14);
         this.db.exec(`PRAGMA user_version=${schemaVersion}`);
       });
     } catch (error) { this.db.close(); throw error; }
@@ -63,7 +82,7 @@ export class SqliteStore implements EventRepository {
       throw error;
     } finally { this.transactionDepth--; }
   }
-  accept(input: NormalizedEvent): { eventId: string; duplicate: boolean } {
+  accept(input: NormalizedSourceEvent): { eventId: string; duplicate: boolean } {
     const value = normalizedEvent.parse(input);
     validateMetadataFields(value, this.allowedMetaDataFields);
     return this.transaction(() => {
@@ -72,12 +91,13 @@ export class SqliteStore implements EventRepository {
       const eventId = randomUUID();
       delete value.metaData.associationCycle;
       const association = associationFor(value);
+      if (association) value.metaData.association = association;
       if (association?.continueTask && value.objectKey) {
         const previous = this.db.prepare(`SELECT id FROM source_event
           WHERE source_id=? AND external_id=? AND object_key=? AND json_extract(meta_data,'$.association.scope')=?
           ORDER BY rowid DESC LIMIT 1`).get(value.sourceId, value.externalId, value.objectKey, association.scope);
         const prior = previous ? this.get(String(previous.id)) : undefined;
-        const cycle = prior && associationFor(prior)?.phase === association.phase && prior.metaData.associationCycle;
+        const cycle = prior && associationFor(prior)?.phase === association.phase && prior.associationCycleId;
         value.metaData.associationCycle = typeof cycle === 'string' ? cycle : eventId;
         value.revision = `${value.metaData.associationCycle}:${value.revision}`;
       }
@@ -104,17 +124,20 @@ export class SqliteStore implements EventRepository {
         value.kind, value.title, value.body, value.threadKey ?? null, value.objectKey ?? null, value.repoKey ?? null,
         value.url ?? null, value.occurredAt ?? null, JSON.stringify(value.attachments), JSON.stringify(value.metaData),
         'pending', new Date().toISOString());
+      this.enqueueInput(createInput('source_event', { eventId }, value.sourceId));
       return { eventId, duplicate: false };
     });
   }
   get(id: string): SourceEvent | undefined {
     const row = this.db.prepare('SELECT * FROM source_event WHERE id=?').get(id);
     if (!row) return undefined;
+    const metaData = JSON.parse(String(row.meta_data)) as Record<string, unknown>;
     return sourceEvent.parse({ id: row.id, sourceId: row.source_id, externalId: row.external_id, revision: row.revision,
       kind: row.kind, title: row.title, body: row.body, threadKey: row.thread_key ?? undefined,
       objectKey: row.object_key ?? undefined, repoKey: row.repo_key ?? undefined, url: row.url ?? undefined,
       occurredAt: row.occurred_at ?? undefined, attachments: JSON.parse(String(row.attachments_json)),
-      metaData: JSON.parse(String(row.meta_data)), status: row.status, receivedAt: row.received_at,
+      metaData, association: associationFor({ metaData }), associationCycleId: metaData.associationCycle,
+      status: row.status, receivedAt: row.received_at,
       leaseUntil: row.lease_until ?? undefined, routingData: row.routing_data ? JSON.parse(String(row.routing_data)) : undefined });
   }
   listPending(limit: number): SourceEvent[] {
@@ -122,10 +145,11 @@ export class SqliteStore implements EventRepository {
     return this.db.prepare("SELECT id FROM source_event WHERE status='pending' ORDER BY received_at,id LIMIT ?")
       .all(limit).map(row => this.get(String(row.id))!);
   }
-  claimEvent(at: string, leaseUntil: string): SourceEvent | undefined {
+  claimEvent(at: string, leaseUntil: string, eventId?: string): SourceEvent | undefined {
     return this.transaction(() => {
-      const row = this.db.prepare(`SELECT id FROM source_event WHERE status='pending'
-        OR (status='routing' AND lease_until<?) ORDER BY received_at,id LIMIT 1`).get(at);
+      const row = this.db.prepare(`SELECT id FROM source_event WHERE (status='pending'
+        OR (status='routing' AND lease_until<?)) AND (? IS NULL OR id=?) ORDER BY received_at,id LIMIT 1`)
+        .get(at, eventId ?? null, eventId ?? null);
       if (!row) return undefined;
       this.db.prepare("UPDATE source_event SET status='routing',lease_until=? WHERE id=?")
         .run(leaseUntil, row.id);
@@ -142,7 +166,7 @@ export class SqliteStore implements EventRepository {
         subscription: subscription.parse({ taskId: row.task_id, sourceId: row.source_id,
           targetKind: row.target_kind, targetKey: row.target_key, mode: row.mode }),
         task: task.parse(JSON.parse(String(row.payload_json))),
-      }))).filter(match => typeof event.metaData.associationCycle !== 'string' ||
+      }))).filter(match => !event.associationCycleId ||
         Boolean(this.db.prepare(`SELECT 1 FROM task_record r JOIN source_event e ON e.id=r.event_id
           WHERE r.task_id=? AND r.kind='event_link' AND json_extract(r.payload_json,'$.mode')='handle'
           AND e.source_id=? AND e.external_id=? AND e.object_key=?
@@ -150,10 +174,10 @@ export class SqliteStore implements EventRepository {
           .get(match.task.id, event.sourceId, event.externalId, event.objectKey ?? '', associationFor(event)?.scope ?? '')));
   }
   candidateRows(repoKey: string, excludedTaskId: string, limit: number): CandidateRow[] {
-    return this.db.prepare(`SELECT t.id,substr(t.title,1,2049) AS title,substr(t.scope,1,2049) AS scope,
-      t.origin_event_id,substr(e.title,1,2049) AS event_title,substr(e.body,1,2049) AS event_body,
-      length(t.title) AS title_length,length(t.scope) AS scope_length,
-      length(e.title) AS event_title_length,length(e.body) AS event_body_length FROM task t
+    return this.db.prepare(`SELECT t.id,substr(t.title,1,2049) AS title,
+      t.origin_event_id AS originEventId,substr(e.title,1,2049) AS eventTitle,substr(e.body,1,2049) AS eventBody,
+      length(t.title) AS titleLength,length(t.scope) AS scopeLength,
+      length(e.title) AS eventTitleLength,length(e.body) AS eventBodyLength FROM task t
       LEFT JOIN source_event e ON e.id=t.origin_event_id
       WHERE t.repo_key=? AND t.id<>? ORDER BY t.updated_at DESC,t.id LIMIT ?`)
       .all(repoKey, excludedTaskId, limit) as CandidateRow[];
@@ -201,15 +225,18 @@ export class SqliteStore implements EventRepository {
         if (decision.mandate.sourceEventId !== eventId || decision.mandate.repoKey !== decision.repoKey ||
             (decision.mandate.authority.kind !== 'trusted_rule' &&
               decision.mandate.authority.kind !== 'auto_pr')) throw new Error('Invalid intake Mandate');
-        const expectedStates = plan.investigationApprovalId ? 'triaged,waiting_human' : 'triaged,queued';
+        const expectedSteps = taskIntakeTransitions(Boolean(plan.investigationApprovalId));
         if (!plan.task || plan.taskId !== plan.task.id ||
             plan.task.repoKey !== decision.repoKey || plan.task.mandate.sourceEventId !== eventId ||
             plan.task.parentTaskId !== decision.parentTaskId ||
             JSON.stringify(plan.task.mandate) !== JSON.stringify(decision.mandate) ||
             plan.task.state !== 'new' || plan.task.iteration !== 1 || plan.task.title !== event.title ||
-            plan.transitions?.map(item => item.state).join(',') !== expectedStates ||
+            plan.transitions?.length !== expectedSteps.length ||
+            expectedSteps.some(({ state, reason }, index) =>
+              plan.transitions?.[index]?.state !== state || plan.transitions?.[index]?.reason !== reason) ||
             (plan.investigationApprovalId ? Boolean(plan.run) : !plan.run || plan.run.taskId !== plan.task.id ||
-              plan.run.stage !== 'investigate' || plan.run.requestKey !== `${plan.task.id}:1:investigate:${eventId}`))
+              plan.run.stage !== 'investigate' || plan.run.iteration !== plan.task.iteration || plan.run.status !== 'queued' ||
+              plan.run.requestKey !== `${plan.task.id}:1:investigate:${eventId}`))
           throw new Error('Invalid new Task route plan');
         if (decision.parentTaskId) {
           const related = this.getTask(decision.parentTaskId);
@@ -217,11 +244,14 @@ export class SqliteStore implements EventRepository {
         }
         taskId = plan.task.id;
         const existingOrigin = this.db.prepare('SELECT id FROM task WHERE origin_event_id=?').get(eventId);
+        if (decision.mandate.authority.kind === 'auto_pr' &&
+            (existingOrigin || event.repoKey !== decision.repoKey || decision.mandate.goal !== event.title))
+          throw new Error('Automatic Mandate does not match the claimed intake event');
         const initial: Task = { ...plan.task, originEventId: existingOrigin ? undefined : eventId };
-        this.saveTask(initial);
+        this.insertTask(initial);
         for (const item of plan.transitions!) this.saveTransition(taskId, item.state, item.reason,
           at, randomUUID(),
-          { kind: 'system', id: 'router' });
+          { kind: 'system', id: 'router' }, 'source_accepted');
         for (const item of plan.subscriptions ?? []) {
           if (item.taskId !== taskId || item.sourceId !== event.sourceId || item.mode !== 'handle' ||
               (item.targetKind === 'object' ? item.targetKey !== event.objectKey : item.targetKey !== event.threadKey))
@@ -241,26 +271,34 @@ export class SqliteStore implements EventRepository {
         if (event.repoKey && owner.repoKey !== event.repoKey)
           throw new Error('Route owner task belongs to another repository');
         if (plan.continuation) {
-          const { policyVersion, agentKind } = plan.continuation;
-          const firstInCycle = event.metaData.associationCycle === event.id;
+          const { policyVersion, reopen } = plan.continuation;
+          const shouldReopen = event.associationCycleId === event.id && continuationReopenStates.has(owner.state);
           const matches = this.subscriptionMatches(event).filter(match => match.subscription.mode === 'handle');
-          if (typeof event.metaData.associationCycle !== 'string' || matches.length !== 1 ||
+          if (!event.associationCycleId || matches.length !== 1 ||
               matches[0]?.task.id !== owner.id || owner.state === 'cancelled' ||
               owner.mandate.policyVersion !== policyVersion)
             throw new Error('Continuation event owner or policy changed');
-          if (firstInCycle && continuationReopenStates.has(owner.state)) {
+          if (shouldReopen !== Boolean(reopen)) throw new Error('Continuation reopen plan is stale');
+          if (reopen) {
             if (this.hasActiveRun(owner.id) || this.hasOpenHumanRequest(owner.id))
               throw new Error('Continuation event cannot reopen a busy Task');
-            const next: Task = { ...owner, state: 'queued', iteration: owner.iteration + 1, baseRef: undefined,
-              updatedAt: at, mandate: investigationMandate(event.id, owner.repoKey, owner.scope, policyVersion, 'source-continuation') };
+            const { previous, next, run } = reopen;
+            if (JSON.stringify(previous) !== JSON.stringify(owner) || next.id !== owner.id || next.repoKey !== owner.repoKey ||
+                next.iteration !== owner.iteration + 1 || next.state !== 'queued' || next.baseRef !== undefined ||
+                next.mandate.sourceEventId !== eventId || next.mandate.policyVersion !== policyVersion ||
+                next.mandate.authority.kind !== 'trusted_rule' || next.mandate.allowedActions.join(',') !== 'investigate' ||
+                run.taskId !== next.id || run.iteration !== next.iteration || run.stage !== 'investigate' ||
+                run.status !== 'queued' || run.requestKey !== `${owner.id}:${next.iteration}:investigate:${eventId}`)
+              throw new Error('Invalid continuation reopen plan');
             const changed = this.db.prepare(`UPDATE task SET state=?,iteration=?,mandate=?,base_ref=NULL,updated_at=?,payload_json=?
               WHERE id=? AND state=? AND iteration=? AND updated_at=?`)
               .run(next.state, next.iteration, JSON.stringify(next.mandate), at, JSON.stringify(task.parse(next)),
                 owner.id, owner.state, owner.iteration, owner.updatedAt);
             if (changed.changes !== 1) throw new Error('Task changed before reopening from source feedback');
             this.saveRecord({ id: randomUUID(), taskId: owner.id, kind: 'state_change', eventId: event.id, from: owner.state,
-              to: 'queued', reason: '来源反馈重新启动调查', actor: { kind: 'system', id: event.sourceId }, at });
-            this.saveRun(queuedRun(next, 'investigate', event.id, randomUUID(), agentKind, at));
+              to: 'queued', reason: '来源反馈重新启动调查', lifecycleAction: 'source_continued',
+              actor: { kind: 'system', id: event.sourceId }, at });
+            this.saveRun(run);
           }
         } else if (['released', 'closed', 'cancelled'].includes(owner.state))
           throw new Error('Route owner task is closed or cancelled');
@@ -271,10 +309,9 @@ export class SqliteStore implements EventRepository {
       if (decision.kind === 'existing_task') {
         const owner = this.getTask(taskId)!;
         if (plan.run) {
-          if (this.hasBusyRun(owner.id, owner.iteration) || plan.run.taskId !== owner.id ||
+          const stage = linkedEventStage(owner, this.hasBusyRun(owner.id, owner.iteration));
+          if (plan.run.stage !== stage || plan.run.taskId !== owner.id ||
               plan.run.iteration !== owner.iteration || plan.run.status !== 'queued' ||
-              (plan.run.stage !== 'investigate' && plan.run.stage !== 'develop') ||
-              (plan.run.stage === 'develop' && !owner.mandate.allowedActions.includes('edit')) ||
               plan.run.requestKey !== `${owner.id}:${owner.iteration}:${plan.run.stage}:${eventId}`)
             throw new Error('Route wake plan is stale');
           this.saveRun(plan.run);
@@ -314,16 +351,12 @@ export class SqliteStore implements EventRepository {
       .run(id, kind, configRef, enabled ? 1 : 0);
   }
   saveTask(input: Task): void {
+    if (input.mandate.authority.kind !== 'trusted_rule')
+      throw new Error('Task Mandate requires a verified authorization service or intake route');
+    this.insertTask(input);
+  }
+  private insertTask(input: Task): void {
     const value = task.parse(input);
-    if (value.mandate.authority.kind === 'auto_pr') {
-      const event = this.get(value.mandate.sourceEventId);
-      if (!event || event.status !== 'routing' || value.originEventId !== event.id ||
-          event.sourceId !== `manual:${value.repoKey}` || event.repoKey !== value.repoKey ||
-          event.kind !== 'manual_task' || event.attachments.length ||
-          !hasCodeChangeIntent(event.body) || value.mandate.goal !== event.title)
-        throw new Error('Automatic development intake lacks trusted code-change intent');
-    } else if (value.mandate.authority.kind !== 'trusted_rule')
-      throw new Error('Human-approved Mandate requires a verified authorization service');
     this.db.prepare(`INSERT INTO task
       (id,origin_event_id,repo_key,title,scope,mandate,state,iteration,priority,owner,base_ref,parent_task_id,created_at,updated_at,payload_json)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(value.id, value.originEventId ?? null, value.repoKey, value.title,
@@ -334,17 +367,353 @@ export class SqliteStore implements EventRepository {
     const row = this.db.prepare('SELECT payload_json FROM task WHERE id=?').get(id);
     return row ? task.parse(JSON.parse(String(row.payload_json))) : undefined;
   }
-  deleteTask(id: string): boolean {
-    const task = this.getTask(id);
-    if (!task) return false;
-    this.transaction(() => {
+  taskVersion(id: string): number | undefined {
+    const row = this.db.prepare('SELECT version FROM task WHERE id=?').get(id);
+    return row ? Number(row.version) : undefined;
+  }
+  taskCommandReceipt(key: string) {
+    const row = this.db.prepare('SELECT * FROM dashboard_command WHERE idempotency_key=?').get(key);
+    return row && { taskId: String(row.task_id), actorId: String(row.actor_id), kind: String(row.kind),
+      reason: String(row.reason), version: Number(row.task_version) };
+  }
+  enqueueStopWork(message: StopWork): void {
+    const value = stopWork.parse(message);
+    this.db.prepare('INSERT INTO task_stop_work(id,task_id,idempotency_key,status,payload_json) VALUES (?,?,?,?,?)')
+      .run(value.id, value.command.taskId, value.command.idempotencyKey, value.status, JSON.stringify(value));
+  }
+  stopWorkByKey(key: string): StopWork | undefined {
+    const row = this.db.prepare('SELECT payload_json FROM task_stop_work WHERE idempotency_key=?').get(key);
+    return row ? stopWork.parse(JSON.parse(String(row.payload_json))) : undefined;
+  }
+  getStopWork(id: string): StopWork | undefined {
+    const row = this.db.prepare('SELECT payload_json FROM task_stop_work WHERE id=?').get(id);
+    return row ? stopWork.parse(JSON.parse(String(row.payload_json))) : undefined;
+  }
+  interruptedStopIds(): string[] {
+    return this.db.prepare("SELECT id FROM task_stop_work WHERE status='stopping' ORDER BY rowid")
+      .all().map(row => String(row.id));
+  }
+  latestStopCommand(taskId: string): StopWork | undefined {
+    const row = this.db.prepare('SELECT payload_json FROM task_stop_work WHERE task_id=? ORDER BY rowid DESC LIMIT 1').get(taskId);
+    return row ? stopWork.parse(JSON.parse(String(row.payload_json))) : undefined;
+  }
+  nextStopWork(statuses: readonly StopWork['status'][], excludedTaskIds: readonly string[] = []): StopWork | undefined {
+    const row = this.db.prepare(`SELECT payload_json FROM task_stop_work WHERE status IN (${statuses.map(() => '?').join(',')})
+      AND task_id NOT IN (SELECT value FROM json_each(?)) ORDER BY rowid LIMIT 1`).get(...statuses, JSON.stringify(excludedTaskIds));
+    return row ? stopWork.parse(JSON.parse(String(row.payload_json))) : undefined;
+  }
+  replaceStopWork(message: StopWork, expected: StopWork['status']): void {
+    const value = stopWork.parse(message);
+    if (this.db.prepare('UPDATE task_stop_work SET status=?,payload_json=? WHERE id=? AND status=?')
+      .run(value.status, JSON.stringify(value), value.id, expected).changes !== 1)
+      throw new Error('Task stop work state changed');
+  }
+  hasInFlightStop(taskId: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM task_stop_work WHERE task_id=? AND
+      status IN ('pending','stop_requested','stopping','stop_confirmed','stop_unconfirmed') LIMIT 1`).get(taskId));
+  }
+  enqueueInput(event: NormalizedEvent): void {
+    const value = inputEntry.parse({ event, status: 'pending' });
+    this.db.prepare("INSERT INTO kernel_inbox(id,task_id,idempotency_key,status,payload_json,kind) VALUES (?,'',?,'pending',?,?)")
+      .run(event.id, event.idempotencyKey, JSON.stringify(value), event.kind);
+  }
+  private readKernelInput(row: { payload_json: unknown; idempotency_key: unknown; kind: unknown }): InputEntry {
+    const value = JSON.parse(String(row.payload_json));
+    if (value.event) return inputEntry.parse(value);
+    const { id, input, status, reason } = value;
+    return inputEntry.parse({
+      event: { id, payload: input, kind: row.kind, source: 'legacy', schemaVersion: 1,
+        receivedAt: null, idempotencyKey: row.idempotency_key },
+      status, reason,
+    });
+  }
+  getKernelInput(id: string): InputEntry | undefined {
+    const row = this.db.prepare('SELECT payload_json,idempotency_key,kind FROM kernel_inbox WHERE id=?').get(id);
+    return row ? this.readKernelInput(row as Parameters<SqliteStore['readKernelInput']>[0]) : undefined;
+  }
+  nextKernelInput(kind?: string): InputEntry | undefined {
+    const row = this.db.prepare(`SELECT inbox.payload_json,inbox.idempotency_key,inbox.kind FROM kernel_inbox inbox
+      LEFT JOIN source_event event ON inbox.kind='source_event'
+        AND event.id=coalesce(json_extract(inbox.payload_json,'$.event.payload.eventId'),
+          json_extract(inbox.payload_json,'$.input.eventId'))
+      WHERE inbox.status='pending' AND (? IS NULL OR inbox.kind=?)
+        AND NOT coalesce(event.status='routing' AND event.lease_until>=?,0)
+      ORDER BY inbox.rowid LIMIT 1`).get(kind ?? null, kind ?? null, new Date().toISOString());
+    return row ? this.readKernelInput(row as Parameters<SqliteStore['readKernelInput']>[0]) : undefined;
+  }
+  settleKernelInput(id: string, status: 'done' | 'rejected', reason?: string, compensationError?: string): void {
+    const current = this.getKernelInput(id);
+    if (!current || current.status !== 'pending' ||
+        this.db.prepare("UPDATE kernel_inbox SET status=?,payload_json=? WHERE id=? AND status='pending'")
+          .run(status, JSON.stringify({ ...current, status, reason, compensationError }), id).changes !== 1)
+      throw new Error('Kernel input is no longer pending');
+  }
+  saveTaskCommandReceipt(key: string, actorId: string, taskId: string, kind: string, reason: string): number {
+    const version = this.taskVersion(taskId);
+    if (version === undefined) throw new Error('Task not found while recording command');
+    this.db.prepare('INSERT INTO dashboard_command(idempotency_key,actor_id,task_id,kind,reason,task_version) VALUES (?,?,?,?,?,?)')
+      .run(key, actorId, taskId, kind, reason, version);
+    return version;
+  }
+  latestTaskRun(taskId: string) {
+    const row = this.db.prepare('SELECT id FROM run WHERE task_id=? ORDER BY created_at DESC,id DESC LIMIT 1').get(taskId);
+    return row && this.getRun(String(row.id));
+  }
+  activeTaskRun(taskId: string) {
+    const row = this.db.prepare(`SELECT id FROM run WHERE task_id=? AND status IN ('running','queued','waiting_human')
+      ORDER BY created_at DESC LIMIT 1`).get(taskId);
+    return row && this.getRun(String(row.id));
+  }
+  taskRunAwaitingTermination(taskId: string) {
+    const row = this.db.prepare(`SELECT id FROM run WHERE task_id=? AND status='paused'
+      AND json_extract(payload_json,'$.processTerminationUnconfirmed')=1 ORDER BY created_at DESC LIMIT 1`).get(taskId);
+    return row && this.getRun(String(row.id));
+  }
+  hasRetryableFunctionalResult(taskId: string, runId: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM task_record WHERE task_id=? AND run_id=? AND kind='functional_verification'
+      AND json_extract(payload_json,'$.verdict') IN ('unverifiable','fail')`).get(taskId, runId));
+  }
+  hasSuccessfulRun(taskId: string, stage: Run['stage'], sha: string, runId?: string, iteration?: number): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM run WHERE task_id=? AND stage=? AND status='succeeded'
+      AND commit_sha=? AND (? IS NULL OR id=?) AND (? IS NULL OR iteration=?) LIMIT 1`)
+      .get(taskId, stage, sha, runId ?? null, runId ?? null, iteration ?? null, iteration ?? null));
+  }
+  hasRunRecord(taskId: string, runId: string, kind: TaskRecord['kind']): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM task_record WHERE task_id=? AND run_id=? AND kind=? LIMIT 1')
+      .get(taskId, runId, kind));
+  }
+  closeHumanRequests(taskId: string): void {
+    for (const row of this.db.prepare(`SELECT id,payload_json,kind FROM task_record WHERE task_id=?
+      AND kind IN ('question','approval_request') AND status='open'`).all(taskId)) {
+      const record = JSON.parse(String(row.payload_json)) as Record<string, unknown>;
+      const status = row.kind === 'question' ? 'dismissed' : 'invalidated';
+      this.db.prepare("UPDATE task_record SET status=?,payload_json=? WHERE id=? AND status='open'")
+        .run(status, JSON.stringify({ ...record, status }), row.id);
+    }
+  }
+  setTaskOwner(taskId: string, expectedOwner: string | undefined, owner: string | undefined): void {
+    const current = this.getTask(taskId);
+    if (!current || current.owner !== expectedOwner) throw new Error('Task owner changed');
+    if (this.db.prepare('UPDATE task SET owner=?,payload_json=? WHERE id=? AND owner IS ?')
+      .run(owner ?? null, JSON.stringify({ ...current, owner }), taskId, expectedOwner ?? null).changes !== 1)
+      throw new Error('Task owner changed');
+  }
+  hasPolicyWarning(taskId: string, ruleId: string, gate: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM task_record WHERE task_id=? AND kind='policy_warning'
+      AND json_extract(payload_json,'$.ruleId')=? AND json_extract(payload_json,'$.gate')=?`).get(taskId, ruleId, gate));
+  }
+  firstDevelopmentBase(taskId: string) {
+    return this.db.prepare(`SELECT json_extract(payload_json,'$.baseSha') AS sha FROM task_record
+      WHERE task_id=? AND kind='development' ORDER BY at,id LIMIT 1`).get(taskId)?.sha;
+  }
+  recoverableRunIds(workerId: string) {
+    return this.db.prepare(`SELECT id FROM run WHERE (status='running' AND (worker_id IS NULL OR worker_id<>?)) OR
+      (status='paused' AND json_extract(payload_json,'$.processTerminationUnconfirmed')=1)`)
+      .all(workerId).map(row => String(row.id));
+  }
+  functionalReviewRecoveryCandidates() {
+    return this.db.prepare(`SELECT run.id, task.repo_key AS repoKey,
+      (SELECT json_extract(record.payload_json,'$.summary') FROM task_record AS record
+        WHERE record.run_id=run.id AND record.kind='agent_report' AND record.status='failed'
+        ORDER BY record.at DESC,record.id DESC LIMIT 1) AS reason
+      FROM run JOIN task ON task.id=run.task_id
+      WHERE run.stage='functional_verify' AND run.status IN ('paused','failed')
+        AND task.state IN ('blocked','failed','paused','waiting_human')
+        AND run.id=(SELECT id FROM run AS latest WHERE latest.task_id=task.id
+          ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)`).all()
+      .map(row => ({ runId: String(row.id), repoKey: String(row.repoKey),
+        reason: row.reason == null ? undefined : String(row.reason) }));
+  }
+  investigationWorkspace(taskId: string, iteration: number): string | undefined {
+    const row = this.db.prepare(`SELECT workspace_ref FROM run WHERE task_id=? AND iteration=?
+      AND stage='investigate' AND status='succeeded' AND workspace_ref IS NOT NULL
+      ORDER BY ended_at DESC LIMIT 1`).get(taskId, iteration);
+    return row?.workspace_ref ? String(row.workspace_ref) : undefined;
+  }
+  runningRunIds(workerId: string) {
+    return this.db.prepare("SELECT id FROM run WHERE status='running' AND worker_id=?")
+      .all(workerId).map(row => String(row.id));
+  }
+  workerEventLinks(taskId: string) {
+    return this.db.prepare(`SELECT event_id,status FROM task_record WHERE task_id=? AND kind='event_link'
+      AND status IN ('pending','delivered','handled') ORDER BY at,id`).all(taskId)
+      .map(row => ({ eventId: String(row.event_id), status: String(row.status) }));
+  }
+  eventLinkStatus(taskId: string, eventId: string) {
+    return this.db.prepare("SELECT status FROM task_record WHERE task_id=? AND kind='event_link' AND event_id=?")
+      .get(taskId, eventId)?.status;
+  }
+  pendingRunAnswers(runId: string) {
+    return this.db.prepare("SELECT id FROM task_record WHERE run_id=? AND kind='answer' AND status='pending' ORDER BY at,id")
+      .all(runId).map(row => this.getRecord(String(row.id))).filter(record => record?.kind === 'answer');
+  }
+  workerAnswers(taskId: string) {
+    return this.db.prepare("SELECT id FROM task_record WHERE task_id=? AND kind='answer' AND status IN ('pending','delivered') ORDER BY at,id")
+      .all(taskId).map(row => this.getRecord(String(row.id))).filter(record => record?.kind === 'answer');
+  }
+  recentSuccessfulRunIds(taskId: string, excludedRunId: string) {
+    return this.db.prepare(`SELECT id FROM run WHERE task_id=? AND id<>? AND status='succeeded' AND result_ref IS NOT NULL
+      ORDER BY ended_at DESC LIMIT 5`).all(taskId, excludedRunId).map(row => String(row.id));
+  }
+  recentDevelopmentIds(taskId: string) {
+    return this.db.prepare("SELECT id FROM task_record WHERE task_id=? AND kind='development' ORDER BY at DESC,id LIMIT 5")
+      .all(taskId).map(row => String(row.id));
+  }
+  reopenRecordId(taskId: string, iteration: number) {
+    const row = this.db.prepare(`SELECT id FROM task_record WHERE task_id=? AND kind='reopen'
+      AND json_extract(payload_json,'$.nextIteration')=? ORDER BY at DESC,id DESC LIMIT 1`).get(taskId, iteration);
+    return row && String(row.id);
+  }
+  checksForSubject(taskId: string, sha: string) {
+    return this.db.prepare("SELECT id FROM task_record WHERE task_id=? AND kind='check' AND subject_sha=? ORDER BY at,id")
+      .all(taskId, sha).map(row => this.getRecord(String(row.id))).filter(record => record?.kind === 'check');
+  }
+  verifiedDevelopment(taskId: string, sha: string) {
+    const row = this.db.prepare(`SELECT id FROM task_record WHERE task_id=? AND kind='development'
+      AND json_extract(payload_json,'$.commitSha')=? AND json_extract(payload_json,'$.postCheckVerified')=1
+      ORDER BY at DESC,id DESC LIMIT 1`).get(taskId, sha);
+    const record = row && this.getRecord(String(row.id));
+    return record?.kind === 'development' ? record : undefined;
+  }
+  verificationChecks(taskId: string, iteration: number, sha: string) {
+    return this.db.prepare(`SELECT record.id FROM task_record AS record JOIN run ON run.id=record.run_id
+      WHERE record.task_id=? AND record.kind='check' AND run.stage='verify' AND run.status='succeeded'
+      AND run.iteration=? AND json_extract(record.payload_json,'$.subjectSha')=?`).all(taskId, iteration, sha)
+      .map(row => this.getRecord(String(row.id))).filter(record => record?.kind === 'check');
+  }
+  latestDeliveryEffect(taskId: string, action: 'open_pr' | 'merge', doneOnly = false) {
+    const row = this.db.prepare(`SELECT id FROM task_record WHERE task_id=? AND kind='effect'
+      AND json_extract(payload_json,'$.action')=? AND (?=0 OR status='done')
+      ORDER BY at DESC,id DESC LIMIT 1`).get(taskId, action, Number(doneOnly));
+    const record = row && this.getRecord(String(row.id));
+    return record?.kind === 'effect' ? record : undefined;
+  }
+  hasOpenedChange(repoKey: string, changeId: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM task_record WHERE kind='effect' AND status='done'
+      AND json_extract(payload_json,'$.action')='open_pr'
+      AND json_extract(payload_json,'$.request.repoKey')=?
+      AND json_extract(payload_json,'$.receipt.changeId')=? LIMIT 1`).get(repoKey, changeId));
+  }
+  latestCi(taskId: string, changeId?: string) {
+    const row = this.db.prepare(`SELECT id FROM task_record WHERE task_id=? AND kind='ci'
+      AND (? IS NULL OR json_extract(payload_json,'$.changeId')=?)
+      ORDER BY at DESC,rowid DESC LIMIT 1`).get(taskId, changeId ?? null, changeId ?? null);
+    const record = row && this.getRecord(String(row.id));
+    return record?.kind === 'ci' ? record : undefined;
+  }
+  refreshCiObservedAt(id: string, at: string): void {
+    this.db.prepare("UPDATE task_record SET at=?,payload_json=json_set(payload_json,'$.at',?) WHERE id=? AND kind='ci'")
+      .run(at, at, id);
+  }
+  deliveryCandidates() {
+    return this.db.prepare(`SELECT task.id,task.version,task.state,task.repo_key,task.origin_event_id,
+      json_extract(task.mandate,'$.authority.kind') AS authority,
+      EXISTS (SELECT 1 FROM task_record AS effect WHERE effect.task_id=task.id AND effect.kind='effect'
+        AND effect.status='done' AND json_extract(effect.payload_json,'$.action')='open_pr') AS opened
+      FROM task WHERE task.state IN ('ready_to_merge', 'waiting_human')`).all()
+      .filter(row => row.state === 'ready_to_merge' || row.opened).map(row => ({ taskId: String(row.id),
+        version: Number(row.version), repoKey: String(row.repo_key), authority: String(row.authority),
+        originEventId: row.origin_event_id == null ? undefined : String(row.origin_event_id),
+        opened: Boolean(row.opened), readyToDeliver: row.state === 'ready_to_merge' }));
+  }
+  enqueueDeliveryWork(work: DeliveryWork): string | undefined {
+    const prior = this.db.prepare(`SELECT id,expected_version,effect_id FROM delivery_work WHERE task_id=? AND operation=?
+      AND status IN ('queued','running')`).get(work.taskId, work.operation);
+    const effectId = work.effectId ?? null;
+    if (prior) return prior.expected_version === work.expectedVersion && prior.effect_id === effectId
+      ? String(prior.id) : undefined;
+    this.db.prepare(`INSERT INTO delivery_work(id,task_id,operation,expected_version,effect_id,status)
+      VALUES (?,?,?,?,?,'queued')`).run(work.id, work.taskId, work.operation, work.expectedVersion, effectId);
+    return work.id;
+  }
+  claimDeliveryWork(): DeliveryWork | undefined {
+    return this.transaction(() => {
+      const row = this.db.prepare(`SELECT id,task_id,operation,expected_version,effect_id FROM delivery_work
+        WHERE status='queued' ORDER BY rowid LIMIT 1`).get();
+      if (!row) return undefined;
+      this.db.prepare("UPDATE delivery_work SET status='running' WHERE id=?").run(String(row.id));
+      return { id: String(row.id), taskId: String(row.task_id), expectedVersion: Number(row.expected_version),
+        operation: row.operation as DeliveryWork['operation'], effectId: row.effect_id == null ? undefined : String(row.effect_id) };
+    });
+  }
+  settleDeliveryWork(id: string, result: DeliveryWorkResult): DeliveryWork | undefined {
+    const row = this.db.prepare(`UPDATE delivery_work SET status=?,result=? WHERE id=? AND status='running'
+      RETURNING task_id,operation,expected_version,effect_id`).get(result === 'failed' ? 'failed' : 'done', result, id);
+    if (!row) {
+      const prior = this.db.prepare("SELECT result FROM delivery_work WHERE id=? AND status IN ('done','failed')").get(id);
+      if (prior?.result === result) return;
+      throw new Error('Delivery work is no longer running or has a different result');
+    }
+    return { id, taskId: String(row.task_id), expectedVersion: Number(row.expected_version),
+      operation: row.operation as DeliveryWork['operation'], effectId: row.effect_id == null ? undefined : String(row.effect_id) };
+  }
+  recoverDeliveryWork(): void {
+    this.db.prepare(`UPDATE delivery_work SET status='queued' WHERE status='running'
+      AND NOT EXISTS (
+        SELECT 1 FROM kernel_inbox WHERE kind='delivery_work_result' AND status='pending'
+          AND json_extract(payload_json,'$.event.payload.workId')=delivery_work.id
+      )`).run();
+  }
+  latestDeliveryWork(taskId: string, category: 'delivery' | 'merge' | 'ci' = 'delivery') {
+    const row = this.db.prepare(`SELECT id,status,result FROM delivery_work
+      WHERE task_id=? AND operation<>'observe' AND CASE
+        WHEN operation='ci_refresh' THEN 'ci'
+        WHEN operation IN ('merge_prepare','merge_observe') THEN 'merge'
+        ELSE 'delivery' END=?
+      ORDER BY rowid DESC LIMIT 1`).get(taskId, category);
+    return row && { id: String(row.id), status: String(row.status), result: row.result ?? undefined };
+  }
+  scheduledApprovalOutstanding(taskId: string, reviewId: string, sourceSha: string): boolean {
+    const request = this.db.prepare(`SELECT status FROM task_record WHERE task_id=? AND kind='approval_request'
+      AND status IN ('open','approved','rejected') AND json_extract(payload_json,'$.request.action')='open_pr'
+      AND json_extract(payload_json,'$.request.reviewRecordId')=? ORDER BY at DESC,rowid DESC LIMIT 1`).get(taskId, reviewId);
+    return request?.status !== 'rejected' && !this.db.prepare(`SELECT 1 FROM task_record WHERE task_id=? AND kind='effect'
+      AND subject_sha=? AND status IN ('pending','uncertain','done')
+      AND json_extract(payload_json,'$.action')='open_pr' LIMIT 1`).get(taskId, sourceSha);
+  }
+  hasPendingMerge(taskId: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM task_record WHERE task_id=? AND kind='effect'
+      AND status IN ('pending','uncertain') AND json_extract(payload_json,'$.action')='merge' LIMIT 1`).get(taskId));
+  }
+  hasReviewResolutionKey(key: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM task_record WHERE kind='review_resolution' AND idempotency_key=?").get(key));
+  }
+  publishedContentReview(taskId: string, targetKind: string, targetId: string) {
+    const row = this.db.prepare(`SELECT id FROM task_record WHERE kind='content_review' AND task_id=?
+      AND json_extract(payload_json,'$.targetKind')=? AND json_extract(payload_json,'$.targetId')=? LIMIT 1`)
+      .get(taskId, targetKind, targetId);
+    const record = row && this.getRecord(String(row.id));
+    return record?.kind === 'content_review' ? record : undefined;
+  }
+  publishedFindingIdForKey(key: string): string | undefined {
+    const row = this.db.prepare(`SELECT id FROM task_record WHERE kind='review_finding_publication'
+      AND idempotency_key=? LIMIT 1`).get(key);
+    return row && String(row.id);
+  }
+  publishedFinding(taskId: string, reviewRecordId: string, index: number) {
+    const row = this.db.prepare(`SELECT id FROM task_record WHERE task_id=? AND kind='review_finding_publication'
+      AND json_extract(payload_json,'$.reviewRecordId')=? AND json_extract(payload_json,'$.findingIndex')=? LIMIT 1`)
+      .get(taskId, reviewRecordId, index);
+    const record = row && this.getRecord(String(row.id));
+    return record?.kind === 'review_finding_publication' ? record : undefined;
+  }
+  deleteInactiveTask(id: string): boolean {
+    return this.transaction(() => {
+      if (!this.getTask(id)) return false;
+      if (this.hasInFlightStop(id)) throw new Error('Task stop command is still processing');
+      if (this.hasActiveRun(id) || this.hasOpenHumanRequest(id))
+        throw new Error('Cancel the active Run or close open requests before deleting this Task');
+      if (this.db.prepare("SELECT 1 FROM task_record WHERE task_id=? AND kind IN ('effect','ci','release') LIMIT 1").get(id))
+        throw new Error('Tasks with delivery records cannot be deleted');
       this.db.prepare('DELETE FROM dashboard_command WHERE task_id=?').run(id);
+      this.db.prepare(`DELETE FROM kernel_inbox WHERE kind IN ('content_review_published','review_finding_published')
+        AND json_extract(payload_json,'$.event.payload.record.taskId')=?`).run(id);
       this.db.prepare('DELETE FROM subscription WHERE task_id=?').run(id);
       this.db.prepare("DELETE FROM task_record WHERE task_id=?").run(id);
       this.db.prepare("DELETE FROM run WHERE task_id=?").run(id);
       this.db.prepare("DELETE FROM task WHERE id=?").run(id);
+      return true;
     });
-    return true;
   }
   getReopenByKey(key: string): Extract<TaskRecord, { kind: 'reopen' }> | undefined {
     const row = this.db.prepare("SELECT id FROM task_record WHERE kind='reopen' AND idempotency_key=?").get(key);
@@ -413,44 +782,10 @@ export class SqliteStore implements EventRepository {
   saveApprovalRequest(input: z.infer<typeof approvalRequest>): void {
     const request = approvalRequest.parse(input);
     this.transaction(() => {
-      const current = this.getTask(request.taskId);
-      const stageFive = request.kind === 'action' || (request.kind === 'scope_change' &&
-        request.proposedMandate.allowedActions.some(action => action === 'open_pr' || action === 'merge'));
-      const reviewedSha = stageFive ? this.latestReviewedSha(request.taskId) : undefined;
-      const continueRun = request.kind === 'continue' || request.kind === 'manual_delivery'
-        ? this.db.prepare("SELECT 1 FROM run WHERE task_id=? AND iteration=? AND stage='develop' AND status='succeeded' AND commit_sha=? LIMIT 1")
-          .get(request.taskId, request.iteration, request.sourceSha) : undefined;
-      if (!current || current.state !== 'waiting_human' ||
-          (request.kind !== 'action' && current.iteration !== request.iteration) ||
-          (request.kind === 'investigation' ? !this.investigationApprovalReady(current, request.eventId)
-            : request.kind === 'functional_review'
-            ? !this.functionalReviewReady(request.taskId, request.runId, request.iteration, request.sourceSha)
-            : request.kind === 'continue' || request.kind === 'manual_delivery' ? !continueRun
-            : stageFive ? reviewedSha !== request.sourceSha : current.baseRef !== request.sourceSha) ||
-          current.mandate.policyVersion !== request.policyVersion)
-        throw new Error('Approval request does not match current Task, policy and SHA');
-      if (request.kind === 'scope_change' && (request.proposedMandate.repoKey !== current.repoKey ||
-          request.proposedMandate.sourceEventId !== current.mandate.sourceEventId ||
-          request.proposedMandate.policyVersion !== current.mandate.policyVersion ||
-          request.proposedMandate.goal !== current.mandate.goal ||
-          request.proposedMandate.allowedActions.some(action => !['investigate', 'edit', 'open_pr', 'merge'].includes(action)) ||
-          current.mandate.allowedActions.some(action => !request.proposedMandate.allowedActions.includes(action)) ||
-          !request.proposedMandate.allowedActions.includes('investigate') ||
-          request.proposedMandate.authority.kind !== 'human_approval' ||
-          request.proposedMandate.authority.approvalRef !== request.id))
-        throw new Error('Scope request is outside supported authority');
-      if (request.kind === 'action' && (!['open_pr', 'merge'].includes(request.action) ||
-          !current.mandate.allowedActions.includes(request.action) ||
-          this.latestReview(current.id)?.id !== request.reviewRecordId))
-        throw new Error('Action request is outside the current Task Mandate');
+      validateApprovalRequest(this, request);
       this.saveRecord({ id: request.id, taskId: request.taskId, kind: 'approval_request', request, status: 'open',
         at: new Date().toISOString() });
     });
-  }
-  private investigationApprovalReady(current: Task, eventId: string): boolean {
-    return current.iteration === 1 && current.mandate.sourceEventId === eventId &&
-      current.mandate.allowedActions.includes('investigate') &&
-      !this.db.prepare('SELECT 1 FROM run WHERE task_id=? LIMIT 1').get(current.id);
   }
   latestReview(taskId: string): Extract<TaskRecord, { kind: 'review' }> | undefined {
     const current = this.getTask(taskId);
@@ -519,6 +854,9 @@ export class SqliteStore implements EventRepository {
         current.mandate.policyVersion !== input.policyVersion ||
         !current.mandate.allowedActions.includes(input.action) ||
         this.latestReviewedSha(input.taskId) !== input.sourceSha) return false;
+    const abandonedAt = input.action === 'open_pr' && this.db.prepare(`SELECT MAX(json_extract(payload_json,'$.resolution.at')) AS at
+      FROM task_record WHERE task_id=? AND kind='effect' AND status='abandoned'
+      AND json_extract(payload_json,'$.action')='open_pr'`).get(input.taskId)?.at;
     const rows = this.db.prepare(`SELECT payload_json FROM task_record WHERE task_id=?
       AND kind='approval_request' AND status='approved' ORDER BY at DESC,id DESC`).all(input.taskId);
     return rows.some(row => {
@@ -535,7 +873,8 @@ export class SqliteStore implements EventRepository {
         .get(input.taskId, request.id);
       if (!approval) return false;
       const decision = taskRecord.parse(JSON.parse(String(approval.payload_json)));
-      return decision.kind === 'approval' && decision.decision === 'approve';
+      return decision.kind === 'approval' && decision.decision === 'approve' &&
+        (typeof abandonedAt !== 'string' || Date.parse(decision.at) > Date.parse(abandonedAt));
     });
   }
   invalidateOpenApprovals(taskId: string, reopeningRecordId: string): void {
@@ -552,58 +891,34 @@ export class SqliteStore implements EventRepository {
       if (changed.changes !== 1) throw new Error('Open approval request changed');
     }
   }
-  recordApproval(value: z.infer<typeof approvalDecision>): Task | undefined {
-    value = approvalDecision.parse(value);
-    return this.transaction(() => {
-      const existing = this.db.prepare("SELECT payload_json FROM task_record WHERE kind='approval' AND idempotency_key=?")
-        .get(value.idempotencyKey);
-      if (existing) {
-        const record = taskRecord.parse(JSON.parse(String(existing.payload_json)));
-        if (record.kind === 'approval' && record.requestId === value.requestId &&
-            record.actor.id === value.actor.id && record.decision === value.decision) return undefined;
-        throw new Error('Idempotency key conflicts with another decision');
+  approvalByKey(key: string): TaskRecord | undefined {
+    const row = this.db.prepare("SELECT id FROM task_record WHERE kind='approval' AND idempotency_key=?").get(key);
+    return row ? this.getRecord(String(row.id)) : undefined;
+  }
+  commitApproval({ approval, status, nextMandate }: ApprovalPlan): void {
+    this.transaction(() => {
+      const request = this.getRecord(approval.requestId);
+      const current = this.getTask(approval.taskId);
+      if (request?.kind !== 'approval_request' || request.status !== 'open' ||
+          request.taskId !== approval.taskId || current?.state !== 'waiting_human' ||
+          current.mandate.policyVersion !== approval.policyVersion)
+        throw new Error('Approval request or Task changed');
+      const expectedStatus = approval.decision === 'approve' ? 'approved' : 'rejected';
+      const approvedRequest = approvalRequest.parse(request.request);
+      const expectedMandate = expectedStatus === 'approved' && approvedRequest.kind === 'scope_change'
+        ? approvedRequest.proposedMandate : undefined;
+      if (status !== expectedStatus || JSON.stringify(nextMandate) !== JSON.stringify(expectedMandate))
+        throw new Error('Approval plan differs from the stored request');
+      this.saveRecord(approval);
+      if (this.db.prepare("UPDATE task_record SET status=?,payload_json=? WHERE id=? AND status='open'")
+        .run(status, JSON.stringify({ ...request, status }), request.id).changes !== 1)
+        throw new Error('Approval request changed');
+      if (nextMandate) {
+        const next = task.parse({ ...current, mandate: nextMandate });
+        if (this.db.prepare('UPDATE task SET mandate=?,payload_json=? WHERE id=? AND state=?')
+          .run(JSON.stringify(next.mandate), JSON.stringify(next), current.id, current.state).changes !== 1)
+          throw new Error('Approval Task state changed');
       }
-      const row = this.db.prepare("SELECT payload_json FROM task_record WHERE id=? AND kind='approval_request'").get(value.requestId);
-      if (!row) throw new Error('Approval request is missing');
-      const record = taskRecord.parse(JSON.parse(String(row.payload_json)));
-      if (record.kind !== 'approval_request' || record.status !== 'open') throw new Error('Approval request is closed');
-      const request = approvalRequest.parse(record.request);
-      const current = this.getTask(record.taskId);
-      const stageFive = request.kind === 'action' || (request.kind === 'scope_change' &&
-        request.proposedMandate.allowedActions.some(action => action === 'open_pr' || action === 'merge'));
-      const continueRun = request.kind === 'continue' || request.kind === 'manual_delivery'
-        ? this.db.prepare("SELECT 1 FROM run WHERE task_id=? AND iteration=? AND stage='develop' AND status='succeeded' AND commit_sha=? LIMIT 1")
-          .get(request.taskId, request.iteration, request.sourceSha) : undefined;
-      if (!current || current.state !== 'waiting_human' ||
-          (request.kind !== 'action' && current.iteration !== request.iteration) ||
-          (request.kind === 'investigation' ? !this.investigationApprovalReady(current, request.eventId)
-            : request.kind === 'functional_review'
-            ? !this.functionalReviewReady(request.taskId, request.runId, request.iteration, request.sourceSha)
-            : request.kind === 'continue' || request.kind === 'manual_delivery' ? !continueRun
-            : stageFive ? this.latestReviewedSha(current.id) !== request.sourceSha : current.baseRef !== request.sourceSha) ||
-          (request.kind === 'action' && this.latestReview(current.id)?.id !== request.reviewRecordId) ||
-          current.mandate.policyVersion !== request.policyVersion) throw new Error('Approval request is stale');
-      this.saveRecord({ id: randomUUID(), taskId: current.id, kind: 'approval', requestId: request.id,
-        action: request.kind === 'investigation' ? 'investigate' : request.kind === 'functional_review' ? 'review'
-          : request.kind === 'scope_change' || request.kind === 'continue' || request.kind === 'manual_delivery'
-            ? 'edit' : request.action,
-        ...(request.kind === 'investigation' ? { eventId: request.eventId } : { subjectSha: request.sourceSha }),
-        policyVersion: request.policyVersion, actor: value.actor, decision: value.decision,
-        idempotencyKey: value.idempotencyKey, at: value.at });
-      const status = value.decision === 'approve' ? 'approved' : 'rejected';
-      this.db.prepare('UPDATE task_record SET status=?,payload_json=? WHERE id=? AND status=?')
-        .run(status, JSON.stringify({ ...record, status }), record.id, 'open');
-      if (request.kind === 'scope_change' && value.decision === 'approve') {
-        const next = task.parse({ ...current, mandate: request.proposedMandate });
-        const changed = this.db.prepare('UPDATE task SET mandate=?,payload_json=? WHERE id=? AND state=?')
-          .run(JSON.stringify(next.mandate), JSON.stringify(next), current.id, current.state);
-        if (changed.changes !== 1) throw new Error('Approval Task state changed');
-        return next;
-      }
-      if (request.kind === 'investigation') return current;
-      return (request.kind === 'action' || request.kind === 'continue' ||
-        request.kind === 'manual_delivery' || request.kind === 'functional_review') && value.decision === 'approve'
-        ? current : undefined;
     });
   }
   recordAnswer(value: z.infer<typeof answer>): { task: Task; run: Run } | undefined {
@@ -645,11 +960,11 @@ export class SqliteStore implements EventRepository {
     });
   }
   saveTransition(taskId: string, to: TaskState, reason: string, at: string, recordId: string,
-    actor: z.infer<typeof actorRef>): TaskTransitionResult {
+    actor: z.infer<typeof actorRef>, lifecycleAction?: string): TaskTransitionResult {
     return this.transaction(() => {
       const current = this.getTask(taskId);
       if (!current) throw new Error(`Task ${taskId} is missing`);
-      const result = transitionTask(current, to, reason, at, recordId, actor);
+      const result = transitionTask(current, to, reason, at, recordId, actor, lifecycleAction);
       const next = task.parse(result.task);
       const changed = this.db.prepare('UPDATE task SET state=?, updated_at=?, payload_json=? WHERE id=? AND state=?')
         .run(next.state, next.updatedAt, JSON.stringify(next), next.id, current.state);
@@ -725,7 +1040,7 @@ export class SqliteStore implements EventRepository {
         const candidate = this.getRun(String(row.id))!;
         if (!stages.includes(candidate.stage)) continue;
         const task = this.getTask(candidate.taskId);
-        if (task?.state === 'waiting_human') continue;
+        if (task?.state === 'waiting_human' || this.hasInFlightStop(candidate.taskId)) continue;
         if (task && stageFilter && !stageFilter(candidate, task)) continue;
         if (!candidate.agentKind || !agentKinds.includes(candidate.agentKind) ||
             active.length >= limits.maxConcurrentRuns ||
@@ -760,13 +1075,15 @@ export class SqliteStore implements EventRepository {
   }
   saveEffectIntent(input: Extract<TaskRecord, { kind: 'effect' }> & { request: NonNullable<Extract<TaskRecord,
     { kind: 'effect' }>['request']> }): Extract<TaskRecord, { kind: 'effect' }> {
+    const value = taskRecord.parse(input);
+    if (value.kind !== 'effect' || !value.request) throw new Error('Effect intent is missing its request');
     return this.transaction(() => {
       const prior = this.db.prepare("SELECT payload_json FROM task_record WHERE kind='effect' AND idempotency_key=?")
         .get(input.idempotencyKey);
       if (prior) {
         const record = taskRecord.parse(JSON.parse(String(prior.payload_json)));
         if (record.kind !== 'effect' || record.taskId !== input.taskId || record.action !== input.action ||
-            JSON.stringify(record.request) !== JSON.stringify(input.request))
+            JSON.stringify(record.request) !== JSON.stringify(value.request))
           throw new Error('Effect idempotency key conflicts with another request');
         return record;
       }
@@ -781,15 +1098,81 @@ export class SqliteStore implements EventRepository {
       return input;
     });
   }
-  rearmUncertainEffect(id: string): void {
+  rearmOpenEffect(id: string): void {
     this.transaction(() => {
       const record = this.getRecord(id);
-      if (record?.kind !== 'effect' || record.action !== 'open_pr' || record.status !== 'uncertain' ||
+      if (record?.kind !== 'effect' || record.action !== 'open_pr' || !['uncertain','failed'].includes(record.status) ||
           !record.request || record.receipt) throw new Error('Effect is not eligible for recovery');
       const next = taskRecord.parse({ ...record, status: 'pending' });
       const changed = this.db.prepare('UPDATE task_record SET status=?,payload_json=? WHERE id=? AND status=?')
-        .run('pending', JSON.stringify(next), id, 'uncertain');
+        .run('pending', JSON.stringify(next), id, record.status);
       if (changed.changes !== 1) throw new Error('Effect changed before recovery');
+    });
+  }
+  abandonOpenEffect(id: string, expectedVersion: number, resolution: NonNullable<EffectRecord['resolution']>): void {
+    this.transaction(() => {
+      const effect = this.getRecord(id);
+      if (effect?.kind !== 'effect' || effect.action !== 'open_pr' ||
+          !['pending','uncertain'].includes(effect.status) || effect.receipt || this.getDeliveryDispatch(id))
+        throw new Error('PR/MR intent is not idle and unresolved');
+      if (this.db.prepare(`SELECT 1 FROM kernel_inbox WHERE kind IN ('delivery',?) AND status='pending'
+        AND json_extract(payload_json,'$.event.payload.value.effectId')=?
+        AND json_extract(payload_json,'$.event.payload.value.kind') IN ('open_observed','open_reconciled') LIMIT 1`)
+        .get(deliveryFactKind, id)) throw new Error('PR/MR receipt is waiting to be applied');
+      if (this.db.prepare('UPDATE task SET version=version+1 WHERE id=? AND version=?')
+        .run(effect.taskId, expectedVersion).changes !== 1) throw new Error('Task version changed before resolving delivery');
+      const next = taskRecord.parse({ ...effect, status: 'abandoned', resolution });
+      this.db.prepare("UPDATE task_record SET status='abandoned', payload_json=? WHERE id=?")
+        .run(JSON.stringify(next), id);
+    });
+  }
+  private readDeliveryDispatch(row: { record_id: unknown; kind: unknown; status: unknown; payload_json: unknown }): DeliveryDispatch {
+    return deliveryDispatch.parse({ ...JSON.parse(String(row.payload_json)),
+      recordId: row.record_id, kind: row.kind, status: row.status });
+  }
+  getDeliveryDispatch(recordId: string): DeliveryDispatch | undefined {
+    const row = this.db.prepare('SELECT record_id,kind,status,payload_json FROM delivery_dispatch WHERE record_id=?').get(recordId);
+    return row ? this.readDeliveryDispatch(row as Parameters<SqliteStore['readDeliveryDispatch']>[0]) : undefined;
+  }
+  enqueueDeliveryDispatch(input: DeliveryDispatch): void {
+    const { recordId, kind, status, ...work } = deliveryDispatch.parse(input);
+    const record = this.getRecord(recordId);
+    if (status !== 'queued' || (kind === 'open_pr'
+      ? record?.kind !== 'effect' || record.action !== 'open_pr' || !['pending', 'uncertain'].includes(record.status)
+      : record?.kind !== 'external_approval' || record.status !== 'pending'))
+      throw new Error('Delivery work does not match an executable intent');
+    this.db.prepare('INSERT INTO delivery_dispatch(record_id,kind,status,payload_json) VALUES (?,?,?,?)')
+      .run(recordId, kind, status, JSON.stringify(work));
+  }
+  nextDeliveryDispatch(kind: DeliveryDispatch['kind'], status: DeliveryDispatch['status']): DeliveryDispatch | undefined {
+    const row = this.db.prepare(`SELECT d.record_id,d.kind,d.status,d.payload_json FROM delivery_dispatch d
+      WHERE d.kind=? AND d.status=? AND (d.status='queued' OR NOT EXISTS (
+        SELECT 1 FROM kernel_inbox i WHERE i.kind IN ('delivery',?) AND i.status='pending' AND (
+          (d.kind='open_pr' AND json_extract(i.payload_json,'$.event.payload.value.kind') IN ('open_observed','open_uncertain','open_not_started')
+            AND json_extract(i.payload_json,'$.event.payload.value.effectId')=d.record_id)
+          OR (d.kind='external_approval' AND json_extract(i.payload_json,'$.event.payload.value.kind')='external_approval_result'
+            AND json_extract(i.payload_json,'$.event.payload.value.approvalId')=d.record_id)
+        )
+      )) ORDER BY d.rowid LIMIT 1`).get(kind, status, deliveryFactKind);
+    return row ? this.readDeliveryDispatch(row as Parameters<SqliteStore['readDeliveryDispatch']>[0]) : undefined;
+  }
+  claimDeliveryDispatch(kind: DeliveryDispatch['kind']): DeliveryDispatch | undefined {
+    return this.transaction(() => {
+      const work = this.nextDeliveryDispatch(kind, 'queued');
+      if (!work) return undefined;
+      if (this.db.prepare("UPDATE delivery_dispatch SET status='running' WHERE record_id=? AND status='queued'")
+        .run(work.recordId).changes !== 1) throw new Error('Delivery work changed before claim');
+      return { ...work, status: 'running' };
+    });
+  }
+  settleExternalApproval(id: string, status: 'confirmed' | 'uncertain' | 'skipped'): void {
+    this.transaction(() => {
+      const record = this.getRecord(id);
+      if (record?.kind !== 'external_approval' || record.status !== 'pending' ||
+          this.db.prepare("UPDATE task_record SET status=?,payload_json=? WHERE id=? AND status='pending'")
+            .run(status, JSON.stringify({ ...record, status }), id).changes !== 1)
+        throw new Error('External approval intent is not pending');
+      this.db.prepare('DELETE FROM delivery_dispatch WHERE record_id=?').run(id);
     });
   }
   settleEffect(id: string, status: 'done' | 'uncertain' | 'failed',
@@ -808,6 +1191,7 @@ export class SqliteStore implements EventRepository {
       const changed = this.db.prepare('UPDATE task_record SET status=?,payload_json=? WHERE id=? AND status=?')
         .run(status, JSON.stringify(next), id, record.status);
       if (changed.changes !== 1) throw new Error('Effect intent changed before settlement');
+      this.db.prepare('DELETE FROM delivery_dispatch WHERE record_id=?').run(id);
     });
   }
   setEventLinkStatus(taskId: string, eventId: string, from: 'pending' | 'delivered' | 'uncertain',
@@ -838,6 +1222,7 @@ export class SqliteStore implements EventRepository {
       const changed = this.db.prepare("UPDATE source_event SET status='pending',routing_data=?,lease_until=NULL WHERE id=? AND status='done'")
         .run(JSON.stringify({ excludedTaskId: taskId, handbackReason: reason }), eventId);
       if (changed.changes !== 1) throw new Error('Event was not routed');
+      this.enqueueInput(createInput('source_event', { eventId }, 'event-handback'));
     });
   }
   getRecord(id: string): TaskRecord | undefined {

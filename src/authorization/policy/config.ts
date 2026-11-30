@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import type { AuditSink } from './evaluate.js';
 
 export const reviewConfig = z.object({
   bundle: z.string().trim().min(1).default('review-v1'),
@@ -17,11 +18,11 @@ export const reviewConfig = z.object({
   contentDeny: z.array(z.string().trim().min(1)).max(50).default([]),
 }).strict();
 export type ReviewConfig = z.infer<typeof reviewConfig>;
-export type ResolvedReview = { config: ReviewConfig; fingerprint: string };
+export type ResolvedReview = { config: ReviewConfig; fingerprint: string; audit?: AuditSink };
 
-export function resolveReview(raw: unknown, policyVersion: string): ResolvedReview | undefined {
+export function resolveReview(raw: unknown, policyVersion: string, audit?: AuditSink): ResolvedReview | undefined {
   if (raw === undefined || raw === null) return undefined;
   const config = reviewConfig.parse(raw);
-  return { config, fingerprint: createHash('sha256')
+  return { config, audit, fingerprint: createHash('sha256')
     .update(JSON.stringify([config, policyVersion])).digest('hex') };
 }

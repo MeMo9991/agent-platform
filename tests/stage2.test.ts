@@ -88,19 +88,19 @@ test('version five DevOps duplicates are archived without recreating the routed 
     store.registerSource(config.sourceId, 'devops-defect', 'fixture', true);
     const parsed = parseDefectDetail(detail(1), 1, config.businessProjectId);
     const event = normalizeDefect(parsed.item, config, parsed.description);
-    const { association, ...historicalMeta } = event.metaData;
-    const historical = { ...event, metaData: historicalMeta,
+    const { association, ...historicalEvent } = event;
+    const historical = { ...historicalEvent,
       attachments: event.attachments.map(({ stableKey, ...ref }) => ref) };
     const first = store.accept({ ...historical, revision: 'old-revision-1' }).eventId;
     const second = store.accept({ ...historical, revision: 'old-revision-2' }).eventId;
     store.db.prepare("UPDATE source_event SET status='done' WHERE id=?").run(first);
     store.db.prepare("UPDATE source_event SET status='needs_human' WHERE id=?").run(second);
-    store.db.exec('PRAGMA user_version=5');
+    store.db.exec('DROP TABLE kernel_inbox; DROP TABLE task_stop_work; DROP TABLE delivery_dispatch; DROP TABLE delivery_work; PRAGMA user_version=5');
     store.close();
 
     const upgraded = new SqliteStore(path, metadata);
     try {
-      assert.deepEqual(upgraded.get(first)?.metaData.association, association);
+      assert.deepEqual(upgraded.get(first)?.association, association);
       assert.equal(upgraded.get(first)?.attachments[0]?.stableKey, event.attachments[0]?.stableKey);
       assert.deepEqual(upgraded.accept(event), { eventId: first, duplicate: true });
       assert.equal(upgraded.get(second)?.status, 'done');
@@ -231,7 +231,7 @@ test('Open and Reopen feedback keeps DevOps comment threads with the original de
     refuse = false;
     const { events: [feedback] } = await source.read();
     assert.equal(feedback?.metaData.statusId, statusId);
-    assert.deepEqual(feedback?.metaData.association,
+    assert.deepEqual(feedback?.association,
       { scope: String(config.businessProjectId), phase: String(statusId), continueTask: true });
     assert.match(feedback!.body, /中文详情[\s\S]+- 下周五\n  - 回复：测试\n- 可以$/);
     assert.equal(feedback?.attachments.length, 1);

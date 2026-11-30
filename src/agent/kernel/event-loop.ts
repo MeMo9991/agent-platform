@@ -4,10 +4,11 @@ import type { TaskMandate } from '../task/model.js';
 import type { RouteDecision, TaskCandidateFinder } from '../router/model.js';
 import { routeEvent } from '../router/route-event.js';
 import { continuationReopenStates } from '../task/transition.js';
-import { planRoute, type RoutePlan } from './task-loop.js';
+import { planContinuation, planRoute, type RoutePlan } from './task-loop.js';
+import { defineInput } from './input-inbox.js';
 
 export interface EventLoopStore {
-  claimEvent(at: string, leaseUntil: string): SourceEvent | undefined;
+  claimEvent(at: string, leaseUntil: string, eventId?: string): SourceEvent | undefined;
   subscriptionMatches(event: SourceEvent): Array<{ subscription: Subscription; task: Task }>;
   getTask(id: string): Task | undefined;
   hasActiveRun(taskId: string): boolean;
@@ -20,15 +21,13 @@ export function createEventLoop(store: EventLoopStore, trustedRepoBySource: Read
   policyVersion: string, ruleRef: string, agentKind: string, finder: TaskCandidateFinder, leaseMs = 60_000,
   autoMandate?: (event: SourceEvent) => TaskMandate | undefined,
   investigationApprovalSources: ReadonlySet<string> = new Set()) {
-  return { processOne(): boolean {
+  function routeOne(eventId: string): void {
     const now = new Date();
-    const event = store.claimEvent(now.toISOString(), new Date(now.getTime() + leaseMs).toISOString());
-    if (!event) return false;
-    const excludedTaskId = event.routingData && typeof event.routingData === 'object' &&
-      'excludedTaskId' in event.routingData && typeof event.routingData.excludedTaskId === 'string'
-      ? event.routingData.excludedTaskId : undefined;
+    const event = store.claimEvent(now.toISOString(), new Date(now.getTime() + leaseMs).toISOString(), eventId);
+    if (!event) return;
+    const excludedTaskId = event.routingData?.excludedTaskId;
     const matches = store.subscriptionMatches(event);
-    if (typeof event.metaData.associationCycle === 'string') {
+    if (event.associationCycleId) {
       const candidates = matches.filter(match => match.subscription.mode === 'handle');
       const owner = candidates.length === 1 ? candidates[0]?.task : undefined;
       const repos = trustedRepoBySource[event.sourceId];
@@ -44,9 +43,10 @@ export function createEventLoop(store: EventLoopStore, trustedRepoBySource: Read
         const plan = planRoute(event, { kind: 'existing_task', taskId: owner.id, contextTaskIds: [],
           evidence: [{ kind: 'subscription', sourceRef: event.externalId, details: '来源反馈关联到原任务' }] },
           owner, store.hasBusyRun(owner.id, owner.iteration), agentKind, now.toISOString());
-        store.commitRoute(event.id, { ...plan, continuation: { policyVersion, agentKind } }, now.toISOString());
+        store.commitRoute(event.id, { ...plan, continuation: planContinuation(event, owner, policyVersion, agentKind,
+          now.toISOString()) }, now.toISOString());
       }
-      return true;
+      return;
     }
     const decision = routeEvent(event, matches, trustedRepoBySource[event.sourceId],
       policyVersion, ruleRef, finder.find, excludedTaskId, autoMandate);
@@ -54,6 +54,15 @@ export function createEventLoop(store: EventLoopStore, trustedRepoBySource: Read
     const plan = planRoute(event, decision, owner, owner ? store.hasBusyRun(owner.id, owner.iteration) : false,
       agentKind, now.toISOString(), investigationApprovalSources.has(event.sourceId));
     store.commitRoute(event.id, plan, now.toISOString());
-    return true;
-  } };
+  }
+  function deferRejected(input: { eventId: string }): void {
+    const now = new Date();
+    const event = store.claimEvent(now.toISOString(), new Date(now.getTime() + leaseMs).toISOString(), input.eventId);
+    if (event) store.commitRoute(event.id, { decision: { kind: 'needs_human', candidates: [],
+      reason: 'Automatic routing failed; inspect the event and choose a route' } }, now.toISOString());
+  }
+  return defineInput('fact', 'source_event', z.object({ eventId: id }),
+    ({ eventId }) => routeOne(eventId), { onRejected: deferRejected });
 }
+import { z } from 'zod';
+import { id } from '../../shared/model.js';

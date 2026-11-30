@@ -28,11 +28,18 @@ export type RecordItem = { id: string; taskId: string; runId?: string; kind: str
   result?: string; exitCode?: number | null; terminationConfirmed?: boolean;
   verdict?: 'pass' | 'block'; findingCount?: number; reviewRecordId?: string;
   targetSha?: string; changeId?: string; ready?: boolean; gate?: string; state?: string;
-  action?: string; receipt?: { changeId: string; merged: boolean; mergedSha?: string;
+  action?: string; dispatchStatus?: 'queued' | 'running'; receipt?: { changeId: string; merged: boolean; mergedSha?: string;
     observedSourceSha: string; observedTargetSha: string };
   requiredChecks?: string[]; checks?: { name?: string; status: string; conclusion: string; commitSha: string }[];
   findingIndex?: number; disposition?: 'accept_risk' | 'false_positive'; file?: string; line?: number;
   severity?: string; evidence?: string; impact?: string; verificationMethod?: string; reviewer?: string };
 export type ReviewFinding = { file: string; line?: number; severity: string; evidence: string;
   impact: string; action?: string; verificationMethod?: string };
-export type Detail = { task: Task; runs: Run[]; records: RecordItem[]; events: Event[] };
+export type StopCommandStatus = 'pending' | 'stop_requested' | 'stopping' | 'stop_confirmed' |
+  'stop_unconfirmed' | 'done' | 'rejected' | 'uncertain';
+type DeliveryWork = { id: string; status: 'queued' | 'running' | 'done' | 'failed'; result?: string };
+export type Detail = { task: Task; runs: Run[]; records: RecordItem[]; events: Event[];
+  deliveryWork?: DeliveryWork; mergeWork?: DeliveryWork & { changeId?: string; targetSha?: string };
+  ciStatus?: RecordItem & { observedAt: string }; ciWork?: DeliveryWork;
+  stopCommand?: { id: string; kind: 'pause' | 'cancel' | 'complete' | 'takeover';
+    status: StopCommandStatus; reason?: string; version?: number } };

@@ -10,10 +10,34 @@ import { createKernelCoordinator } from '../src/agent/kernel/coordinator.js';
 import { createTaskCandidateFinder } from '../src/agent/router/candidate-finder.js';
 import { startLocalApi } from '../src/api/local.js';
 import { createManualAttachmentReader } from '../src/event/sources/manual/attachment.js';
-import { completeTakeover, executeTaskCommand } from '../src/api/task-command.js';
-import type { AgentRunner } from '../src/agent/worker/model.js';
-import { createQoderRunner, unavailableQoderLauncher } from '../src/agent/worker/agents/qoder.js';
+import { completeTakeover } from '../src/interaction/task-use-cases.js';
+import { deleteTask } from '../src/agent/kernel/task-decisions.js';
+import { submitLocalTaskCommand } from '../src/agent/kernel/task-control.js';
+import { submitStopCommand } from '../src/agent/kernel/stop-inbox.js';
+import { createStopWorker, processStopInbox } from './kernel-fixture.js';
 import { createGitWorkspaceManager } from '../src/agent/worker/workspace.js';
+
+test('task deletion keeps live Runs and external delivery evidence', () => {
+  const store = new SqliteStore(':memory:');
+  try {
+    const at = new Date().toISOString();
+    store.saveTask({ id: 'task', repoKey: 'repo', title: 'Task', scope: 'Task', state: 'blocked', iteration: 1,
+      priority: 0, createdAt: at, updatedAt: at, mandate: { sourceEventId: 'event', repoKey: 'repo', goal: 'Task',
+        allowedActions: ['investigate'], maxAutoRisk: 'low', policyVersion: 'p1',
+        authority: { kind: 'trusted_rule', ruleRef: 'test' } } });
+    const run = { id: 'run', taskId: 'task', iteration: 1, stage: 'investigate' as const, status: 'running' as const,
+      priority: 0, attempt: 1, createdAt: at };
+    store.saveRun(run);
+    const coordinator = createKernelCoordinator(store, {}, 'p1', 'test', 'qoder', ['repo'], createTaskCandidateFinder(store));
+    assert.throws(() => deleteTask(store, coordinator.submitInput, 'task', 'owner'), /active Run/);
+    assert.ok(store.getRun('run'));
+    store.replaceRun({ ...run, status: 'failed', endedAt: at }, 'running');
+    store.saveRecord({ id: 'effect', taskId: 'task', kind: 'effect', action: 'open_pr', idempotencyKey: 'effect',
+      status: 'uncertain', subjectSha: 'a'.repeat(40), at });
+    assert.throws(() => deleteTask(store, coordinator.submitInput, 'task', 'owner'), /delivery records/);
+    assert.ok(store.getRecord('effect'));
+  } finally { store.close(); }
+});
 
 test('task detail explains a stored verify check failure', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'agent-platform-check-reason-'));
@@ -108,16 +132,24 @@ test('stage four accepts one image task, routes it and versions commands', async
     assert.equal(image.headers.get('content-type'), 'image/png');
     assert.equal((await fetch(`http://127.0.0.1:${server.port}/api/events/${first.body.eventId}/images/${detail.body.events[0].attachments[0].id}`)).status, 200);
     assert.equal((await request(`/api/tasks/${taskId}/commands`, { kind: 'pause', expectedVersion: 1,
-      idempotencyKey: 'pause-old', reason: 'review' })).status, 409);
+      idempotencyKey: 'pause-old', reason: 'review' })).status, 202);
+    assert.equal(processStopInbox(store), true);
+    assert.equal((await request(`/api/tasks/${taskId}`)).body.stopCommand.status, 'rejected');
     const version = Number(detail.body.task.version);
     const paused = await request(`/api/tasks/${taskId}/commands`, { kind: 'pause', expectedVersion: version,
       idempotencyKey: 'pause-1', reason: '' });
-    assert.equal(paused.status, 200, JSON.stringify(paused.body));
+    assert.equal(paused.status, 202, JSON.stringify(paused.body));
+    assert.equal(paused.body.status, 'pending');
+    assert.equal(store.getTask(taskId)?.state, 'queued');
+    assert.equal(processStopInbox(store), true);
     assert.equal(store.getTask(taskId)?.state, 'paused');
-    assert.equal((await request(`/api/tasks/${taskId}/commands`, { kind: 'pause', expectedVersion: version,
-      idempotencyKey: 'pause-1' })).status, 200);
+    const replay = await request(`/api/tasks/${taskId}/commands`, { kind: 'pause', expectedVersion: version,
+      idempotencyKey: 'pause-1' });
+    assert.equal(replay.status, 200);
+    assert.equal(replay.body.status, 'done');
+    assert.equal(replay.body.commandId, paused.body.commandId);
     assert.equal((await request(`/api/tasks/${taskId}/commands`, { kind: 'takeover',
-      expectedVersion: paused.body.version, idempotencyKey: 'takeover-disabled' })).status, 410);
+      expectedVersion: replay.body.version, idempotencyKey: 'takeover-disabled' })).status, 410);
     assert.equal(store.getTask(taskId)?.owner, undefined);
     assert.equal(store.db.prepare('SELECT reason FROM dashboard_command WHERE idempotency_key=?').get('pause-1')?.reason,
       '操作人未填写原因');
@@ -235,6 +267,13 @@ test('automatically routed submission exposes its Task through the event link', 
     store.handbackEvent(event.taskId, first.eventId, 'Needs another owner');
     const handedBack = await (await fetch(`${base}/api/events/${first.eventId}`, { headers })).json();
     assert.equal(handedBack.taskId, undefined);
+    assert.equal((await fetch(`${base}/api/tasks/${event.taskId}`, { method: 'DELETE', headers })).status, 409);
+    const cancel = await fetch(`${base}/api/tasks/${event.taskId}/commands`, { method: 'POST', headers,
+      body: JSON.stringify({ kind: 'cancel', expectedVersion: store.taskVersion(event.taskId)!,
+        reason: 'Handed back', idempotencyKey: 'cancel-handback' }) });
+    assert.equal(cancel.status, 202);
+    assert.equal((await cancel.json()).status, 'pending');
+    assert.equal(processStopInbox(store), true);
     assert.equal((await fetch(`${base}/api/tasks/${event.taskId}`, { method: 'DELETE', headers })).status, 200);
     assert.equal((await fetch(`${base}/api/tasks/${event.taskId}`, { headers })).status, 404);
   } finally { await server?.stop(); store.close(); rmSync(directory, { recursive: true, force: true }); }
@@ -375,8 +414,7 @@ test('task detail withholds unreviewed Agent text and returns path-free developm
         evidence: 'token: Bearer sensitive-review-value', impact: 'Sensitive output' }], at });
     server = await startLocalApi(store, coordinator, { credentialFile: join(directory, 'token'),
       actorId: 'owner', roles: ['answer', 'command'], dashboard: { actorId: 'owner', repoKeys: ['repo'],
-        imageDirectory: join(directory, 'images'), attachmentReaders: {}, evidenceRoot: directory,
-        runners: { qoder: createQoderRunner(unavailableQoderLauncher, directory) } } });
+        imageDirectory: join(directory, 'images'), attachmentReaders: {}, evidenceRoot: directory } });
     const response = await fetch(`http://127.0.0.1:${server.port}/api/tasks/task`,
       { headers: { authorization: `Bearer ${readFileSync(join(directory, 'token'), 'utf8')}` } });
     assert.equal(response.status, 200);
@@ -506,8 +544,9 @@ test('cancelling a human-waiting Task closes the request and Run', async () => {
     store.saveRecord({ id: 'question', taskId: 'waiting', runId: 'run', kind: 'question',
       prompt: 'Need details?', status: 'open', at });
     const version = Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('waiting')?.version);
-    await executeTaskCommand(store, {}, 'owner', { kind: 'cancel', taskId: 'waiting', expectedVersion: version,
+    submitStopCommand(store, { actorId: 'owner', kind: 'cancel', taskId: 'waiting', expectedVersion: version,
       idempotencyKey: 'cancel-waiting', reason: 'No longer needed' });
+    assert.equal(processStopInbox(store), true);
     assert.equal(store.getTask('waiting')?.state, 'cancelled');
     assert.equal(store.getRun('run')?.status, 'cancelled');
     assert.equal(store.getRecord('question')?.kind === 'question' && store.getRecord('question')?.status, 'dismissed');
@@ -528,8 +567,9 @@ test('marking a task complete closes the Task and marks its active Run completed
     store.saveRecord({ id: 'complete-question', taskId: 'complete-task', runId: 'complete-run',
       kind: 'question', prompt: 'Need details?', status: 'open', at });
     const version = Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('complete-task')?.version);
-    await executeTaskCommand(store, {}, 'owner', { kind: 'complete', taskId: 'complete-task',
+    submitStopCommand(store, { actorId: 'owner', kind: 'complete', taskId: 'complete-task',
       expectedVersion: version, idempotencyKey: 'complete-task', reason: '手动完成' });
+    assert.equal(processStopInbox(store), true);
     assert.equal(store.getTask('complete-task')?.state, 'closed');
     assert.equal(store.getRun('complete-run')?.status, 'completed');
     assert.equal(store.getRecord('complete-question')?.kind === 'question' &&
@@ -552,30 +592,40 @@ test('running Task takeover waits for confirmed termination and records human re
       status: 'running', priority: 0, attempt: 1, agentKind: 'qoder', sessionId: 'session-1',
       workspaceRef: '/tmp/takeover-run', commitSha: 'a'.repeat(40), createdAt: at });
     const version = Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('task-1')?.version);
-    const runner = (accepted: boolean) => ({ async cancel() { return { kind: accepted ? 'accepted' : 'unsupported' }; } }) as AgentRunner;
+    let accepted = false;
+    const worker = createStopWorker(store, 'qoder', async () => ({ kind: accepted ? 'accepted' : 'unsupported' }));
     const input = { kind: 'takeover' as const, taskId: 'task-1', expectedVersion: version,
       idempotencyKey: 'takeover-1', reason: 'Human review' };
-    await assert.rejects(executeTaskCommand(store, { qoder: runner(false) }, 'owner', input), /unconfirmed/);
+    submitStopCommand(store, { ...input, actorId: 'owner' });
+    processStopInbox(store);
+    await worker.processStop();
+    processStopInbox(store);
+    assert.equal(store.latestStopCommand('task-1')?.status, 'uncertain');
     assert.equal(store.getRun('run-1')?.status, 'running');
     assert.equal(store.getTask('task-1')?.state, 'investigating');
-    await executeTaskCommand(store, { qoder: runner(true) }, 'owner', input);
+    submitStopCommand(store, { ...input, actorId: 'owner', idempotencyKey: 'takeover-2' });
+    processStopInbox(store);
+    accepted = true;
+    await worker.processStop();
+    processStopInbox(store);
     assert.equal(store.getRun('run-1')?.status, 'cancelled');
     assert.equal(store.getTask('task-1')?.state, 'paused');
     assert.equal(store.getTask('task-1')?.owner, 'owner');
     const pausedVersion = Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('task-1')?.version);
-    await assert.rejects(executeTaskCommand(store, { qoder: runner(true) }, 'owner', {
+    const coordinator = createKernelCoordinator(store, {}, 'p1', 'test', 'qoder', ['repo'], createTaskCandidateFinder(store));
+    assert.throws(() => submitLocalTaskCommand(coordinator.submitInput, { actorId: 'owner',
       kind: 'resume', taskId: 'task-1', expectedVersion: pausedVersion,
       idempotencyKey: 'skip-result', reason: 'resume' }), /result is required/);
     const noChanges = { workspace: { async prepare() { return { repoKey: 'repo', path: '/tmp/takeover-run',
       baseSha: 'a'.repeat(40) }; } }, boundary: { async attest() { return undefined; } },
       localChecks: {}, policyVersion: 'p1' };
-    const result = await completeTakeover(store, 'owner', { kind: 'takeover_result', taskId: 'task-1', expectedVersion: pausedVersion,
+    const result = await completeTakeover(store, coordinator.submitInput, 'owner', { kind: 'takeover_result', taskId: 'task-1', expectedVersion: pausedVersion,
       idempotencyKey: 'result-1', summary: 'Checked the repository; investigation can continue',
       disposition: 'resume', codeChange: 'none' }, noChanges);
     assert.equal(store.getTask('task-1')?.state, 'queued');
     assert.equal(store.getTask('task-1')?.owner, undefined);
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_record WHERE kind='human_result'").get()?.n, 1);
-    assert.equal((await completeTakeover(store, 'owner', { kind: 'takeover_result', taskId: 'task-1', expectedVersion: pausedVersion,
+    assert.equal((await completeTakeover(store, coordinator.submitInput, 'owner', { kind: 'takeover_result', taskId: 'task-1', expectedVersion: pausedVersion,
       idempotencyKey: 'result-1', summary: 'Checked the repository; investigation can continue',
       disposition: 'resume', codeChange: 'none' }, noChanges)).version, result.version);
   } finally { store.close(); }
@@ -640,20 +690,20 @@ test('human committed code needs verified diff and isolated passing checks befor
     const input = { kind: 'takeover_result' as const, taskId: prior.taskId, expectedVersion: version,
       idempotencyKey: 'human-code', summary: 'Fixed the issue', disposition: 'resume' as const,
       codeChange: 'committed' as const, commitSha };
-    await assert.rejects(completeTakeover(store, 'owner', { ...input, codeChange: 'none', commitSha: undefined }, ports),
+    const coordinator = createKernelCoordinator(store, {}, 'p1', 'test', 'qoder', ['repo'], createTaskCandidateFinder(store));
+    await assert.rejects(completeTakeover(store, coordinator.submitInput, 'owner', { ...input, codeChange: 'none', commitSha: undefined }, ports),
       /HEAD changed before reuse/);
-    await assert.rejects(completeTakeover(store, 'owner', { ...input, commitSha: '0'.repeat(40) }, ports),
+    await assert.rejects(completeTakeover(store, coordinator.submitInput, 'owner', { ...input, commitSha: '0'.repeat(40) }, ports),
       /Submitted commit SHA/);
-    await assert.rejects(completeTakeover(store, 'owner', input, ports), /passing, terminated evidence/);
+    await assert.rejects(completeTakeover(store, coordinator.submitInput, 'owner', input, ports), /passing, terminated evidence/);
     assert.equal(store.getTask(prior.taskId)?.state, 'paused');
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_record WHERE kind='development'").get()?.n, 0);
     passed = true;
     mutate = true;
-    await assert.rejects(completeTakeover(store, 'owner', input, ports), /changed during local checks/);
+    await assert.rejects(completeTakeover(store, coordinator.submitInput, 'owner', input, ports), /changed during local checks/);
     assert.equal(store.getTask(prior.taskId)?.state, 'paused');
     git(clone.path, 'checkout', '--', 'file.txt');
     mutate = false;
-    const coordinator = createKernelCoordinator(store, {}, 'p1', 'test', 'qoder', ['repo'], createTaskCandidateFinder(store));
     const api = await startLocalApi(store, coordinator, { credentialFile: join(directory, 'token'),
       actorId: 'owner', roles: ['command'], dashboard: { actorId: 'owner', repoKeys: ['repo'],
         imageDirectory: join(directory, 'images'), attachmentReaders: {}, takeoverEvidence: ports } });
@@ -673,7 +723,7 @@ test('human committed code needs verified diff and isolated passing checks befor
     assert.equal(next?.status, 'queued');
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_record WHERE kind='development'").get()?.n, 1);
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_record WHERE kind='check'").get()?.n, 1);
-    await assert.rejects(completeTakeover(store, 'owner', { ...input, commitSha: '0'.repeat(40) }, ports),
+    await assert.rejects(completeTakeover(store, coordinator.submitInput, 'owner', { ...input, commitSha: '0'.repeat(40) }, ports),
       /Idempotency key belongs/);
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
@@ -752,7 +802,8 @@ test('a Task paused by a worker failure can retry directly from waiting_human', 
     store.saveRun({ id: 'worker-run', taskId: 'paused-worker', iteration: 1, stage: 'develop',
       status: 'paused', priority: 0, attempt: 1, agentKind: 'qoder', createdAt: at });
     const version = Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('paused-worker')?.version);
-    await executeTaskCommand(store, {}, 'owner', { kind: 'retry', taskId: 'paused-worker',
+    const coordinator = createKernelCoordinator(store, {}, 'p1', 'test', 'qoder', ['repo'], createTaskCandidateFinder(store));
+    submitLocalTaskCommand(coordinator.submitInput, { actorId: 'owner', kind: 'retry', taskId: 'paused-worker',
       expectedVersion: version, idempotencyKey: 'retry-worker-pause', reason: '重新执行 develop' });
     assert.equal(store.getTask('paused-worker')?.state, 'queued');
     const runs = store.db.prepare("SELECT stage, status, attempt FROM run WHERE task_id='paused-worker'")
@@ -779,7 +830,8 @@ test('retry still requires resolving an open human request', async () => {
     store.saveRecord({ id: 'open-question', taskId: 'waiting-question', runId: 'question-run',
       kind: 'question', prompt: 'Need details?', status: 'open', at });
     const version = Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('waiting-question')?.version);
-    await assert.rejects(executeTaskCommand(store, {}, 'owner', { kind: 'retry', taskId: 'waiting-question',
+    const coordinator = createKernelCoordinator(store, {}, 'p1', 'test', 'qoder', ['repo'], createTaskCandidateFinder(store));
+    assert.throws(() => submitLocalTaskCommand(coordinator.submitInput, { actorId: 'owner', kind: 'retry', taskId: 'waiting-question',
       expectedVersion: version, idempotencyKey: 'retry-question', reason: '跳过问题' }),
       /not ready to resume or retry/);
     assert.equal(store.getTask('waiting-question')?.state, 'waiting_human');
@@ -799,13 +851,14 @@ test('终止未确认的暂停 Run 需要先确认进程终止才能重试', asy
       status: 'paused', priority: 0, attempt: 1, agentKind: 'qoder', processTerminationUnconfirmed: true,
       createdAt: at });
     const version = Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('unconfirmed')?.version);
-    await assert.rejects(executeTaskCommand(store, {}, 'owner', { kind: 'retry', taskId: 'unconfirmed',
+    const coordinator = createKernelCoordinator(store, {}, 'p1', 'test', 'qoder', ['repo'], createTaskCandidateFinder(store));
+    assert.throws(() => submitLocalTaskCommand(coordinator.submitInput, { actorId: 'owner', kind: 'retry', taskId: 'unconfirmed',
       expectedVersion: version, idempotencyKey: 'retry-blocked', reason: '重试' }), /not ready/);
-    const confirmed = await executeTaskCommand(store, {}, 'owner', { kind: 'confirm_termination',
+    const confirmed = submitLocalTaskCommand(coordinator.submitInput, { actorId: 'owner', kind: 'confirm_termination',
       taskId: 'unconfirmed', expectedVersion: version, idempotencyKey: 'confirm-1', reason: '进程已终止' });
     assert.equal(store.getRun('unconfirmed-run')?.processTerminationUnconfirmed, false);
     assert.equal(store.getTask('unconfirmed')?.state, 'paused');
-    await executeTaskCommand(store, {}, 'owner', { kind: 'retry', taskId: 'unconfirmed',
+    submitLocalTaskCommand(coordinator.submitInput, { actorId: 'owner', kind: 'retry', taskId: 'unconfirmed',
       expectedVersion: confirmed.version, idempotencyKey: 'retry-ok', reason: '重试' });
     assert.equal(store.getTask('unconfirmed')?.state, 'queued');
   } finally { store.close(); }

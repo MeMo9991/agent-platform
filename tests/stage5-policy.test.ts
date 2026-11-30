@@ -15,7 +15,8 @@ test('stage five risk cannot be reduced by model or stale approval', () => {
   assert.equal(evaluateStage5Action(input).kind, 'needs_approval');
   assert.equal(evaluateStage5Action({ ...input, approvalValid: true }).kind, 'allow');
   assert.equal(evaluateStage5Action({ ...input, targetBranch: 'other', approvalValid: true }).kind, 'deny');
-  assert.equal(evaluateStage5Action({ ...input, changedPaths: ['.github/workflows/ci.yml'],
+  assert.equal(evaluateStage5Action({ ...input, repository: { ...input.repository, sensitivePaths: ['.github/workflows/'] },
+    changedPaths: ['.github/workflows/ci.yml'],
     modelRisk: 'low', approvalValid: true }).risk, 'high');
   assert.equal(evaluateStage5Action({ ...input, modelRisk: 'unknown', approvalValid: true }).kind, 'deny');
   assert.equal(evaluateStage5Action({ ...input, mandate: { ...mandate, maxAutoRisk: 'low' },

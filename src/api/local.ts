@@ -101,9 +101,7 @@ export function startLocalApi(store: SqliteStore, coordinator: KernelCoordinator
           json(response, 403, { error: 'Approve role required' }); return;
         }
         await coordinator.onSignal({ kind: 'human_response', response: { kind: 'route_decision', value } });
-        const routingData = store.get(value.eventId)?.routingData;
-        const taskId = routingData && typeof routingData === 'object' && 'taskId' in routingData
-          ? routingData.taskId : undefined;
+        const taskId = store.get(value.eventId)?.routingData?.taskId;
         json(response, 200, { ok: true, taskId }); return;
       }
       if (path === '/tasks/reopen' && options.roles.includes('reopen')) {

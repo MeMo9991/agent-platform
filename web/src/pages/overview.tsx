@@ -82,7 +82,7 @@ export function OverviewPage() {
       <span>Worker 使用 {overview.runningWorkers} / {overview.workerCapacity ?? '—'}</span>
     </div>}
     {inbox && <div className="inbox-board">
-      <BoardColumn title="待处理事件" count={inbox.events.length + inbox.requests.length + (inbox.notices?.length ?? 0)}
+      <BoardColumn title="待处理" count={inbox.events.length + inbox.requests.length + (inbox.notices?.length ?? 0)}
         tone="events" icon={RiInbox2Line}>
         {inbox.notices?.map(item => <BoardCard key={item.id} title={item.title} meta={item.detail} label="未连接" />)}
         {inbox.events.map(event => <BoardCard key={event.id} title={event.title} meta={event.sourceId} label="待路由"
@@ -98,7 +98,7 @@ export function OverviewPage() {
       <BoardColumn title="排队中" count={inbox.queued?.length ?? 0} tone="queued" icon={RiTimeLine}>
         {inbox.queued?.map(run => <RunCard key={run.id} run={run} />)}
       </BoardColumn>
-      <BoardColumn title="受阻任务" count={inbox.tasks.length} tone="blocked" icon={RiAlertLine}>
+      <BoardColumn title="已阻塞" count={inbox.tasks.length} tone="blocked" icon={RiAlertLine}>
         {inbox.tasks.map(task => <BoardCard key={task.id} title={task.title} meta={task.repoKey}
           label={taskStates[task.state] ?? task.state} href={taskActionsUrl(task.id)} />)}
       </BoardColumn>

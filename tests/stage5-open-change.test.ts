@@ -1,16 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
+import { recordApproval } from '../src/authorization/human-approval.js';
 import { createStage5OpenChange } from '../src/authorization/stage5-open-change.js';
-import { scheduledMrApprovalCandidates } from '../src/authorization/scheduled-mr-approval.js';
+import { createDeliveryRuntime } from '../src/authorization/delivery-runtime.js';
+import { gitDelivery } from '../src/repository-ci/providers/git-delivery.js';
+import { createDeliveryRequests, deliveryScheduleIntervalMs, scheduledApprovalEligible } from '../src/authorization/scheduled-delivery.js';
 import { createKernelCoordinator } from './kernel-fixture.js';
+import { claimOpenDispatch, deliveryFactKind, submitDeliveryCommand } from '../src/agent/kernel/delivery-input.js';
+import { createInput } from '../src/agent/kernel/input-inbox.js';
+import { startLocalApi } from '../src/api/local.js';
 import type { CodeHost } from '../src/repository-ci/model.js';
 
-test('scheduled GitLab MR polling advances approved requests and skips rejected or started effects', () => {
+test('scheduled delivery uses the supplied source policy and skips rejected or started effects', async () => {
   const store = new SqliteStore(':memory:', { scheduled: [] });
   try {
     const at = new Date().toISOString();
@@ -28,43 +34,141 @@ test('scheduled GitLab MR polling advances approved requests and skips rejected 
       sourceSha: 'b'.repeat(40), policyVersion: 'v1', proposedMandate: { ...mandate,
         allowedActions: ['investigate', 'edit'], maxAutoRisk: 'high',
         authority: { kind: 'human_approval', approvalRef: 'edit-approval' } } });
-    store.recordApproval({ requestId: 'edit-approval', decision: 'approve', actor, at, idempotencyKey: 'approve-edit' });
+    recordApproval(store, { requestId: 'edit-approval', decision: 'approve', actor, at, idempotencyKey: 'approve-edit' });
     store.saveTransition('task', 'ready_to_merge', 'Review complete', at, 'transition', actor);
     store.saveRecord({ id: 'review', taskId: 'task', runId: 'review-run', kind: 'review',
       iteration: 1, subjectSha: sourceSha, verdict: 'pass', findings: [], at });
-    const repo = { repoKey: 'repo', provider: 'gitlab' as const, hostUrl: 'https://gitlab.example.test',
-      projectRef: 'team/repo', targetBranch: 'dev', requiredChecks: [], credentialsRef: 'env:FIXTURE',
-      localChecks: [], autoPr: { enabled: true, allowedPrefixes: [] } };
-    const sources = new Set(['scheduled']);
-    const writable = new Set(['repo']);
-    const candidates = () => scheduledMrApprovalCandidates(store, [repo], sources, writable);
+    const candidate = store.deliveryCandidates()[0]!;
+    const allows = (repoKey: string, event: { sourceId: string }) => repoKey === 'repo' && event.sourceId === 'scheduled';
+    const eligible = () => scheduledApprovalEligible(store, candidate, allows);
     const version = Number(store.db.prepare("SELECT version FROM task WHERE id='task'").get()?.version);
-    assert.deepEqual(candidates(), [{ taskId: 'task', version }]);
-    assert.deepEqual(scheduledMrApprovalCandidates(store, [repo], new Set(['other']), writable), []);
-    assert.deepEqual(scheduledMrApprovalCandidates(store, [repo], sources, new Set()), []);
+    assert.equal(eligible(), true);
+    assert.equal(scheduledApprovalEligible(store, candidate, () => false), false);
+    const calls: string[] = [];
+    const delivery = {
+      async prepare(taskId: string, expectedVersion: number) {
+        assert.equal(taskId, 'task'); assert.equal(expectedVersion, version);
+        calls.push('prepare'); return { kind: 'ready' as const, sourceSha, targetSha: sourceSha };
+      },
+      async submitOpen(_taskId: string, _version: number, retry?: boolean) {
+        assert.equal(retry, false);
+        calls.push('submit'); return { kind: 'queued' as const };
+      },
+      async status(): Promise<never> { throw new Error('No open effect'); },
+      async reconcileOpen(): Promise<never> { throw new Error('No reconciliation expected'); },
+      async prepareMerge(): Promise<never> { throw new Error('No merge preflight'); },
+      async observeManualMerge(): Promise<never> { throw new Error('No merge effect'); },
+    };
+    const onError = (_taskId: string, error: unknown) => { throw error; };
+    const writable = new Set<string>();
+    const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
+    const requests = createDeliveryRequests(store, coordinator.submitInput, delivery,
+      { readableRepos: () => writable, writableRepos: writable }, allows, onError);
+    coordinator.registerInputGroup(requests.handlers);
+    requests.schedule(at);
+    coordinator.processPending();
+    assert.equal(await requests.processNext(), false);
+    assert.deepEqual(calls, []);
+    writable.add('repo');
+    const slotStart = Math.floor(Date.parse(at) / deliveryScheduleIntervalMs) * deliveryScheduleIntervalMs + deliveryScheduleIntervalMs;
+    const scheduledAt = new Date(slotStart).toISOString();
+    assert.throws(() => coordinator.submitInput(createInput('delivery_scheduled', { scheduledAt }, 'test')),
+      /must be queued/);
+    requests.schedule(new Date(slotStart + 1).toISOString());
+    requests.schedule(scheduledAt);
+    assert.deepEqual(calls, []);
+    assert.equal(coordinator.processPending(), 1);
+    assert.deepEqual(calls, []);
+    assert.equal(await requests.processNext(), true);
+    assert.equal(await requests.processNext(), false);
+    assert.deepEqual(calls, ['prepare', 'submit']);
+    requests.schedule(new Date(Date.parse(scheduledAt) + 30_000).toISOString());
+    coordinator.processPending();
+    const interrupted = store.claimDeliveryWork()!;
+    store.enqueueInput(createInput('delivery_work_result', { workId: interrupted.id, result: 'ready' }, 'test'));
+    requests.recover();
+    assert.equal(await requests.processNext(), false);
+    coordinator.processPending();
+    assert.equal(store.latestDeliveryWork('task')?.status, 'done');
+    coordinator.submitInput(createInput('delivery_work_result', { workId: interrupted.id, result: 'ready' }, 'test'));
+    assert.throws(() => coordinator.submitInput(createInput('delivery_work_result', { workId: interrupted.id, result: 'failed' }, 'test')),
+      /different result/);
+    assert.equal(store.latestDeliveryWork('task')?.result, 'ready');
+    assert.deepEqual(calls, ['prepare', 'submit']);
 
     store.saveRecord({ id: 'scope', taskId: 'task', kind: 'approval_request', status: 'approved',
       request: { kind: 'scope_change', sourceSha }, at });
-    assert.deepEqual(candidates(), [{ taskId: 'task', version }]);
+    assert.equal(eligible(), true);
     const request = { kind: 'action', action: 'open_pr', reviewRecordId: 'review', sourceSha };
     store.saveRecord({ id: 'action', taskId: 'task', kind: 'approval_request', status: 'approved',
       request, at });
-    assert.deepEqual(candidates(), [{ taskId: 'task', version }]);
+    assert.equal(eligible(), true);
     store.saveRecord({ id: 'rejected-action', taskId: 'task', kind: 'approval_request', status: 'rejected', request, at });
-    assert.deepEqual(candidates(), []);
+    assert.equal(eligible(), false);
     store.saveRecord({ id: 'later-approved', taskId: 'task', kind: 'approval_request', status: 'approved', request, at });
-    assert.deepEqual(candidates(), [{ taskId: 'task', version }]);
+    assert.equal(eligible(), true);
+    const repo = { repoKey: 'repo', provider: 'gitlab', hostUrl: 'https://gitlab.example', projectRef: 'team/repo',
+      targetBranch: 'main', credentialsRef: 'env:TEST_TOKEN', requiredChecks: [], localChecks: [],
+      autoPr: { enabled: true, allowedPrefixes: [] }, scheduledApprovalSources: [] as string[] | undefined };
+    const deliveryKernel = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
+    const runtime = createDeliveryRuntime({ store, kernel: deliveryKernel, repositories: { repo }, hosts: {},
+      workspace: { async prepare() { throw new Error('No clone expected'); }, async verifyAfterChecks() {} },
+      git: gitDelivery, policyVersion: 'v1', writableRepos: writable, reposWithCredentials: () => [],
+      scheduledDefectSources: new Set(['scheduled']) });
+    runtime.schedule(new Date(slotStart + 2 * deliveryScheduleIntervalMs).toISOString());
+    deliveryKernel.processPending();
+    assert.equal(store.claimDeliveryWork(), undefined);
+    repo.scheduledApprovalSources = undefined;
+    runtime.schedule(new Date(slotStart + 3 * deliveryScheduleIntervalMs).toISOString());
+    deliveryKernel.processPending();
+    assert.equal(store.claimDeliveryWork()?.operation, 'scheduled_open');
     store.saveRecord({ id: 'effect', taskId: 'task', kind: 'effect', action: 'open_pr',
       idempotencyKey: 'create-mr', status: 'pending', subjectSha: sourceSha, at });
-    assert.deepEqual(candidates(), []);
+    assert.equal(eligible(), false);
     store.settleEffect('effect', 'uncertain');
-    assert.deepEqual(candidates(), []);
+    assert.equal(eligible(), false);
+  } finally { store.close(); }
+});
+
+test('scheduled observation keeps running with read access and external writes disabled', async () => {
+  const store = new SqliteStore(':memory:');
+  try {
+    const at = new Date().toISOString();
+    const sha = 'a'.repeat(40);
+    store.saveTask({ id: 'task', repoKey: 'repo', title: 'Change', scope: 'Change', state: 'waiting_human',
+      iteration: 1, priority: 0, createdAt: at, updatedAt: at,
+      mandate: { sourceEventId: 'source', repoKey: 'repo', goal: 'Change', allowedActions: ['investigate'],
+        maxAutoRisk: 'low', policyVersion: 'v1', authority: { kind: 'trusted_rule', ruleRef: 'fixture' } } });
+    store.saveRecord({ id: 'open', taskId: 'task', kind: 'effect', action: 'open_pr', idempotencyKey: 'open',
+      status: 'done', subjectSha: sha, at });
+    const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
+    const readableRepos = new Set<string>();
+    const observed: string[] = [];
+    const unexpected = async (): Promise<never> => { throw new Error('Only read-only status is expected'); };
+    const requests = createDeliveryRequests(store, coordinator.submitInput, {
+      async status(taskId) { observed.push(taskId); return { subjectSha: sha, targetSha: sha, changeId: '1',
+        state: 'open', gate: 'ready', requiredChecks: [], checks: [], ready: true }; },
+      prepare: unexpected, submitOpen: unexpected, reconcileOpen: unexpected, prepareMerge: unexpected, observeManualMerge: unexpected,
+    }, { readableRepos: () => readableRepos, writableRepos: new Set() }, () => true,
+    (_taskId, error) => { throw error; });
+    coordinator.registerInputGroup(requests.handlers);
+    requests.schedule(at);
+    coordinator.processPending();
+    assert.equal(await requests.processNext(), false);
+
+    readableRepos.add('repo');
+    requests.schedule(new Date(Date.parse(at) + 30_000).toISOString());
+    coordinator.processPending();
+    assert.equal(await requests.processNext(), true);
+    assert.equal(await requests.processNext(), false);
+    assert.deepEqual(observed, ['task']);
   } finally { store.close(); }
 });
 
 test('opening a change requests approval for the reviewed SHA and rechecks the target', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'stage5-open-change-'));
-  const store = new SqliteStore(':memory:');
+  const database = join(directory, 'delivery.sqlite');
+  let store = new SqliteStore(database);
   const git = (...args: string[]) => execFileSync('git', args, { cwd: directory, encoding: 'utf8' }).trim();
   const at = new Date().toISOString();
   const target = 'b'.repeat(40);
@@ -73,10 +177,10 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
     git('config', 'user.email', 'test@example.test');
     git('config', 'user.name', 'Test');
     writeFileSync(join(directory, 'feature.ts'), 'base\n');
-    git('add', '.'); git('commit', '-qm', 'base');
+    git('add', 'feature.ts'); git('commit', '-qm', 'base');
     const baseSha = git('rev-parse', 'HEAD');
     writeFileSync(join(directory, 'feature.ts'), 'changed\n');
-    git('add', '.'); git('commit', '-qm', 'change');
+    git('add', 'feature.ts'); git('commit', '-qm', 'change');
     const sourceSha = git('rev-parse', 'HEAD');
     store.saveTask({ id: 'task', repoKey: 'repo', title: 'Fix', scope: 'Fix', state: 'ready_to_merge',
       iteration: 1, priority: 0, baseRef: baseSha, createdAt: at, updatedAt: at,
@@ -106,23 +210,40 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
     let existingChange: Awaited<ReturnType<NonNullable<CodeHost['findChangeByBranch']>>>;
     let pushedSha: string | undefined;
     let failCreate = false;
+    let snapshotSource = sourceSha;
+    let observedAt: string | undefined;
+    let hostReads = 0;
+    const approvalIntents: unknown[] = [];
     const host: CodeHost = { repoKey: 'repo', provider: 'github',
       async readTarget() { return currentTarget; }, async readChecks() { return []; },
       async readRequiredChecks() { return platformRequired; },
       async findChangeByBranch() { return existingChange; },
       async readBranch() { return pushedSha; },
+      async approveChange() {
+        approvalIntents.push(store.db.prepare("SELECT subject_sha FROM task_record WHERE kind='external_approval' AND status='pending'").get()?.subject_sha);
+        throw new Error('External approval timed out');
+      },
       async openChange() { if (failCreate) throw new Error('Timeout after create request');
         existingChange = { provider: 'github', repoKey: 'repo', id: '42',
         sourceSha, targetSha: currentTarget }; return existingChange; },
-      async readChange(change) { return { change: { ...change, targetSha: currentTarget },
-        state: 'open', sourceSha, targetSha: currentTarget, gate: 'ready',
+      async readChange(change) { hostReads++; return { change: { ...change, sourceSha: snapshotSource, targetSha: currentTarget },
+        state: 'open', sourceSha: snapshotSource, targetSha: currentTarget, gate: 'ready',
         checks: [{ repoKey: 'repo', commitSha: sourceSha, name: 'verify',
-          status: 'completed', conclusion: 'success' }], observedAt: new Date().toISOString() }; },
+          status: 'completed', conclusion: 'success' }], observedAt: observedAt ?? new Date().toISOString() }; },
       async merge() { throw new Error('No merge expected'); } };
     let pushes = 0;
-    const service = createStage5OpenChange(store, { repo }, { repo: host },
-      { async prepare() { throw new Error('No clone expected'); },
-        async verifyAfterChecks() {} }, 'v1', async () => { pushes++; pushedSha = sourceSha; });
+    const writableRepos = new Set(['other-repo']);
+    const createCoordinator = () => createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo'], {},
+      repoKey => writableRepos.has(repoKey));
+    let coordinator = createCoordinator();
+    const workspace = { async prepare() { throw new Error('No clone expected'); }, async verifyAfterChecks() {} };
+    const deliveryGit = { ...gitDelivery, async pushBranch() { pushes++; pushedSha = sourceSha; } };
+    const createService = () => createStage5OpenChange(store, coordinator.submitInput, { repo }, { repo: host },
+      workspace, 'v1', deliveryGit, writableRepos);
+    const createRuntime = () => createDeliveryRuntime({ store, kernel: coordinator, repositories: { repo }, hosts: { repo: host },
+      workspace, git: deliveryGit, policyVersion: 'v1', writableRepos, reposWithCredentials: () => ['repo'],
+      scheduledDefectSources: new Set() });
+    let service = createService();
     const version = () => Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('task')?.version);
     repo.requiredChecks = [];
     platformRequired = [];
@@ -133,17 +254,138 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
     assert.equal(request.sourceSha, sourceSha);
     assert.equal(request.targetSha, target);
     assert.equal(store.getTask('task')?.state, 'waiting_human');
-    const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
     await coordinator.onSignal({ kind: 'human_response', response: { kind: 'approval_decision',
       value: { requestId: request.requestId!, decision: 'approve', actor: { kind: 'human', id: 'owner' },
         at, idempotencyKey: 'approve' } } });
     assert.equal((await service.prepare('task', version())).kind, 'ready');
-    assert.deepEqual(await service.execute('task', version()), { kind: 'opened', changeId: '42' });
-    assert.deepEqual(await service.execute('task', version()), { kind: 'opened', changeId: '42' });
+    await assert.rejects(service.submitOpen('task', version()), /writes are not enabled for this repository/);
+    assert.equal(pushes, 0);
+    assert.equal(existingChange, undefined);
+    assert.deepEqual(approvalIntents, []);
+    assert.equal(store.latestDeliveryEffect('task', 'open_pr'), undefined);
+    writableRepos.add(repo.repoKey);
+    const createRequests = () => {
+      const requests = createDeliveryRequests(store, coordinator.submitInput, service,
+        { readableRepos: () => writableRepos, writableRepos }, () => false,
+        (_taskId, error) => { throw error; });
+      coordinator.registerInputGroup(requests.handlers);
+      return requests;
+    };
+    const requests = createRuntime();
+    const credentialFile = join(directory, 'credential');
+    const api = await startLocalApi(store, coordinator, { credentialFile, actorId: 'owner', roles: ['command'],
+      dashboard: { actorId: 'owner', repoKeys: ['repo'], imageDirectory: directory, attachmentReaders: {},
+        requestDelivery: requests.requestDelivery, stage5WritesEnabled: true } });
+    try {
+      const taskUrl = `http://127.0.0.1:${api.port}/api/tasks/task`;
+      const headers = { authorization: `Bearer ${readFileSync(credentialFile, 'utf8')}`, 'content-type': 'application/json' };
+      const [response, repeated] = await Promise.all([
+        fetch(`${taskUrl}/open-change/execute`, { headers, method: 'POST',
+          body: JSON.stringify({ expectedVersion: version() }) }),
+        Promise.resolve(requests.requestDelivery('task', version(), 'open', 'owner')),
+      ]);
+      assert.equal(response.status, 202);
+      assert.deepEqual(await response.json(), { kind: 'queued', requestId: repeated });
+      assert.equal(store.latestDeliveryEffect('task', 'open_pr'), undefined);
+      const detail = await (await fetch(taskUrl, { headers })).json();
+      assert.equal(detail.deliveryWork.status, 'queued');
+      const ci = await (await fetch(`${taskUrl}/code-host/status`, { headers })).json();
+      assert.equal(ci.state, 'unknown');
+      assert.equal(ci.observedAt, null);
+    } finally { await api.stop(); }
+    assert.equal(pushes, 0);
+    assert.equal(existingChange, undefined);
+    assert.equal(store.claimDeliveryWork()?.operation, 'open');
+    store.close();
+    store = new SqliteStore(database);
+    coordinator = createCoordinator();
+    service = createService();
+    const recoveredRequests = createRequests();
+    recoveredRequests.recover();
+    assert.equal(await recoveredRequests.processNext(), true);
+    const queuedEffect = store.latestDeliveryEffect('task', 'open_pr')!;
+    assert.equal(store.db.prepare("SELECT kind FROM kernel_inbox WHERE kind='delivery_command' AND status='done' LIMIT 1").get()?.kind,
+      'delivery_command');
+    assert.equal(queuedEffect.receipt, undefined);
+    assert.equal(store.getDeliveryDispatch(queuedEffect.id)?.status, 'queued');
+    assert.equal(store.db.prepare(`SELECT json_type(payload_json,'$.dispatch') AS dispatch
+      FROM task_record WHERE id=?`).get(queuedEffect.id)?.dispatch, null);
+    assert.equal(pushes, 0);
+    store.close();
+    store = new SqliteStore(database);
+    coordinator = createCoordinator();
+    service = createService();
+    service.recoverOpenDispatches();
+    const [opened, inFlight] = await Promise.all([service.processNextOpen(), service.processNextOpen()]);
+    assert.deepEqual(opened, { kind: 'opened', changeId: '42' });
+    assert.equal(store.db.prepare("SELECT kind FROM kernel_inbox ORDER BY rowid DESC LIMIT 1").get()?.kind, deliveryFactKind);
+    assert.equal(inFlight, undefined);
+    assert.deepEqual(await service.submitOpen('task', version()), { kind: 'opened', changeId: '42' });
     assert.equal(pushes, 1);
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_record WHERE kind='effect'").get()?.n, 1);
+    const approval = store.db.prepare("SELECT id,status FROM task_record WHERE kind='external_approval'").get()!;
+    assert.equal(approval.status, 'pending');
+    assert.equal(store.getDeliveryDispatch(queuedEffect.id), undefined);
+    assert.equal(store.getDeliveryDispatch(String(approval.id))?.status, 'queued');
+    assert.deepEqual(approvalIntents, []);
+    store.close();
+    store = new SqliteStore(database);
+    coordinator = createCoordinator();
+    service = createService();
+    const approvalRuntime = createRuntime();
+    approvalRuntime.recover();
+    assert.equal(store.getDeliveryDispatch(String(approval.id))?.status, 'queued');
+    await approvalRuntime.tick();
+    await service.processNextApproval();
+    const approvalResult = store.getRecord(String(approval.id));
+    assert.equal(approvalResult?.kind === 'external_approval' && approvalResult.status, 'uncertain');
+    assert.equal(store.getDeliveryDispatch(String(approval.id)), undefined);
+    assert.deepEqual(approvalIntents, [sourceSha]);
+    const firstObservation = Date.now() - 1000;
+    observedAt = new Date(firstObservation).toISOString();
+    const settleCi = store.settleKernelInput.bind(store);
+    store.settleKernelInput = () => { throw new Error('CI receipt interrupted'); };
+    await assert.rejects(service.status('task'), /CI receipt interrupted/);
+    assert.equal(store.latestCi('task'), undefined);
+    store.settleKernelInput = settleCi;
+    assert.equal(coordinator.processPending(), 1);
+    assert.equal(store.latestCi('task')?.ready, true);
+    observedAt = new Date(firstObservation + 500).toISOString();
     assert.equal((await service.status('task')).ready, true);
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_record WHERE kind='ci'").get()?.n, 1);
+    observedAt = new Date(firstObservation + 250).toISOString();
+    await assert.rejects(service.status('task'), /older than the latest snapshot/);
+    assert.equal(store.latestCi('task')?.ready, true);
+    const ciApi = await startLocalApi(store, coordinator, { credentialFile, actorId: 'owner', roles: ['command'],
+      dashboard: { actorId: 'owner', repoKeys: ['repo'], imageDirectory: directory, attachmentReaders: {},
+        requestDelivery: approvalRuntime.requestDelivery } });
+    try {
+      const taskUrl = `http://127.0.0.1:${ciApi.port}/api/tasks/task`;
+      const headers = { authorization: `Bearer ${readFileSync(credentialFile, 'utf8')}`, 'content-type': 'application/json' };
+      const readsBefore = hostReads;
+      const lastObservation = store.latestCi('task')!.at;
+      observedAt = new Date(firstObservation + 750).toISOString();
+      const cached = await (await fetch(`${taskUrl}/code-host/status`, { headers })).json();
+      assert.equal(cached.observedAt, lastObservation);
+      assert.equal(cached.ready, true);
+      const refresh = (expectedVersion: number) => fetch(`${taskUrl}/code-host/refresh`,
+        { headers, method: 'POST', body: JSON.stringify({ expectedVersion }) });
+      assert.equal((await refresh(version() + 1)).status, 409);
+      const response = await refresh(version());
+      assert.equal(response.status, 202);
+      const accepted = await response.json();
+      assert.deepEqual(await (await refresh(version())).json(), accepted);
+      assert.equal(hostReads, readsBefore);
+      assert.equal(store.latestCi('task')?.at, lastObservation);
+      await approvalRuntime.tick();
+      assert.equal(hostReads, readsBefore + 1);
+      const detail = await (await fetch(taskUrl, { headers })).json();
+      assert.equal(detail.ciWork.id, accepted.requestId);
+      assert.equal(detail.ciWork.status, 'done');
+      assert.equal(detail.ciStatus.observedAt, observedAt);
+      assert.equal(hostReads, readsBefore + 1);
+    } finally { await ciApi.stop(); }
+    observedAt = undefined;
     repo.requiredChecks = [];
     platformRequired = [];
     assert.equal((await service.status('task')).ready, true);
@@ -164,8 +406,9 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
         at, idempotencyKey: 'merge-action' } } });
     assert.equal((await service.prepareMerge('task', version())).kind, 'manual_ready');
     currentTarget = 'c'.repeat(40);
-    assert.equal((await service.status('task')).ready, false);
+    assert.equal(store.latestCi('task')?.ready, true);
     await assert.rejects(service.prepareMerge('task', version()), /not ready/);
+    assert.equal(store.latestCi('task')?.ready, false);
     const second = await service.prepare('task', version());
     assert.equal(second.kind, 'action_request');
     existingChange = undefined;
@@ -173,14 +416,236 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
     await coordinator.onSignal({ kind: 'human_response', response: { kind: 'approval_decision',
       value: { requestId: second.requestId!, decision: 'approve', actor: { kind: 'human', id: 'owner' },
         at, idempotencyKey: 'approve-second' } } });
-    assert.deepEqual(await service.execute('task', version()), { kind: 'uncertain' });
+    assert.deepEqual(await service.submitOpen('task', version()), { kind: 'queued' });
+    currentTarget = 'e'.repeat(40);
+    await assert.rejects(service.processNextOpen(), /delivery facts changed|action is blocked/i);
+    assert.equal(store.latestDeliveryEffect('task', 'open_pr')?.status, 'failed');
+    assert.equal(pushes, 1);
+    currentTarget = 'c'.repeat(40);
+    pushedSha = undefined;
+    assert.deepEqual(await service.submitOpen('task', version()), { kind: 'queued' });
+    assert.deepEqual(await service.processNextOpen(), { kind: 'uncertain' });
+    assert.deepEqual(await service.submitOpen('task', version(), false), { kind: 'uncertain' });
+    assert.equal(await service.processNextOpen(), undefined);
     pushedSha = 'd'.repeat(40);
-    await assert.rejects(service.execute('task', version()), /branch differs from approved source SHA/);
+    await service.submitOpen('task', version());
+    await assert.rejects(service.processNextOpen(), /branch differs from approved source SHA/);
     assert.equal(pushes, 2);
     pushedSha = sourceSha;
+    existingChange = { provider: 'github', repoKey: 'repo', id: '42', sourceSha, targetSha: currentTarget };
+    snapshotSource = 'd'.repeat(40);
+    await service.submitOpen('task', version());
+    await assert.rejects(service.processNextOpen(), /Latest change snapshot differs/);
+    assert.deepEqual(approvalIntents, [sourceSha]);
+    assert.equal(pushes, 2);
+    existingChange = undefined;
+    snapshotSource = sourceSha;
     failCreate = false;
-    assert.deepEqual(await service.execute('task', version()), { kind: 'opened', changeId: '42' });
-    assert.equal(pushes, 3);
+    assert.deepEqual(await service.submitOpen('task', version()), { kind: 'queued' });
+    assert.equal(claimOpenDispatch(store)?.work.status, 'running');
+    store.close();
+    store = new SqliteStore(database);
+    coordinator = createCoordinator();
+    service = createService();
+    const recoveredRuntime = createRuntime();
+    recoveredRuntime.recover();
+    assert.equal(store.latestDeliveryEffect('task', 'open_pr')?.status, 'uncertain');
+    assert.equal(await service.processNextOpen(), undefined);
+    assert.equal(pushes, 2);
+    assert.deepEqual(await service.submitOpen('task', version()), { kind: 'queued' });
+    const settleOpen = store.settleKernelInput.bind(store);
+    store.settleKernelInput = (id, ...rest) => {
+      if (store.getKernelInput(id)?.event.kind === deliveryFactKind) throw new Error('Open receipt interrupted');
+      settleOpen(id, ...rest);
+    };
+    await assert.rejects(recoveredRuntime.tick(), /Open receipt interrupted/);
+    assert.equal(store.latestDeliveryEffect('task', 'open_pr')?.status, 'pending');
+    store.close();
+    store = new SqliteStore(database);
+    coordinator = createCoordinator();
+    service = createService();
+    service.recoverOpenDispatches();
+    assert.equal(coordinator.processPending(), 1);
+    assert.equal(store.latestDeliveryEffect('task', 'open_pr')?.receipt?.changeId, '42');
+    assert.equal(pushes, 2);
+    const queuedApproval = store.nextDeliveryDispatch('external_approval', 'queued')!;
+    writableRepos.delete(repo.repoKey);
+    await service.processNextApproval();
+    const skipped = store.getRecord(queuedApproval.recordId);
+    assert.equal(skipped?.kind === 'external_approval' && skipped.status, 'skipped');
+    assert.deepEqual(approvalIntents, [sourceSha]);
+
+    writableRepos.add(repo.repoKey);
+    currentTarget = 'f'.repeat(40);
+    const third = await service.prepare('task', version());
+    await coordinator.onSignal({ kind: 'human_response', response: { kind: 'approval_decision',
+      value: { requestId: third.requestId!, decision: 'approve', actor: { kind: 'human', id: 'owner' },
+        at, idempotencyKey: 'approve-third' } } });
+    existingChange = undefined;
+    failCreate = true;
+    assert.equal((await service.submitOpen('task', version())).kind, 'queued');
+    assert.equal((await service.processNextOpen())?.kind, 'uncertain');
+    const unknown = store.latestDeliveryEffect('task', 'open_pr')!;
+    const abandonedAt = new Date().toISOString();
+    const expectedVersion = version();
+    const abandon = { kind: 'open_abandon' as const, taskId: 'task', effectId: unknown.id, expectedVersion,
+      actorId: 'owner', at: abandonedAt, evidence: 'Repository audit #45', reason: 'Previous PR attempt cannot be confirmed' };
+    assert.equal(submitDeliveryCommand(coordinator.submitInput, abandon)?.status, 'abandoned');
+    assert.equal(submitDeliveryCommand(coordinator.submitInput, abandon)?.status, 'abandoned');
+    assert.equal(version(), expectedVersion + 1);
+    assert.equal(store.latestDeliveryEffect('task', 'open_pr')?.receipt, undefined);
+    await assert.rejects(service.submitOpen('task', version()), /action is blocked/);
+    const fresh = await service.prepare('task', version());
+    assert.equal(fresh.kind, 'action_request');
+    await coordinator.onSignal({ kind: 'human_response', response: { kind: 'approval_decision',
+      value: { requestId: fresh.requestId!, decision: 'approve', actor: { kind: 'human', id: 'owner' },
+        at: new Date(Date.parse(abandonedAt) + 1).toISOString(), idempotencyKey: 'approve-fresh' } } });
+    failCreate = false;
+    pushedSha = undefined;
+    assert.equal((await service.submitOpen('task', version())).kind, 'queued');
+    assert.equal(store.latestDeliveryEffect('task', 'open_pr')?.request?.sourceBranch, `agent-platform/task-${unknown.id}`);
+    assert.equal((await service.processNextOpen())?.kind, 'opened');
+  } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('PR/MR reconciliation through the API uses read access and only accepts the pinned change', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'delivery-reconcile-'));
+  const store = new SqliteStore(':memory:');
+  const at = new Date().toISOString();
+  const sourceSha = 'a'.repeat(40);
+  const targetSha = 'b'.repeat(40);
+  try {
+    store.saveTask({ id: 'task', repoKey: 'repo', title: 'Check delivery', scope: 'Check delivery', state: 'waiting_human',
+      iteration: 1, priority: 0, createdAt: at, updatedAt: at,
+      mandate: { sourceEventId: 'event', repoKey: 'repo', goal: 'Check delivery', allowedActions: ['investigate'],
+        maxAutoRisk: 'low', policyVersion: 'v1', authority: { kind: 'trusted_rule', ruleRef: 'fixture' } } });
+    store.saveRecord({ id: 'effect', taskId: 'task', kind: 'effect', action: 'open_pr', subjectSha: sourceSha,
+      status: 'uncertain', idempotencyKey: 'open', at, request: { repoKey: 'repo', sourceSha, targetSha,
+        sourceBranch: 'agent-platform/task', targetBranch: 'main', policyVersion: 'v1' } });
+    const repo = { repoKey: 'repo', provider: 'github' as const, hostUrl: 'https://github.com',
+      projectRef: 'team/repo', targetBranch: 'main', requiredChecks: ['verify'],
+      credentialsRef: 'env:TEST_TOKEN', localChecks: [] };
+    const change = { id: '42', provider: 'github', repoKey: 'repo', sourceSha, targetSha };
+    let found: typeof change | undefined;
+    const neverCalled = async (): Promise<never> => { throw new Error('Unexpected external action'); };
+    const host: CodeHost = { repoKey: 'repo', provider: 'github', readChecks: neverCalled,
+      openChange: neverCalled, approveChange: neverCalled, merge: neverCalled,
+      async findChangeByBranch(branch) { assert.equal(branch, 'agent-platform/task'); return found; },
+      async readChange(change) { return { change, state: 'open', sourceSha, targetSha,
+        gate: 'ready', checks: [], observedAt: at }; } };
+    const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
+    const writableRepos = new Set<string>();
+    const service = createStage5OpenChange(store, coordinator.submitInput, { repo }, { repo: host },
+      { prepare: neverCalled }, 'v1', { readDiff: neverCalled, pushBranch: neverCalled }, writableRepos);
+    const readableRepos = new Set(['repo']);
+    const requests = createDeliveryRequests(store, coordinator.submitInput, service,
+      { readableRepos: () => readableRepos, writableRepos }, () => false, (_taskId, error) => { throw error; });
+    coordinator.registerInputGroup(requests.handlers);
+    assert.equal(await service.reconcileOpen('task'), 'uncertain');
+    found = { ...change, targetSha: 'c'.repeat(40) };
+    await assert.rejects(service.reconcileOpen('task'), /differs from approved source or target/);
+    assert.equal(store.latestDeliveryEffect('task', 'open_pr')?.status, 'uncertain');
+    found = change;
+    const credentialFile = join(directory, 'credential');
+    const api = await startLocalApi(store, coordinator, { credentialFile, actorId: 'owner', roles: ['command'],
+      dashboard: { actorId: 'owner', repoKeys: ['repo'], imageDirectory: directory, attachmentReaders: {},
+        requestDelivery: requests.requestDelivery, stage5WritesEnabled: false } });
+    try {
+      const response = await fetch(`http://127.0.0.1:${api.port}/api/tasks/task/open-change/reconcile`, {
+        method: 'POST', headers: { authorization: `Bearer ${readFileSync(credentialFile, 'utf8')}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ expectedVersion: store.taskVersion('task') }),
+      });
+      assert.equal(response.status, 202);
+      assert.equal(store.latestDeliveryEffect('task', 'open_pr')?.status, 'uncertain');
+      assert.equal(await requests.processNext(), true);
+      assert.equal(store.latestDeliveryEffect('task', 'open_pr')?.receipt?.changeId, '42');
+      assert.equal(store.latestDeliveryWork('task')?.result, 'opened');
+      assert.equal(store.nextDeliveryDispatch('external_approval', 'queued'), undefined);
+
+      const next = { ...store.latestDeliveryEffect('task', 'open_pr')!, id: 'unknown', idempotencyKey: 'unknown',
+        status: 'uncertain' as const, at: new Date(Date.parse(at) + 1000).toISOString(), receipt: undefined };
+      store.saveRecord(next);
+      await assert.rejects(service.reconcileOpen('task', 'effect'), /intent has changed/);
+      const base = `http://127.0.0.1:${api.port}/api/tasks/task/open-change`;
+      const headers = { authorization: `Bearer ${readFileSync(credentialFile, 'utf8')}`, 'content-type': 'application/json' };
+      const expectedVersion = store.taskVersion('task')!;
+      const body = { effectId: next.id, expectedVersion, reason: 'Remote PR was closed', evidence: 'PR #43 audit timeline' };
+      const stale = await fetch(`${base}/abandon`, { method: 'POST', headers,
+        body: JSON.stringify({ ...body, expectedVersion: expectedVersion + 1 }) });
+      assert.equal(stale.status, 409);
+      const closed = await fetch(`${base}/abandon`, { method: 'POST', headers, body: JSON.stringify(body) });
+      assert.equal(closed.status, 200);
+      const effect = store.latestDeliveryEffect('task', 'open_pr');
+      assert.equal(effect?.resolution?.actorId, 'owner');
+      assert.equal(effect?.resolution?.evidence, body.evidence);
+      assert.equal(effect?.receipt, undefined);
+    } finally { await api.stop(); }
+  } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('delivery work distinguishes version and intent and never retargets legacy observation work', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'delivery-v13-'));
+  const database = join(directory, 'store.db');
+  let store = new SqliteStore(database);
+  try {
+    const work = { id: 'first', taskId: 'task', expectedVersion: 1, operation: 'open_reconcile' as const, effectId: 'one' };
+    assert.equal(store.enqueueDeliveryWork(work), 'first');
+    assert.equal(store.enqueueDeliveryWork({ ...work, id: 'duplicate' }), 'first');
+    assert.equal(store.enqueueDeliveryWork({ ...work, id: 'new-version', expectedVersion: 2 }), undefined);
+    assert.equal(store.enqueueDeliveryWork({ ...work, id: 'new-intent', effectId: 'two' }), undefined);
+    assert.deepEqual(store.claimDeliveryWork(), work);
+    store.enqueueInput(createInput('delivery_work_result', { workId: work.id, result: 'opened' }, 'test'));
+    store.enqueueDeliveryWork({ ...work, id: 'unbound', operation: 'merge_observe' });
+    store.db.exec('ALTER TABLE delivery_work DROP COLUMN effect_id; PRAGMA user_version=13');
+    store.close();
+    store = new SqliteStore(database);
+    assert.equal(store.latestDeliveryWork('task', 'merge')?.status, 'failed');
+    assert.equal(store.claimDeliveryWork(), undefined);
+    assert.equal(store.settleDeliveryWork(work.id, 'opened')?.id, work.id);
+    assert.equal(store.latestDeliveryWork('task')?.result, 'opened');
+  } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('version twelve separates delivery work and keeps pending receipts recoverable', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'delivery-v12-'));
+  const database = join(directory, 'store.db');
+  let store = new SqliteStore(database);
+  const at = new Date().toISOString();
+  const sourceSha = 'a'.repeat(40);
+  const targetSha = 'b'.repeat(40);
+  try {
+    for (const status of ['queued', 'running'] as const) {
+      store.saveRecord({ id: status, taskId: 'task', kind: 'effect', action: 'open_pr',
+        status: 'pending', idempotencyKey: status, subjectSha: sourceSha, at });
+      store.db.prepare("UPDATE task_record SET payload_json=json_set(payload_json,'$.dispatch',json(?)) WHERE id=?")
+        .run(JSON.stringify({ status, expectedVersion: 1, reviewRecordId: 'review', reconcile: false }), status);
+    }
+    for (const id of ['receipt-pending', 'new-receipt', 'interrupted']) {
+      store.saveRecord({ id, kind: 'external_approval', taskId: 'task', effectId: 'running',
+        changeId: '42', subjectSha: sourceSha, targetSha, status: 'pending', at });
+    }
+    store.enqueueInput(createInput('delivery', { value: { kind: 'external_approval_result',
+      approvalId: 'receipt-pending', status: 'confirmed' } }, 'test'));
+    store.db.exec(`DROP TABLE task_stop_work; DROP TABLE delivery_dispatch;
+      ALTER TABLE delivery_work DROP COLUMN effect_id; PRAGMA user_version=12`);
+    store.close();
+    store = new SqliteStore(database);
+    assert.equal(store.nextDeliveryDispatch('open_pr', 'queued')?.recordId, 'queued');
+    assert.equal(store.nextDeliveryDispatch('open_pr', 'running')?.recordId, 'running');
+    const intent = store.getRecord('queued');
+    assert.equal(intent?.kind === 'effect' && intent.status, 'pending');
+    assert.equal(store.db.prepare("SELECT json_type(payload_json,'$.dispatch') AS dispatch FROM task_record WHERE id='queued'")
+      .get()?.dispatch, null);
+    const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
+    const value = { kind: 'external_approval_result', approvalId: 'new-receipt', status: 'confirmed' };
+    assert.throws(() => coordinator.submitInput(createInput('delivery_command', { value }, 'test')));
+    store.enqueueInput(createInput(deliveryFactKind, { value }, 'test'));
+    assert.equal(store.nextDeliveryDispatch('external_approval', 'running')?.recordId, 'interrupted');
+    assert.equal(coordinator.processPending(), 2);
+    const result = store.getRecord('receipt-pending');
+    assert.equal(result?.kind === 'external_approval' && result.status, 'confirmed');
+    assert.equal(store.getDeliveryDispatch('receipt-pending'), undefined);
+    assert.equal(store.getDeliveryDispatch('new-receipt'), undefined);
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
@@ -206,7 +671,7 @@ test('manual merge advances only after the platform proves the approved target p
     store.saveApprovalRequest({ kind: 'action', id: 'approval', taskId: 'task', action: 'merge',
       sourceSha, reviewRecordId: 'review', targetBranch: 'main', targetSha,
       changeRef: '42', policyVersion: 'v1' });
-    store.recordApproval({ requestId: 'approval', decision: 'approve', actor: { kind: 'human', id: 'owner' },
+    recordApproval(store, { requestId: 'approval', decision: 'approve', actor: { kind: 'human', id: 'owner' },
       at, idempotencyKey: 'approved' });
     store.saveTransition('task', 'ready_to_merge', 'Approved merge', at, 'ready', { kind: 'human', id: 'owner' });
     store.saveEffectIntent({ id: 'merge-intent', taskId: 'task', kind: 'effect', action: 'merge',
@@ -221,14 +686,32 @@ test('manual merge advances only after the platform proves the approved target p
       async openChange() { throw new Error('No write expected'); }, async merge() { throw new Error('No merge expected'); },
       async readChange(change) { return { change, state: 'merged', sourceSha,
         targetSha: mergedSha, mergedSha, preMergeTargetSha: parent, checks: [], gate: 'ready', observedAt: at }; } };
-    const service = createStage5OpenChange(store, { repo }, { repo: host },
-      { async prepare() { throw new Error('No clone expected'); } }, 'v1');
-    await assert.rejects(service.observeManualMerge('task'), /does not prove/);
+    const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo'], {}, () => false);
+    const service = createStage5OpenChange(store, coordinator.submitInput, { repo }, { repo: host },
+      { async prepare() { throw new Error('No clone expected'); } }, 'v1', gitDelivery, new Set());
+    const requests = createDeliveryRequests(store, coordinator.submitInput, service,
+      { readableRepos: () => new Set(['repo']), writableRepos: new Set() }, () => false,
+      (_taskId, error) => { throw error; });
+    coordinator.registerInputGroup(requests.handlers);
+    requests.requestDelivery('task', store.taskVersion('task')!, 'merge_observe', 'owner');
+    assert.equal(store.latestDeliveryWork('task', 'merge')?.status, 'queued');
+    await assert.rejects(requests.processNext(), /does not prove/);
+    assert.equal(store.latestDeliveryWork('task', 'merge')?.status, 'failed');
     assert.equal(store.getTask('task')?.state, 'ready_to_merge');
     parent = targetSha;
-    assert.equal(await service.observeManualMerge('task'), 'merged');
+    const settle = store.settleKernelInput.bind(store);
+    store.settleKernelInput = () => { throw new Error('Receipt interrupted'); };
+    await assert.rejects(service.observeManualMerge('task'), /Receipt interrupted/);
+    assert.equal(store.getTask('task')?.state, 'ready_to_merge');
+    assert.equal(store.latestDeliveryEffect('task', 'merge')?.status, 'pending');
+    store.settleKernelInput = settle;
+    assert.equal(coordinator.processPending(), 1);
     assert.equal(store.getTask('task')?.state, 'release_pending');
     assert.equal(await service.observeManualMerge('task'), 'merged');
+    const transitions = store.db.prepare(`SELECT json_extract(payload_json, '$.to') AS state FROM task_record
+      WHERE kind='state_change' AND json_extract(payload_json, '$.lifecycleAction')='merge_confirmed'
+      ORDER BY rowid`).all();
+    assert.deepEqual(transitions.map(row => row.state), ['merging', 'merged', 'release_pending']);
     const receipt = store.getRecord('merge-intent');
     assert.equal(receipt?.kind === 'effect' && receipt.receipt?.mergedSha, mergedSha);
   } finally { store.close(); }

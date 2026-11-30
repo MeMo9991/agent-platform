@@ -46,6 +46,27 @@ test('GitHub and GitLab normalize checks without mixing repository identities', 
   } finally { delete process.env.AGENT_STAGE5_TEST_TOKEN; }
 });
 
+test('code host approval payloads pin the reviewed source commit', async () => {
+  const sourceSha = 'a'.repeat(40);
+  const targetSha = 'b'.repeat(40);
+  const base = { repoKey: 'repo', projectRef: 'team/repo', targetBranch: 'main', requiredChecks: [],
+    credentialsRef: 'env:AGENT_STAGE5_TEST_TOKEN', localChecks: [] };
+  const requests: unknown[] = [];
+  const fetcher: typeof fetch = async (_url, init) => {
+    assert.equal(init?.method, 'POST');
+    requests.push(JSON.parse(String(init?.body)));
+    return Response.json({});
+  };
+  try {
+    process.env.AGENT_STAGE5_TEST_TOKEN = 'fixture-token';
+    const github = createGitHubCodeHost({ ...base, provider: 'github', hostUrl: 'https://github.com' }, fetcher);
+    const gitlab = createGitLabCodeHost({ ...base, provider: 'gitlab', hostUrl: 'https://gitlab.example.test' }, fetcher);
+    for (const host of [github, gitlab]) await host.approveChange!({
+      provider: host.provider, repoKey: 'repo', id: '1', sourceSha, targetSha });
+    assert.deepEqual(requests, [{ event: 'APPROVE', commit_id: sourceSha }, { sha: sourceSha }]);
+  } finally { delete process.env.AGENT_STAGE5_TEST_TOKEN; }
+});
+
 test('code hosts recover only a missing task branch, not other read failures', async () => {
   process.env.AGENT_STAGE5_TEST_TOKEN = 'fixture-token';
   const base = { repoKey: 'repo', targetBranch: 'main', requiredChecks: ['verify'],
@@ -62,6 +83,35 @@ test('code hosts recover only a missing task branch, not other read failures', a
     const denied = createGitHubCodeHost({ ...base, provider: 'github', hostUrl: 'https://github.com',
       projectRef: 'team/repo' }, (async () => new Response(null, { status: 403 })) as typeof fetch);
     await assert.rejects(denied.readBranch?.('agent-platform/task'), /HTTP 403/);
+  } finally { delete process.env.AGENT_STAGE5_TEST_TOKEN; }
+});
+
+test('code-host recovery accepts a unique same-repository change and rejects ambiguous matches', async () => {
+  const base = { repoKey: 'repo', projectRef: 'team/repo', targetBranch: 'main', requiredChecks: [],
+    credentialsRef: 'env:AGENT_STAGE5_TEST_TOKEN', localChecks: [] };
+  const taskBranch = 'agent-platform/task';
+  const sourceSha = 'a'.repeat(40);
+  const targetSha = 'b'.repeat(40);
+  const pull = { number: 2, head: { sha: sourceSha, ref: taskBranch, repo: { full_name: 'Team/Repo' } }, base: { ref: 'main' } };
+  const merge = { iid: 2, sha: sourceSha, source_branch: taskBranch, target_branch: 'main',
+    source_project_id: 10, target_project_id: 10 };
+  const pulls = [{ ...pull, number: 1, head: { ...pull.head, repo: { full_name: 'team/fork' } } }, pull];
+  const merges = [{ ...merge, iid: 1, source_project_id: 11 }, merge];
+  const fetcher: typeof fetch = async url => {
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith('/pulls')) return Response.json(pulls);
+    if (path.endsWith('/merge_requests')) return Response.json(merges);
+    assert.match(path, /\/branches\/main$/);
+    return Response.json({ commit: { sha: targetSha, id: targetSha } });
+  };
+  try {
+    process.env.AGENT_STAGE5_TEST_TOKEN = 'fixture-token';
+    const github = createGitHubCodeHost({ ...base, provider: 'github', hostUrl: 'https://github.com' }, fetcher);
+    const gitlab = createGitLabCodeHost({ ...base, provider: 'gitlab', hostUrl: 'https://gitlab.example.test' }, fetcher);
+    for (const host of [github, gitlab]) assert.equal((await host.findChangeByBranch!(taskBranch))?.id, '2');
+    pulls.push({ ...pull, number: 3 });
+    merges.push({ ...merge, iid: 3 });
+    for (const host of [github, gitlab]) await assert.rejects(host.findChangeByBranch!(taskBranch), /Multiple/);
   } finally { delete process.env.AGENT_STAGE5_TEST_TOKEN; }
 });
 

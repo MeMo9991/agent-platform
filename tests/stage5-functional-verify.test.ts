@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
-import { createKernelCoordinator } from './kernel-fixture.js';
+import { submitWorkerReport, createKernelCoordinator } from './kernel-fixture.js';
 import { createWorkerManager } from '../src/agent/worker/manager.js';
-import { executeTaskCommand } from '../src/api/task-command.js';
+import { submitLocalTaskCommand } from '../src/agent/kernel/task-control.js';
 
 for (const verdict of ['pass', 'fail', 'unverifiable'] as const)
   test(`configured functional Agent ${verdict} controls the next stage`, async () => {
@@ -57,7 +57,7 @@ for (const verdict of ['pass', 'fail', 'unverifiable'] as const)
       assert.equal(store.countFunctionalFailures('task', 1), verdict === 'fail' ? 1 : 0);
       if (verdict === 'unverifiable') {
         const version = Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('task')?.version);
-        await executeTaskCommand(store, {}, 'owner', { kind: 'retry', taskId: 'task',
+        submitLocalTaskCommand(coordinator.submitInput, { actorId: 'owner', kind: 'retry', taskId: 'task',
           expectedVersion: version, idempotencyKey: 'retry-functional', reason: 'Local service is now ready' });
         assert.equal(store.getTask('task')?.state, 'queued');
         assert.equal(store.db.prepare("SELECT stage FROM run WHERE task_id='task' ORDER BY rowid DESC LIMIT 1")
@@ -87,7 +87,7 @@ function interruptedFunctional(status: 'running' | 'paused' = 'running') {
 test('interrupted functional verification requires approval before review', async () => {
   const { store, sha, coordinator } = interruptedFunctional();
   try {
-    coordinator.onWorkerFailure('functional', 'Run exceeded configured time budget', 'pause');
+    coordinator.onWorkerFailure(store.getRun('functional')!, 'Run exceeded configured time budget', 'pause');
     const request = store.getRecord('functional-review-functional');
     assert.equal(store.getTask('task')?.state, 'waiting_human');
     assert.equal(store.getRun('functional')?.status, 'paused');
@@ -114,7 +114,7 @@ test('interrupted functional verification requires approval before review', asyn
 test('rejected functional review approval stays visible and can retry functional verification', async () => {
   const { store, coordinator } = interruptedFunctional();
   try {
-    coordinator.onWorkerFailure('functional', 'Timed out', 'pause');
+    coordinator.onWorkerFailure(store.getRun('functional')!, 'Timed out', 'pause');
     await coordinator.onSignal({ kind: 'human_response', response: { kind: 'approval_decision',
       value: { requestId: 'functional-review-functional', actor: { kind: 'human', id: 'reviewer' },
         decision: 'reject', at: new Date().toISOString(), idempotencyKey: 'reject-review' } } });
@@ -122,7 +122,7 @@ test('rejected functional review approval stays visible and can retry functional
     assert.equal(store.getTask('task')?.state, 'waiting_human');
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM run WHERE stage='review'").get()?.n, 0);
     const version = Number(store.db.prepare("SELECT version FROM task WHERE id='task'").get()?.version);
-    await executeTaskCommand(store, {}, 'owner', { kind: 'retry', taskId: 'task',
+    submitLocalTaskCommand(coordinator.submitInput, { actorId: 'owner', kind: 'retry', taskId: 'task',
       expectedVersion: version, idempotencyKey: 'retry-functional-after-rejection', reason: 'Try again' });
     assert.equal(store.db.prepare("SELECT stage FROM run WHERE task_id='task' ORDER BY rowid DESC LIMIT 1").get()?.stage,
       'functional_verify');
@@ -132,7 +132,7 @@ test('rejected functional review approval stays visible and can retry functional
 test('failed functional Agent result also requests a decision before review', async () => {
   const { store, coordinator } = interruptedFunctional();
   try {
-    await coordinator.onSignal({ kind: 'agent_event', taskId: 'task',
+    await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId: 'task',
       event: { kind: 'result', runId: 'functional', status: 'failed', exitCode: 1,
         error: 'Agent exited without functional evidence' } });
     assert.equal(store.getRun('functional')?.status, 'failed');
@@ -145,9 +145,9 @@ test('failed functional Agent result also requests a decision before review', as
 test('functional review approval waits for confirmed process termination', async () => {
   const { store, coordinator } = interruptedFunctional();
   try {
-    coordinator.onWorkerFailure('functional', 'Termination unknown', 'pause', true);
+    coordinator.onWorkerFailure(store.getRun('functional')!, 'Termination unknown', 'pause', true);
     assert.equal(store.getRecord('functional-review-functional'), undefined);
-    await coordinator.onSignal({ kind: 'recovery', taskId: 'task', runId: 'functional',
+    await submitWorkerReport(store, coordinator, { kind: 'recovery', taskId: 'task', runId: 'functional',
       observation: { kind: 'finished', sessionId: 'session', exitCode: -1 } });
     assert.equal(store.getRecord('functional-review-functional')?.status, 'open');
     assert.equal(store.getTask('task')?.state, 'waiting_human');
@@ -157,9 +157,9 @@ test('functional review approval waits for confirmed process termination', async
 test('manual termination confirmation opens the functional review approval', async () => {
   const { store, coordinator } = interruptedFunctional();
   try {
-    coordinator.onWorkerFailure('functional', 'Termination unknown', 'pause', true);
+    coordinator.onWorkerFailure(store.getRun('functional')!, 'Termination unknown', 'pause', true);
     const version = Number(store.db.prepare("SELECT version FROM task WHERE id='task'").get()?.version);
-    await executeTaskCommand(store, {}, 'owner', { kind: 'confirm_termination', taskId: 'task',
+    submitLocalTaskCommand(coordinator.submitInput, { actorId: 'owner', kind: 'confirm_termination', taskId: 'task',
       expectedVersion: version, idempotencyKey: 'confirm-functional-termination',
       reason: 'The local Agent process has stopped' });
     assert.equal(store.getRecord('functional-review-functional')?.status, 'open');

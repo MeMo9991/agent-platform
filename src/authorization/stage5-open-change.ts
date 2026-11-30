@@ -1,45 +1,46 @@
 import { randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { SqliteStore } from '../storage/sqlite/store.js';
 import type { WorkspaceManager } from '../agent/worker/model.js';
-import type { TaskRecord } from '../agent/task/model.js';
 import type { CodeHost, repositoryConfig } from '../repository-ci/model.js';
 import type { z } from 'zod';
 import { evaluateStage5Action } from './stage5-policy.js';
 import { autoPrDiffAllowed, autoPrMandate, autoPrPathsAllowed } from './auto-pr.js';
 import { decide, policyWarning, shouldWarn, type PolicyOutcome } from './policy/evaluate.js';
 import type { ResolvedReview } from './policy/config.js';
-import { baseUrl, credential } from '../repository-ci/providers/http.js';
 import { changeRef } from '../repository-ci/model.js';
-import { checksReady } from '../repository-ci/gate.js';
+import { recordCiObservation } from '../agent/kernel/ci-observation.js';
+import type { InputSubmitter } from '../agent/kernel/input-inbox.js';
+import { claimOpenDispatch, openDeliveryBranch, recordDeliveryFact, submitDeliveryCommand, type DeliveryDispatchStore } from '../agent/kernel/delivery-input.js';
 
-const git = promisify(execFile);
 type Repository = z.infer<typeof repositoryConfig>;
 type Result = { kind: 'scope_request' | 'action_request' | 'ready'; requestId?: string;
   sourceSha: string; targetSha: string };
 
-async function pushBranch(repo: Repository, cwd: string, sourceSha: string, branch: string): Promise<void> {
-  baseUrl(repo, repo.provider);
-  const directory = await mkdtemp(join(tmpdir(), 'agent-platform-push-'));
-  const askpass = join(directory, 'askpass');
-  try {
-    await writeFile(askpass, '#!/bin/sh\ncase "$1" in *Username*) printf "%s\\n" "$AGENT_PLATFORM_PUSH_USER";; *Password*) printf "%s\\n" "$AGENT_PLATFORM_PUSH_TOKEN";; *) exit 1;; esac\n',
-      { mode: 0o700, flag: 'wx' });
-    await git('git', ['-c', 'credential.helper=', 'push', '--porcelain',
-      `${repo.hostUrl}/${repo.projectRef}.git`, `${sourceSha}:refs/heads/${branch}`],
-    { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: askpass,
-      AGENT_PLATFORM_PUSH_USER: repo.provider === 'github' ? 'x-access-token' : 'oauth2',
-      AGENT_PLATFORM_PUSH_TOKEN: credential(repo) }, maxBuffer: 1024 * 1024 });
-  } finally { await rm(directory, { recursive: true, force: true }); }
+export interface DeliveryGit {
+  readDiff(cwd: string, baseSha: string, sourceSha: string): Promise<{ changed: string[]; diff: string }>;
+  pushBranch(repo: Repository, cwd: string, sourceSha: string, branch: string): Promise<void>;
 }
 
-export function createStage5OpenChange(store: SqliteStore, repositories: Readonly<Record<string, Repository>>,
+export type DeliveryStore = DeliveryDispatchStore & Pick<SqliteStore, 'getRun' |
+  'hasPolicyWarning' | 'verifiedDevelopment' | 'verificationChecks' | 'get'>;
+
+async function verifyOpenChange(host: CodeHost, change: z.infer<typeof changeRef>,
+  sourceSha: string, targetSha: string): Promise<void> {
+  if (change.provider !== host.provider || change.repoKey !== host.repoKey ||
+      change.sourceSha !== sourceSha || change.targetSha !== targetSha)
+    throw new Error('Change differs from approved source or target');
+  const snapshot = await host.readChange(change);
+  if (snapshot.state !== 'open' || snapshot.change.id !== change.id ||
+      snapshot.change.provider !== host.provider || snapshot.change.repoKey !== host.repoKey ||
+      snapshot.sourceSha !== sourceSha || snapshot.targetSha !== targetSha ||
+      snapshot.change.sourceSha !== sourceSha || snapshot.change.targetSha !== targetSha)
+    throw new Error('Latest change snapshot differs from approved source or target');
+}
+
+export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmitter, repositories: Readonly<Record<string, Repository>>,
   hosts: Readonly<Record<string, CodeHost>>, workspace: WorkspaceManager, policyVersion: string,
-  push: typeof pushBranch = pushBranch, reviewPolicy?: ResolvedReview) {
+  git: DeliveryGit, writableRepos: ReadonlySet<string>, reviewPolicy?: ResolvedReview) {
   function autoEligible(task: NonNullable<ReturnType<SqliteStore['getTask']>>, repo: Repository,
     review: NonNullable<ReturnType<SqliteStore['latestReview']>>,
     changed: readonly string[], diff: string, sourceSha: string, targetSha: string): boolean {
@@ -49,9 +50,7 @@ export function createStage5OpenChange(store: SqliteStore, repositories: Readonl
     const policy: PolicyOutcome | undefined = decide(context, reviewPolicy);
     if (shouldWarn(policy) && policy) {
       const at = new Date().toISOString();
-      if (!store.db.prepare(`SELECT 1 FROM task_record WHERE task_id=? AND kind='policy_warning'
-        AND json_extract(payload_json,'$.ruleId')=? AND json_extract(payload_json,'$.gate')=?`)
-        .get(task.id, policy.decision.ruleId, 'openPr'))
+      if (!store.hasPolicyWarning(task.id, policy.decision.ruleId, 'openPr'))
         store.saveRecord({ id: randomUUID(), taskId: task.id, at,
           kind: 'policy_warning', ...policyWarning(context, policy) });
     }
@@ -66,8 +65,10 @@ export function createStage5OpenChange(store: SqliteStore, repositories: Readonl
       sourceSha, targetSha, targetBranch: repo.targetBranch, changedPaths: changed, diff, approvalValid: true });
     return decision.kind === 'allow' && decision.risk === 'medium';
   }
-  async function facts(taskId: string) {
+  async function facts(taskId: string, requireWrite = false) {
     const task = store.getTask(taskId);
+    if (requireWrite && task && !writableRepos.has(task.repoKey))
+      throw new Error('External code-host writes are not enabled for this repository');
     const repo = task && repositories[task.repoKey];
     const host = task && hosts[task.repoKey];
     const review = store.latestReview(taskId);
@@ -77,36 +78,148 @@ export function createStage5OpenChange(store: SqliteStore, repositories: Readonl
         !host.readTarget || !host.readRequiredChecks ||
         !review || !sourceSha || review.subjectSha !== sourceSha)
       throw new Error('Task, repository, review or policy is unavailable for opening a change');
-    const developmentRow = store.db.prepare(`SELECT payload_json FROM task_record WHERE task_id=? AND kind='development'
-      AND json_extract(payload_json,'$.commitSha')=? AND json_extract(payload_json,'$.postCheckVerified')=1
-      ORDER BY at DESC,id DESC LIMIT 1`).get(taskId, sourceSha);
-    const development = developmentRow && JSON.parse(String(developmentRow.payload_json)) as
-      Extract<TaskRecord, { kind: 'development' }> | undefined;
+    const development = store.verifiedDevelopment(taskId, sourceSha);
     const run = development?.runId && store.getRun(development.runId);
     if (!development || !run || run.stage !== 'develop' || run.status !== 'succeeded' ||
         run.iteration !== task.iteration || run.commitSha !== sourceSha || !run.workspaceRef ||
         !workspace.verifyAfterChecks)
       throw new Error('Verified development workspace is unavailable');
     await workspace.verifyAfterChecks(run, sourceSha);
-    const checks = store.db.prepare(`SELECT record.payload_json FROM task_record AS record
-      JOIN run ON run.id=record.run_id WHERE record.task_id=? AND record.kind='check'
-      AND run.stage='verify' AND run.status='succeeded' AND run.iteration=?
-      AND json_extract(record.payload_json,'$.subjectSha')=?`).all(taskId, task.iteration, sourceSha)
-      .map(row => JSON.parse(String(row.payload_json)) as Extract<TaskRecord, { kind: 'check' }>);
+    const checks = store.verificationChecks(taskId, task.iteration, sourceSha);
     if (!checks.length || checks.some(check => check.result !== 'passed' || check.exitCode !== 0 ||
         !check.terminationConfirmed)) throw new Error('Fixed-SHA verification is incomplete');
     const reviewRun = review.runId && store.getRun(review.runId);
     if (!reviewRun || reviewRun.stage !== 'review' || reviewRun.status !== 'succeeded' ||
         reviewRun.iteration !== task.iteration || reviewRun.commitSha !== sourceSha)
       throw new Error('Independent review Run is incomplete');
-    const changed = (await git('git', ['diff', '--name-only', '-z', development.baseSha, sourceSha],
-      { cwd: run.workspaceRef, maxBuffer: 1024 * 1024 })).stdout.split('\0').filter(Boolean);
+    const { changed, diff } = await git.readDiff(run.workspaceRef, development.baseSha, sourceSha);
     if (!changed.length) throw new Error('Development diff is empty');
-    const diff = (await git('git', ['diff', '--binary', '--no-ext-diff', development.baseSha, sourceSha],
-      { cwd: run.workspaceRef, maxBuffer: 10 * 1024 * 1024 })).stdout;
     const targetSha = await host.readTarget(repo.targetBranch);
     await host.readRequiredChecks(repo.targetBranch);
     return { task, repo, host, review, sourceSha, targetSha, changed, diff, sourcePath: run.workspaceRef };
+  }
+  async function writableFacts(taskId: string) {
+    const current = await facts(taskId, true);
+    const { task, repo, host, review, sourceSha, targetSha, changed, diff } = current;
+    if (task.mandate.authority.kind === 'auto_pr' &&
+        !autoEligible(task, repo, review, changed, diff, sourceSha, targetSha))
+      throw new Error('Automatic PR candidate is outside the low-risk policy');
+    const approvalValid = store.hasActionApproval({ taskId, action: 'open_pr', sourceSha,
+      targetBranch: repo.targetBranch, targetSha, policyVersion });
+    const decision = evaluateStage5Action({ mandate: task.mandate, repository: repo, action: 'open_pr',
+      sourceSha, targetSha, targetBranch: repo.targetBranch, changedPaths: changed, diff, approvalValid });
+    if (decision.kind !== 'allow' || !host.findChangeByBranch || !host.readBranch)
+      throw new Error(`Code-host action is blocked: ${decision.reason}`);
+    return { ...current, findChangeByBranch: host.findChangeByBranch.bind(host), readBranch: host.readBranch.bind(host) };
+  }
+  async function submitOpen(taskId: string, expectedVersion: number, retry = true, expectedEffectId?: string) {
+    const { repo, review, sourceSha, targetSha } = await writableFacts(taskId);
+    const branch = openDeliveryBranch(taskId, store.latestDeliveryEffect(taskId, 'open_pr'));
+    if (!/^agent-platform\/[A-Za-z0-9_-]+$/.test(branch)) throw new Error('Task branch is invalid');
+    const intent = submitDeliveryCommand(submit, { kind: 'open_intent', effectId: randomUUID(), taskId, expectedVersion, expectedEffectId, retry,
+      reviewRecordId: review.id, at: new Date().toISOString(), request: { repoKey: repo.repoKey,
+        sourceBranch: branch, targetBranch: repo.targetBranch, sourceSha, targetSha, policyVersion } });
+    if (!intent) throw new Error('Open-change intent is unavailable');
+    if (intent.status === 'done') return { kind: 'opened' as const, changeId: intent.receipt?.changeId };
+    return { kind: store.getDeliveryDispatch(intent.id) ? 'queued' as const : 'uncertain' as const };
+  }
+  async function executeClaimedOpen({ effect: intent, work }: NonNullable<ReturnType<typeof claimOpenDispatch>>,
+    onWriteAttempt: () => void) {
+    const { taskId, request } = intent;
+    if (!request?.sourceBranch || work.status !== 'running') throw new Error('Claimed delivery is incomplete');
+    const { expectedVersion, reviewRecordId, reconcile } = work;
+    const { task, repo, host, review, sourceSha, targetSha, sourcePath, findChangeByBranch, readBranch } = await writableFacts(taskId);
+    const branch = request.sourceBranch;
+    if (review.id !== reviewRecordId ||
+        !/^agent-platform\/[A-Za-z0-9_-]+$/.test(branch) ||
+        !isDeepStrictEqual(request, { repoKey: repo.repoKey, sourceBranch: branch, targetBranch: repo.targetBranch,
+          sourceSha, targetSha, policyVersion }))
+      throw new Error('Delivery facts changed after the request was queued');
+    const approvalId = repo.syncExternalApproval !== false && host.approveChange ? randomUUID() : undefined;
+    const checkWrite = () => {
+      if (!writableRepos.has(repo.repoKey) || store.taskVersion(taskId) !== expectedVersion ||
+          store.latestReview(taskId)?.id !== reviewRecordId ||
+          !store.hasActionApproval({ taskId, action: 'open_pr', sourceSha,
+            targetBranch: repo.targetBranch, targetSha, policyVersion }))
+        throw new Error('Task or approval changed before external action');
+    };
+    checkWrite();
+    const existing = await findChangeByBranch(branch);
+    if (existing) {
+      await verifyOpenChange(host, existing, sourceSha, targetSha);
+      return { change: existing, approvalId };
+    }
+    const branchSha = await readBranch(branch);
+    if (branchSha && branchSha !== sourceSha) throw new Error('Task branch differs from approved source SHA');
+    if (reconcile) {
+      const observedTarget = await host.readTarget?.(repo.targetBranch);
+      if (observedTarget !== targetSha)
+        throw new Error('Target branch changed before effect recovery');
+      submitDeliveryCommand(submit, { kind: 'open_rearm', taskId, effectId: intent.id, at: new Date().toISOString(),
+        expectedVersion, reviewRecordId: review.id, branchSha, targetSha: observedTarget });
+    }
+    try {
+      if (await host.readTarget?.(repo.targetBranch) !== targetSha)
+        throw new Error('Target branch changed before push');
+      checkWrite();
+      if (branchSha !== sourceSha) {
+        onWriteAttempt();
+        await git.pushBranch(repo, sourcePath, sourceSha, branch);
+      }
+      if (await host.readTarget?.(repo.targetBranch) !== targetSha)
+        throw new Error('Target branch changed after push');
+      checkWrite();
+      onWriteAttempt();
+      const change = await host.openChange({ sourceSha, sourceBranch: branch,
+        targetBranch: repo.targetBranch, targetSha, title: task.title });
+      await verifyOpenChange(host, change, sourceSha, targetSha);
+      return { change, approvalId };
+    } catch {
+      try {
+        const found = await findChangeByBranch(branch);
+        if (found) {
+          await verifyOpenChange(host, found, sourceSha, targetSha);
+          return { change: found, approvalId };
+        }
+      } catch { /* External state remains uncertain. */ }
+    }
+  }
+  async function processNextApproval(): Promise<void> {
+    const work = store.claimDeliveryDispatch('external_approval');
+    if (!work) return;
+    const approval = store.getRecord(work.recordId);
+    if (approval?.kind !== 'external_approval' || approval.status !== 'pending')
+      throw new Error('Approval work has no matching pending intent');
+    const effect = store.getRecord(approval.effectId);
+    const request = effect?.kind === 'effect' ? effect.request : undefined;
+    const repo = request && repositories[request.repoKey];
+    const host = repo && hosts[repo.repoKey];
+    const stillAuthorized = () => {
+      const task = store.getTask(approval.taskId);
+      return Boolean(task && repo && request && task.repoKey === repo.repoKey && writableRepos.has(repo.repoKey) &&
+        task.mandate.policyVersion === policyVersion && task.mandate.allowedActions.includes('open_pr') &&
+        store.latestDeliveryEffect(task.id, 'open_pr', true)?.id === approval.effectId &&
+        store.latestReviewedSha(task.id) === request.sourceSha &&
+        store.hasActionApproval({ taskId: task.id, action: 'open_pr', sourceSha: request.sourceSha,
+          targetBranch: request.targetBranch, targetSha: request.targetSha, policyVersion }));
+    };
+    let status: 'skipped' | 'confirmed' | 'uncertain' = 'skipped';
+    if (effect?.kind === 'effect' && effect.action === 'open_pr' && effect.status === 'done' &&
+        effect.receipt?.changeId === approval.changeId && request?.sourceSha === approval.subjectSha &&
+        request.targetSha === approval.targetSha && request.policyVersion === policyVersion &&
+        repo && repo.syncExternalApproval !== false && repo.targetBranch === request.targetBranch &&
+        host?.repoKey === repo.repoKey && host.provider === repo.provider && host.approveChange && stillAuthorized()) {
+      const change = changeRef.parse({ provider: host.provider, repoKey: repo.repoKey, id: approval.changeId,
+        sourceSha: request.sourceSha, targetSha: request.targetSha });
+      const verified = await verifyOpenChange(host, change, request.sourceSha, request.targetSha)
+        .then(() => true, () => false);
+      if (verified && stillAuthorized()) {
+        status = 'uncertain';
+        try { await host.approveChange(change); status = 'confirmed'; }
+        catch { /* The remote approval result is unknown. */ }
+      }
+    }
+    recordDeliveryFact(submit, { kind: 'external_approval_result', approvalId: approval.id, status });
   }
   return {
     async prepare(taskId: string, expectedVersion: number): Promise<Result> {
@@ -119,168 +232,106 @@ export function createStage5OpenChange(store: SqliteStore, repositories: Readonl
       const decision = evaluateStage5Action({ mandate: task.mandate, repository: repo, action: 'open_pr',
         sourceSha, targetSha, targetBranch: repo.targetBranch, changedPaths: changed, diff, approvalValid });
       if (decision.kind === 'deny') throw new Error(decision.reason);
-      const version = () => Number(store.db.prepare('SELECT version FROM task WHERE id=?').get(taskId)?.version);
+      const version = () => store.taskVersion(taskId);
       if (version() !== expectedVersion) throw new Error('Task version changed before action preflight');
       if (decision.kind === 'allow') return { kind: 'ready', sourceSha, targetSha };
       const requestId = randomUUID();
-      store.transaction(() => {
-        const current = store.getTask(taskId);
-        if (!current || version() !== expectedVersion || current.state !== 'ready_to_merge' ||
-            current.mandate.policyVersion !== policyVersion ||
-            store.latestReview(taskId)?.id !== review.id || store.latestReviewedSha(taskId) !== sourceSha)
-          throw new Error('Task changed before approval request');
-        store.saveTransition(taskId, 'waiting_human', decision.reason, new Date().toISOString(),
-          randomUUID(), { kind: 'system', id: 'stage5-open-change' });
-        if (decision.kind === 'needs_scope') {
-          const provisional = evaluateStage5Action({ mandate: { ...current.mandate,
-            allowedActions: [...new Set(current.mandate.allowedActions).add('open_pr')], maxAutoRisk: 'high' },
-            repository: repo, action: 'open_pr', sourceSha, targetSha,
-            targetBranch: repo.targetBranch, changedPaths: changed, diff, approvalValid: false });
-          if (provisional.risk === 'unknown') throw new Error('Risk cannot be determined');
-          const maxAutoRisk = current.mandate.maxAutoRisk === 'high' || provisional.risk === 'high'
-            ? 'high' : current.mandate.maxAutoRisk === 'medium' || provisional.risk === 'medium' ? 'medium' : 'low';
-          store.saveApprovalRequest({ kind: 'scope_change', id: requestId, taskId,
-            iteration: current.iteration, sourceSha, policyVersion,
-            proposedMandate: { ...current.mandate,
-              allowedActions: [...new Set(current.mandate.allowedActions).add('open_pr')],
-              maxAutoRisk,
-              authority: { kind: 'human_approval', approvalRef: requestId } } });
-        } else store.saveApprovalRequest({ kind: 'action', id: requestId, taskId,
-          action: 'open_pr', sourceSha, reviewRecordId: review.id,
-          targetBranch: repo.targetBranch, targetSha, policyVersion });
-      });
+      const approval = { kind: 'approval' as const, taskId, expectedVersion, reviewRecordId: review.id,
+        reason: decision.reason, at: new Date().toISOString() };
+      if (decision.kind === 'needs_scope') {
+        const provisional = evaluateStage5Action({ mandate: { ...task.mandate,
+          allowedActions: [...new Set(task.mandate.allowedActions).add('open_pr')], maxAutoRisk: 'high' },
+          repository: repo, action: 'open_pr', sourceSha, targetSha,
+          targetBranch: repo.targetBranch, changedPaths: changed, diff, approvalValid: false });
+        if (provisional.risk === 'unknown') throw new Error('Risk cannot be determined');
+        const maxAutoRisk = task.mandate.maxAutoRisk === 'high' || provisional.risk === 'high'
+          ? 'high' : task.mandate.maxAutoRisk === 'medium' || provisional.risk === 'medium' ? 'medium' : 'low';
+        submitDeliveryCommand(submit, { ...approval, request: { kind: 'scope_change', id: requestId, taskId,
+          iteration: task.iteration, sourceSha, policyVersion,
+          proposedMandate: { ...task.mandate,
+            allowedActions: [...new Set(task.mandate.allowedActions).add('open_pr')],
+            maxAutoRisk,
+            authority: { kind: 'human_approval', approvalRef: requestId } } } });
+      } else submitDeliveryCommand(submit, { ...approval, request: { kind: 'action', id: requestId, taskId,
+        action: 'open_pr', sourceSha, reviewRecordId: review.id,
+        targetBranch: repo.targetBranch, targetSha, policyVersion } });
       return { kind: decision.kind === 'needs_scope' ? 'scope_request' : 'action_request',
         requestId, sourceSha, targetSha };
     },
-    async execute(taskId: string, expectedVersion: number): Promise<{ kind: 'opened' | 'uncertain'; changeId?: string }> {
-      const { task, repo, host, review, sourceSha, targetSha, changed, diff, sourcePath } = await facts(taskId);
-      if (task.mandate.authority.kind === 'auto_pr' &&
-          !autoEligible(task, repo, review, changed, diff, sourceSha, targetSha))
-        throw new Error('Automatic PR candidate is outside the low-risk policy');
-      const approvalValid = store.hasActionApproval({ taskId, action: 'open_pr', sourceSha,
-        targetBranch: repo.targetBranch, targetSha, policyVersion });
-      const decision = evaluateStage5Action({ mandate: task.mandate, repository: repo, action: 'open_pr',
-        sourceSha, targetSha, targetBranch: repo.targetBranch, changedPaths: changed, diff, approvalValid });
-      if (decision.kind !== 'allow' || !host.findChangeByBranch)
-        throw new Error(`Code-host action is blocked: ${decision.reason}`);
-      const branch = `agent-platform/${taskId}`;
-      if (!/^agent-platform\/[A-Za-z0-9_-]+$/.test(branch)) throw new Error('Task branch is invalid');
-      const intentId = randomUUID();
-      const intent = store.transaction(() => {
-        const version = Number(store.db.prepare('SELECT version FROM task WHERE id=?').get(taskId)?.version);
-        if (version !== expectedVersion || store.getTask(taskId)?.state !== 'ready_to_merge' ||
-            !approvalValid)
-          throw new Error('Task or approval changed before external action');
-        return store.saveEffectIntent({ id: intentId, taskId, kind: 'effect', action: 'open_pr',
-          idempotencyKey: `open-pr:${taskId}:${sourceSha}:${targetSha}`, status: 'pending',
-          subjectSha: sourceSha, at: new Date().toISOString(), request: { repoKey: repo.repoKey,
-            sourceBranch: branch, targetBranch: repo.targetBranch,
-            sourceSha, targetSha, policyVersion } });
-      });
-      if (intent.status === 'done') return { kind: 'opened', changeId: intent.receipt?.changeId };
-      let existing: Awaited<ReturnType<NonNullable<CodeHost['findChangeByBranch']>>>;
-      try { existing = await host.findChangeByBranch(branch); }
-      catch { store.settleEffect(intent.id, 'uncertain'); return { kind: 'uncertain' }; }
-      if (existing) {
-        if (existing.sourceSha !== sourceSha || existing.targetSha !== targetSha ||
-            existing.repoKey !== repo.repoKey) throw new Error('Existing change differs from approved target');
-        if ((await host.readChange(existing)).state !== 'open')
-          throw new Error('Existing change is not open');
-        if (host.approveChange) {
-          try { await host.approveChange(existing); }
-          catch { /* Approval sync is best-effort. */ }
-        }
-        store.settleEffect(intent.id, 'done', { changeId: existing.id,
-          observedSourceSha: sourceSha, observedTargetSha: targetSha, merged: false });
-        return { kind: 'opened', changeId: existing.id };
+    submitOpen,
+    async processNextOpen() {
+      const claimed = claimOpenDispatch(store);
+      if (!claimed) return;
+      const { id: effectId, taskId } = claimed.effect;
+      let mayHaveWritten = claimed.work.reconcile;
+      const reportIncomplete = () => recordDeliveryFact(submit,
+        { kind: mayHaveWritten ? 'open_uncertain' : 'open_not_started', taskId, effectId });
+      let observed: Awaited<ReturnType<typeof executeClaimedOpen>>;
+      try { observed = await executeClaimedOpen(claimed, () => { mayHaveWritten = true; }); }
+      catch (error) {
+        reportIncomplete();
+        throw error;
       }
-      let recovered = false;
-      if (intent.status === 'uncertain' && host.readBranch) {
-        const branchSha = await host.readBranch(branch);
-        if (branchSha && branchSha !== sourceSha) throw new Error('Task branch differs from approved source SHA');
-        if (await host.readTarget?.(repo.targetBranch) !== targetSha)
-          throw new Error('Target branch changed before effect recovery');
-        store.rearmUncertainEffect(intent.id);
-        recovered = true;
+      if (!observed) {
+        reportIncomplete();
+        if (!mayHaveWritten) throw new Error('PR/MR execution stopped before any external write');
+        return { kind: 'uncertain' as const };
       }
-      if ((!recovered && intent.id !== intentId) || (intent.status !== 'pending' && !recovered)) {
-        if (intent.status === 'pending') store.settleEffect(intent.id, 'uncertain');
-        return { kind: 'uncertain' };
-      }
-      try {
-        await push(repo, sourcePath, sourceSha, branch);
-        if (await host.readTarget?.(repo.targetBranch) !== targetSha)
-          throw new Error('Target branch changed after push');
-        const change = await host.openChange({ sourceSha, sourceBranch: branch,
-          targetBranch: repo.targetBranch, targetSha, title: task.title });
-        if (change.repoKey !== repo.repoKey || change.sourceSha !== sourceSha || change.targetSha !== targetSha ||
-            await host.readTarget?.(repo.targetBranch) !== targetSha)
-          throw new Error('Created change differs from approved target');
-        if (host.approveChange) {
-          try { await host.approveChange(change); }
-          catch { /* Approval sync is best-effort; the MR is already created. */ }
-        }
-        store.settleEffect(intent.id, 'done', { changeId: change.id,
-          observedSourceSha: sourceSha, observedTargetSha: targetSha, merged: false });
-        return { kind: 'opened', changeId: change.id };
-      } catch {
-        try {
-          const found = await host.findChangeByBranch(branch);
-          if (found && found.repoKey === repo.repoKey && found.sourceSha === sourceSha &&
-              found.targetSha === targetSha && (await host.readChange(found)).state === 'open') {
-            if (host.approveChange) {
-              try { await host.approveChange(found); }
-              catch { /* Approval sync is best-effort. */ }
-            }
-            store.settleEffect(intent.id, 'done', { changeId: found.id,
-              observedSourceSha: sourceSha, observedTargetSha: targetSha, merged: false });
-            return { kind: 'opened', changeId: found.id };
-          }
-        } catch { /* External state remains uncertain. */ }
-        store.settleEffect(intent.id, 'uncertain');
-        return { kind: 'uncertain' };
-      }
+      recordDeliveryFact(submit, { kind: 'open_observed', taskId, effectId, ...observed, at: new Date().toISOString() });
+      return { kind: 'opened' as const, changeId: observed.change.id };
     },
-    async status(taskId: string) {
+    async reconcileOpen(taskId: string, effectId?: string): Promise<'opened' | 'uncertain'> {
+      const effect = store.latestDeliveryEffect(taskId, 'open_pr');
+      if (effectId && effect?.id !== effectId) throw new Error('PR/MR reconciliation intent has changed');
+      if (effect?.status === 'done') return 'opened';
+      if (!effect || (effect.status !== 'pending' && effect.status !== 'uncertain') || store.getDeliveryDispatch(effect.id))
+        throw new Error('No idle PR/MR intent is available for reconciliation');
+      const task = store.getTask(taskId);
+      const request = effect.request;
+      const repo = task && repositories[task.repoKey];
+      const host = repo && hosts[repo.repoKey];
+      if (!request?.sourceBranch || !repo || !host?.findChangeByBranch || host.repoKey !== request.repoKey ||
+          host.repoKey !== repo.repoKey || host.provider !== repo.provider || request.targetBranch !== repo.targetBranch)
+        throw new Error('Stored PR/MR intent cannot be checked with the current code host');
+      const found = await host.findChangeByBranch(request.sourceBranch);
+      if (!found) return 'uncertain';
+      await verifyOpenChange(host, found, request.sourceSha, request.targetSha);
+      recordDeliveryFact(submit, { kind: 'open_reconciled', taskId, effectId: effect.id, change: found });
+      return 'opened';
+    },
+    processNextApproval,
+    recoverOpenDispatches() {
+      for (let work = store.nextDeliveryDispatch('open_pr', 'running'); work; work = store.nextDeliveryDispatch('open_pr', 'running')) {
+        const effect = store.getRecord(work.recordId);
+        if (effect?.kind !== 'effect') throw new Error('Interrupted open work has no effect');
+        recordDeliveryFact(submit, { kind: 'open_uncertain', taskId: effect.taskId, effectId: effect.id });
+      }
+      for (let work = store.nextDeliveryDispatch('external_approval', 'running'); work;
+        work = store.nextDeliveryDispatch('external_approval', 'running'))
+        recordDeliveryFact(submit, { kind: 'external_approval_result', approvalId: work.recordId, status: 'uncertain' });
+    },
+    async status(taskId: string, expectedEffectId?: string) {
       const task = store.getTask(taskId);
       const repo = task && repositories[task.repoKey];
       const host = task && hosts[task.repoKey];
-      const row = store.db.prepare(`SELECT id FROM task_record WHERE task_id=? AND kind='effect'
-        AND json_extract(payload_json,'$.action')='open_pr' AND status='done'
-        ORDER BY at DESC,id DESC LIMIT 1`).get(taskId);
-      const effect = row && store.getRecord(String(row.id));
+      const effect = store.latestDeliveryEffect(taskId, 'open_pr', true);
       if (!task || !repo || !host || host.repoKey !== repo.repoKey ||
           host.provider !== repo.provider || !host.readRequiredChecks ||
-          effect?.kind !== 'effect' || !effect.request || !effect.receipt ||
+          effect?.kind !== 'effect' || (expectedEffectId !== undefined && effect.id !== expectedEffectId) ||
+          !effect.request || !effect.receipt ||
           effect.request.repoKey !== repo.repoKey || effect.request.targetBranch !== repo.targetBranch)
         throw new Error('Code-host change is unavailable');
       const change = changeRef.parse({ provider: repo.provider, repoKey: repo.repoKey,
         id: effect.receipt.changeId, sourceSha: effect.request.sourceSha,
         targetSha: effect.request.targetSha });
       const snapshot = await host.readChange(change);
+      if (snapshot.change.provider !== change.provider)
+        throw new Error('CI observation belongs to another provider');
       const requiredChecks = [...new Set([...repo.requiredChecks,
         ...await host.readRequiredChecks(repo.targetBranch)])];
-      const ready = snapshot.sourceSha === effect.request.sourceSha &&
-        snapshot.targetSha === effect.request.targetSha &&
-        store.latestReviewedSha(taskId) === effect.request.sourceSha &&
-        task.mandate.policyVersion === effect.request.policyVersion &&
-        checksReady(snapshot, requiredChecks);
-      const observation = { subjectSha: snapshot.sourceSha, targetSha: snapshot.targetSha,
-        changeId: change.id, state: snapshot.state, gate: snapshot.gate,
-        ready, requiredChecks, checks: snapshot.checks };
-      store.transaction(() => {
-        const current = store.getTask(taskId);
-        if (!current || current.iteration !== task.iteration || current.mandate.policyVersion !== task.mandate.policyVersion)
-          throw new Error('Task changed while reading CI');
-        const priorRow = store.db.prepare(`SELECT payload_json FROM task_record WHERE task_id=? AND kind='ci'
-          ORDER BY at DESC,id DESC LIMIT 1`).get(taskId);
-        const prior = priorRow && JSON.parse(String(priorRow.payload_json)) as Record<string, unknown>;
-        if (prior && JSON.stringify(Object.fromEntries(Object.entries(prior)
-          .filter(([key]) => !['id', 'taskId', 'kind', 'at'].includes(key)))) === JSON.stringify(observation)) return;
-        store.saveRecord({ id: randomUUID(), taskId, kind: 'ci', ...observation,
-          at: snapshot.observedAt });
+      return recordCiObservation(submit, { taskId, effectId: effect.id, iteration: task.iteration,
+        policyVersion: task.mandate.policyVersion, snapshot, requiredChecks,
       });
-      return observation;
     },
     async prepareMerge(taskId: string, expectedVersion: number): Promise<{
       kind: 'scope_request' | 'action_request' | 'manual_ready'; requestId?: string;
@@ -295,49 +346,34 @@ export function createStage5OpenChange(store: SqliteStore, repositories: Readonl
       const decision = evaluateStage5Action({ mandate: task.mandate, repository: repo, action: 'merge',
         sourceSha, targetSha, targetBranch: repo.targetBranch, changedPaths: changed, diff, approvalValid });
       if (decision.kind === 'deny') throw new Error(decision.reason);
-      const version = () => Number(store.db.prepare('SELECT version FROM task WHERE id=?').get(taskId)?.version);
+      const version = () => store.taskVersion(taskId);
       if (version() !== expectedVersion) throw new Error('Task version changed before merge preflight');
       if (decision.kind === 'allow') {
-        store.transaction(() => {
-          if (version() !== expectedVersion || store.getTask(taskId)?.state !== 'ready_to_merge' ||
-              !store.hasActionApproval({ taskId, action: 'merge', sourceSha,
-                targetBranch: repo.targetBranch, targetSha, changeRef: ci.changeId, policyVersion }))
-            throw new Error('Merge approval changed before manual handoff');
-          store.saveEffectIntent({ id: randomUUID(), taskId, kind: 'effect', action: 'merge',
-            idempotencyKey: `merge:${taskId}:${sourceSha}:${targetSha}:${ci.changeId}`,
-            status: 'pending', subjectSha: sourceSha, at: new Date().toISOString(),
-            request: { repoKey: repo.repoKey, targetBranch: repo.targetBranch, sourceSha,
-              targetSha, changeId: ci.changeId, policyVersion } });
-        });
+        submitDeliveryCommand(submit, { kind: 'merge_intent', effectId: randomUUID(), taskId, expectedVersion,
+          reviewRecordId: review.id, at: new Date().toISOString(),
+          request: { repoKey: repo.repoKey, targetBranch: repo.targetBranch, sourceSha,
+            targetSha, changeId: ci.changeId, policyVersion } });
         return { kind: 'manual_ready', sourceSha, targetSha, changeId: ci.changeId };
       }
       const requestId = randomUUID();
-      store.transaction(() => {
-        const current = store.getTask(taskId);
-        if (!current || version() !== expectedVersion || current.state !== 'ready_to_merge' ||
-            store.latestReview(taskId)?.id !== review.id || store.latestReviewedSha(taskId) !== sourceSha)
-          throw new Error('Task changed before merge approval request');
-        store.saveTransition(taskId, 'waiting_human', decision.reason, new Date().toISOString(),
-          randomUUID(), { kind: 'system', id: 'stage5-merge' });
-        if (decision.kind === 'needs_scope') store.saveApprovalRequest({ kind: 'scope_change',
-          id: requestId, taskId, iteration: current.iteration, sourceSha, policyVersion,
-          proposedMandate: { ...current.mandate,
-            allowedActions: [...new Set(current.mandate.allowedActions).add('merge')],
-            maxAutoRisk: 'high', authority: { kind: 'human_approval', approvalRef: requestId } } });
-        else store.saveApprovalRequest({ kind: 'action', id: requestId, taskId,
+      submitDeliveryCommand(submit, { kind: 'approval', taskId, expectedVersion, reviewRecordId: review.id,
+        reason: decision.reason, at: new Date().toISOString(), request: decision.kind === 'needs_scope' ? { kind: 'scope_change',
+          id: requestId, taskId, iteration: task.iteration, sourceSha, policyVersion,
+          proposedMandate: { ...task.mandate,
+            allowedActions: [...new Set(task.mandate.allowedActions).add('merge')],
+            maxAutoRisk: 'high', authority: { kind: 'human_approval', approvalRef: requestId } } }
+        : { kind: 'action', id: requestId, taskId,
           action: 'merge', sourceSha, reviewRecordId: review.id, changeRef: ci.changeId,
-          targetBranch: repo.targetBranch, targetSha, policyVersion });
-      });
+          targetBranch: repo.targetBranch, targetSha, policyVersion } });
       return { kind: decision.kind === 'needs_scope' ? 'scope_request' : 'action_request',
         requestId, sourceSha, targetSha, changeId: ci.changeId };
     },
-    async observeManualMerge(taskId: string): Promise<'pending' | 'merged'> {
+    async observeManualMerge(taskId: string, effectId?: string): Promise<'pending' | 'merged'> {
       const task = store.getTask(taskId);
       const repo = task && repositories[task.repoKey];
       const host = task && hosts[task.repoKey];
-      const row = store.db.prepare(`SELECT id FROM task_record WHERE task_id=? AND kind='effect'
-        AND json_extract(payload_json,'$.action')='merge' ORDER BY at DESC,id DESC LIMIT 1`).get(taskId);
-      const effect = row && store.getRecord(String(row.id));
+      const effect = store.latestDeliveryEffect(taskId, 'merge');
+      if (effectId && effect?.id !== effectId) throw new Error('Manual merge observation intent has changed');
       if (!task || !repo || !host || host.repoKey !== repo.repoKey ||
           host.provider !== repo.provider || effect?.kind !== 'effect' ||
           !effect.request?.changeId || effect.request.repoKey !== repo.repoKey ||
@@ -356,28 +392,13 @@ export function createStage5OpenChange(store: SqliteStore, repositories: Readonl
         repoKey: repo.repoKey, id: effect.request.changeId,
         sourceSha: effect.request.sourceSha, targetSha: effect.request.targetSha }));
       if (snapshot.state !== 'merged') return 'pending';
-      if (snapshot.change.id !== effect.request.changeId ||
+      if (snapshot.change.provider !== repo.provider || snapshot.change.repoKey !== repo.repoKey ||
+          snapshot.change.id !== effect.request.changeId ||
           snapshot.sourceSha !== effect.request.sourceSha ||
           snapshot.preMergeTargetSha !== effect.request.targetSha ||
           !snapshot.mergedSha || !/^[a-f0-9]{40}$/.test(snapshot.mergedSha))
         throw new Error('Merged commit does not prove the approved source and target');
-      store.transaction(() => {
-        const current = store.getTask(taskId);
-        if (!current || current.state !== 'ready_to_merge' ||
-            !store.hasActionApproval({ taskId, action: 'merge', sourceSha: effect.request!.sourceSha,
-              targetBranch: repo.targetBranch, targetSha: effect.request!.targetSha,
-              changeRef: effect.request!.changeId, policyVersion: effect.request!.policyVersion }))
-          throw new Error('Manual merge approval changed before receipt');
-        store.settleEffect(effect.id, 'done', { changeId: effect.request!.changeId!,
-          observedSourceSha: effect.request!.sourceSha,
-          observedTargetSha: snapshot.preMergeTargetSha!, merged: true, mergedSha: snapshot.mergedSha });
-        const at = snapshot.observedAt;
-        const actor = { kind: 'system' as const, id: 'code-host' };
-        store.saveTransition(taskId, 'merging', 'Platform merge receipt verified', at, randomUUID(), actor);
-        store.saveTransition(taskId, 'merged', 'Platform confirmed merged commit', at, randomUUID(), actor);
-        store.saveTransition(taskId, 'release_pending', 'Merge completed; release remains pending',
-          at, randomUUID(), actor);
-      });
+      recordDeliveryFact(submit, { kind: 'merge_observed', taskId, effectId: effect.id, snapshot });
       return 'merged';
     },
   };

@@ -1,5 +1,13 @@
 # Agent 自动化中台
 
+新增或修改来源、任务命令、Worker、审批及 PR/MR 交付前，先查 [开发手册：内核边界与功能入口](文档/开发手册.md)。
+
+SQLite 内核收件箱用统一的 `NormalizedEvent` 外层持久化来源引用、人工决定、任务命令、Worker 回报和交付输入。按 `kind` 与 `schemaVersion` 分发，业务模块各自校验负载。暂停、取消和标记完成返回 HTTP 202，进程终止结果也通过收件箱提交，任务详情通过 `stopCommand` 查询进度。
+
+看板和定时器先将交付请求写入收件箱。后台从 `delivery_work` 领取预检，从 `delivery_dispatch` 领取 PR/MR 创建及仓库端审批工作。内核核验回报后保存业务回执。HTTP 202 表示交付请求已受理。SQLite v13 将旧中断工作迁到 `task_stop_work`，将交付领取状态从业务记录迁到独立工作表。已开始且缺少回执的远端写操作保留待核对状态。
+
+整体架构、当前直连仓储的路径及运行验证范围见[架构设计](文档/架构设计.md#9-当前实现与验证界线)。
+
 阶段 1/2 已实现领域契约、SQLite、DevOps 缺陷列表与详情适配器及五分钟轮询。阶段 3 已接入来源归属、Task/Run 状态、人工复核与本机交互 API。真实 DevOps 鉴权方案仍待提供，因此尚未调用真实接口。
 
 要求 Node.js 24+。本地运行：
@@ -62,7 +70,11 @@ fi
 
 `config/platform.json` 当前启用 Qoder；服务只在启动时读取配置，改动后必须重启。上述命令保留阶段五 review Worker 和外部写操作开关关闭。当前 `agent-platform` 仓库的 verify 使用 platform 模式，不启动 Qoder 会话；需要启用 review Worker 时，可在 `npm start` 前设置 `AGENT_PLATFORM_STAGE5_WORKER_ENABLED=1`。从所用 QoderCN 企业实例的 Integrations 页面创建专用 PAT，在「配置 → Agent 与预算 → Agent」中保存。平台将 PAT 保存在本机权限为 0600 的凭据文件中，下次 develop 运行即生效。未保存时仍可通过启动环境变量 `QODERCN_PERSONAL_ACCESS_TOKEN` 提供。Qoder 写入证明默认关闭；只有显式设置 `AGENT_PLATFORM_QODER_WRITE_ENABLED=1`，且 edit Mandate、专用 PAT 和同账号运行时隔离探针均通过时才签发。写入 Run 仅加载私有临时 Qoder 配置，并只信任该 Run 克隆，不读取个人 Qoder 配置。写模式下专用 PAT 会进入 Qoder 进程环境，开发阶段可执行命令可能读取它；此边界已获确认。阶段五外部动作仍须满足 Task Mandate、固定 SHA、风险和审批门禁；本仓库没有可固定目标 SHA 的自动合并模式，合并由人操作。
 
-低风险自动开发通道仅对 `agent-platform` 的人工提交、明确要求改代码的任务开放，提交页无需选择。服务仍会检查独立克隆的开发提交、实际 diff、`src/**`、`tests/**`、`web/src/**` 路径限制、敏感内容、固定 SHA 验证和独立审查；符合条件后在待办总览生成开 PR 审批，批准前不会推送任务分支。仓库配置中的 `autoPr.enabled` 控制该通道，缺省关闭。运行服务时须显式开启阶段五 Worker、Qoder 写入证明和外部写操作三个开关，并提供专用 Qoder PAT 与仓库受限写令牌；重启后才会加载配置。批准后平台推送任务分支并创建 PR，合并仍由人在 GitHub 上操作。
+自动开发通道只接受明确要求改代码的人工提交。按仓库配置 `autoPr.enabled` 和 `autoPr.allowedPrefixes`（以 `/` 结尾的相对目录，如 `src/`）；缺省关闭。服务仍检查独立克隆中的实际 diff、路径和敏感内容、固定 SHA 验证及独立审查。开 PR/MR 须获批准，批准前不推分支。运行时仍需开启阶段五 Worker、Qoder 写入证明和外部写操作，并配置专用 Qoder PAT 与仓库受限写令牌；修改配置后重启生效。合并仍由人在托管平台上操作。
+
+仓库的 `scheduledApprovalSources` 可指定哪些已配置来源的任务进入定时交付审批流程；空数组关闭此入口。省略时保留原 DevOps 定时缺陷到 GitLab 的触发规则。此设置不会替代人工审批。`syncExternalApproval: false` 可停止创建 PR/MR 后同步仓库端审批；默认保留原有尝试行为，尝试结果与创建回执分开记录。`sensitivePaths` 可补充高风险路径：以 `/` 结尾表示目录前缀，否则匹配具体文件；不会覆盖默认的 GitHub/GitLab CI 保护规则。
+
+GitHub 扫描只按同仓库的已确认创建回执排除平台 PR，不按分支名排除。尚未写入回执的 PR（包括历史无回执的 PR）仍可能进入扫描。删除是永久操作：有排队或运行中的 Run、待处理人工请求或交付记录的任务不可删除；已排队任务需要先取消。
 
 在已导出 `QODERCN_PERSONAL_ACCESS_TOKEN` 的终端运行 `node --import tsx scripts/rehearse-qoder-write.ts`，可在 `.runtime/write-rehearsal/` 的一次性本地仓库演练真实 Qoder 修改、提交、diff 与隔离检查；脚本不访问 GitHub 远端，也不改动当前工作树。develop 的 Qoder 自身工具确认被跳过，工具仍限于 Read/Grep/Glob/Edit/Write/Bash，文件隔离由 macOS 沙箱执行。2026-11-08 的真实本地演练通过：基线 `93c3d56799d112a9cd36274108972fbcdec1782f`，提交 `f17ac9dc544af3db1afa73bca6da19da8cdcb879`，仅改 `probe.txt`，隔离 Git 检查通过且克隆干净；证据在 `.runtime/write-rehearsal/probe-6ajzqV/`。正式服务可在保留外部写操作关闭的同时设置 `AGENT_PLATFORM_QODER_WRITE_ENABLED=1` 与 `AGENT_PLATFORM_STAGE5_WORKER_ENABLED=1`；edit 审批会显示并要求 `maxAutoRisk=high`。完整 Task 的 develop → verify → review 链仍需单独演练。
 
@@ -91,3 +103,47 @@ fi
 服务启动任务集中在 `src/bootstrap/runtime/startup-tasks.ts`：先按保留策略清理 Run 克隆和检查副本，再检查 `platform.agents` 中已注册且启用的智能体。当前对 `qoder` 执行 `qoderclicn status`，没有有效 `Username` 或命令失败时，不阻断服务启动，而是在待办总览的“待处理事件”区域显示“智能体 qoder 未连接”，并附带检查时间和原因。该状态只在启动时检查一次，修改登录状态后需重启服务。
 
 工作区复用改为“每个 Task 一次 `git clone` + 每阶段独立轻量副本”：investigate 首次从 `localPath` 克隆一次；develop 从 investigate 的固定基线副本复制；verify/review 及修复 develop 从对应 develop commit 的副本复制。macOS 上使用 APFS clonefile（`cp -cR`），其他平台回退普通复制。每个副本复制后会重置到固定 SHA、清理未跟踪文件和构建产物，并重建 `.git/config`、移除 hooks 与 `agent-input`，因此各阶段仍是独立工作树，不共享 develop 的残留状态。
+
+
+
+
+
+模块设计：
+
+1、模块间调用依赖单项无环
+2、底层是否原子类型（上层按需扩展，不污染底层）
+3、核心是否能适配多种触发方式，即拿掉或者新接入其他方式仍能正常运行（对于接入或者接出的设计应该可插拔适配多种扩展方式，制定统一的输入输出规则。）
+
+
+
+消息类型/统一消息封装：
+几种通用的标准消息？比如agnet接入多家大模型，应该封装为统一的几种消息类型，制定统一的输入输出规则，然后接入agent中，对agent屏蔽具体的处理细节。即需要先约定好协议。这一点和上面的可插拔思路一致。
+
+统一封装 还是 各家自己实现最后结果统一 然后通过统一入口入信箱？
+
+
+
+钩子设计：
+
+调用worker前后应该各留一道钩子，用于权限拦截、审计日志。权限拦截应该基于钩子设计。
+
+
+
+校验报错 = 给worker的改错指南
+
+
+
+五个业务组 = 五种事件。事件系统设计？
+
+
+
+
+
+不要为了满足要求而强行修改逻辑或者增加冗余代码，代码设计的整体思路还是保持设计简洁。要从需求出发，在满足需求的前提下针对以下要求进行系统设计。
+
+
+
+
+
+
+

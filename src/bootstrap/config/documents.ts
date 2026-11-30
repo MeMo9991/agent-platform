@@ -66,6 +66,9 @@ export function validateConfiguredDocuments(platform: PlatformConfig, schedules:
     } else if (!group.repositories.length || group.repositories.some(repo => repo.provider !== 'github'))
       throw new Error(`GitHub PR scan requires GitHub repositories in ${task.projectKey}`);
   }
+  for (const repo of platform.repositories)
+    if (repo.scheduledApprovalSources?.some(sourceId => !sourceIds.has(sourceId)))
+      throw new Error(`Scheduled approval for ${repo.repoKey} references an unknown event source`);
   if (platform.agents.some(agent => agent.enabled && agent.kind !== 'qoder'))
     throw new Error('Only Qoder is available in this stage');
 }

@@ -20,12 +20,17 @@ const next: Partial<Record<TaskState, TaskState[]>> = {
 };
 export const continuationReopenStates = new Set<TaskState>(['merged', 'released', 'closed']);
 
+export function canTransitionTask(from: TaskState, to: TaskState): boolean {
+  return next[from]?.includes(to) ?? false;
+}
+
 export type TaskTransitionResult = { task: Task; record: Extract<TaskRecord, { kind: 'state_change' }> };
 export function transitionTask(value: Task, to: TaskState, reason: string, at: string, recordId: string,
-  actor: z.infer<typeof actorRef>): TaskTransitionResult {
-  if (!reason.trim() || !next[value.state]?.includes(to)) throw new Error(`Invalid task transition ${value.state} -> ${to}`);
+  actor: z.infer<typeof actorRef>, lifecycleAction?: string): TaskTransitionResult {
+  if (!reason.trim() || !canTransitionTask(value.state, to)) throw new Error(`Invalid task transition ${value.state} -> ${to}`);
   return { task: { ...value, state: to, updatedAt: at },
-    record: { id: recordId, taskId: value.id, kind: 'state_change', from: value.state, to, reason, actor, at } };
+    record: { id: recordId, taskId: value.id, kind: 'state_change', from: value.state, to, reason, actor, at,
+      ...(lifecycleAction ? { lifecycleAction } : {}) } };
 }
 export function reopenTask(value: Task, reason: string, at: string, recordId: string, approvalRef: string,
   actor: z.infer<typeof actorRef>): TaskTransitionResult {

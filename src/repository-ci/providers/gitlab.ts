@@ -2,6 +2,7 @@ import { changeRef, changeSnapshot, checkResult, type CodeHost } from '../model.
 import { baseUrl, credential, fullSha, jsonRequest, type Repository } from './http.js';
 
 type Merge = { iid: number; state: string; source_branch: string; target_branch: string;
+  source_project_id?: number | null; target_project_id?: number;
   sha: string; detailed_merge_status: string; merge_commit_sha?: string | null;
   squash_commit_sha?: string | null };
 type Pipeline = { id: number; sha: string; status: string; web_url?: string };
@@ -61,11 +62,18 @@ export function createGitLabCodeHost(repo: Repository, fetcher: typeof fetch = f
     },
     async findChangeByBranch(branch) {
       if (!/^agent-platform\/[A-Za-z0-9_-]+$/.test(branch)) throw new Error('Task branch is invalid');
+      let found: Merge | undefined;
       for (let page = 1; page <= 10; page++) {
         const changes = await request<Merge[]>(`/merge_requests?state=all&source_branch=${encodeURIComponent(branch)}&per_page=100&page=${page}`);
-        const found = changes.find(change => change.source_branch === branch && change.target_branch === repo.targetBranch);
-        if (found) return ref(found, await target(repo.targetBranch));
-        if (changes.length < 100) return undefined;
+        for (const change of changes) {
+          if (change.source_branch !== branch || change.target_branch !== repo.targetBranch) continue;
+          if (!change.source_project_id || !change.target_project_id)
+            throw new Error('GitLab merge request source project cannot be verified');
+          if (change.source_project_id !== change.target_project_id) continue;
+          if (found) throw new Error('Multiple GitLab merge requests match the task branch');
+          found = change;
+        }
+        if (changes.length < 100) return found && ref(found, await target(repo.targetBranch));
       }
       throw new Error('GitLab merge-request pagination limit reached');
     },
@@ -83,7 +91,7 @@ export function createGitLabCodeHost(repo: Repository, fetcher: typeof fetch = f
     async approveChange(change) {
       if (change.provider !== 'gitlab' || change.repoKey !== repo.repoKey || !/^\d+$/.test(change.id))
         throw new Error('GitLab change belongs to another repository');
-      await request(`/merge_requests/${change.id}/approve`, 'POST');
+      await request(`/merge_requests/${change.id}/approve`, 'POST', { sha: fullSha(change.sourceSha) });
     },
     async readChange(change) {
       if (change.provider !== 'gitlab' || change.repoKey !== repo.repoKey || !/^\d+$/.test(change.id))

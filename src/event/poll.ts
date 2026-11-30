@@ -9,7 +9,10 @@ export async function pollSource(source: PollingSource, ingress: EventIngress): 
     const page = await source.read(cursor);
     for (const event of page.events) { await ingress.accept(event); count++; }
     cursor = page.nextCursor;
-    if (cursor && (!seen.add(cursor) || seen.size > 1000)) throw new Error('Defect pagination did not terminate');
+    if (cursor) {
+      if (seen.has(cursor) || seen.size >= 1000) throw new Error('Source pagination did not terminate');
+      seen.add(cursor);
+    }
   } while (cursor);
   return count;
 }

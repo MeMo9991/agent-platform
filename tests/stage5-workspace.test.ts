@@ -180,7 +180,9 @@ test('trusted npm ci prepares dependencies outside the read-only Run clone',
       assert.ok(proof);
       const launched = runtime.launcher.launch('qoderclicn', ['--version'], clone, proof);
       await new Promise<void>(resolve => launched.process.once('close', resolve));
-      const prepared = await runtime.boundary.prepareDependencies!({ proof, cwd: clone });
+      assert.equal(await runtime.boundary.prepareDependencies!({ proof, cwd: clone, commands: ['mvn'] }), undefined);
+      const prepared = await runtime.boundary.prepareDependencies!({ proof, cwd: clone, commands: ['npm'] });
+      assert.ok(prepared);
       assert.equal(prepared.result, 'passed');
       assert.equal(prepared.terminationConfirmed, true);
       assert.match(realpathSync(join(clone, 'node_modules')), /dependency-install\/node_modules$/);

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import type { NormalizedEvent, PollingSource } from '../../model.js';
+import type { NormalizedSourceEvent, PollingSource } from '../../model.js';
 
 export const defectStatuses = [3166016, 3166017, 3166019] as const;
 export const isDefectFeedback = (status: unknown): boolean => status === 3166017 || status === 3166019;
@@ -29,7 +29,7 @@ export function defectAttachmentKey(sourceRef: string): string {
   return sourceRef.replace(/^(devops-file\/[a-f0-9]{32})\/[a-f0-9]{32}$/, '$1');
 }
 
-export function defectRevision(event: Pick<NormalizedEvent, 'title' | 'body' | 'attachments' | 'metaData'>): string {
+export function defectRevision(event: Pick<NormalizedSourceEvent, 'title' | 'body' | 'attachments' | 'metaData'>): string {
   const { gmtModified, descriptionId, statusId, priority, environment } = event.metaData;
   // DevOps rotates the last segment of the download reference for the same file.
   const files = event.attachments.map(ref => defectAttachmentKey(ref.sourceRef));
@@ -38,14 +38,14 @@ export function defectRevision(event: Pick<NormalizedEvent, 'title' | 'body' | '
 }
 
 export function normalizeDefect(raw: z.infer<typeof defect>, config: DefectSourceConfig,
-  detail: { body: string; attachments: NormalizedEvent['attachments'] }, selection?: RepositorySelection): NormalizedEvent {
+  detail: { body: string; attachments: NormalizedSourceEvent['attachments'] }, selection?: RepositorySelection): NormalizedSourceEvent {
   if (raw.businessProjectId !== config.businessProjectId) throw new Error(`Unexpected project for defect ${raw.id}`);
   const event = {
     sourceId: config.sourceId, externalId: String(raw.id), objectKey: String(raw.id), kind: 'bug' as const,
     title: raw.subject, body: detail.body, repoKey: selection?.repoKey,
     attachments: detail.attachments,
+    association: defectAssociation(raw.businessProjectId, raw.statusId),
     metaData: { businessProjectId: raw.businessProjectId, statusId: raw.statusId, descriptionId: raw.descriptionId,
-      association: defectAssociation(raw.businessProjectId, raw.statusId),
       priority: raw.priority, environment: raw.environment, gmtCreated: raw.gmtCreated, gmtModified: raw.gmtModified,
       ...(selection ? { repositorySelection: selection.reason } : {}) },
   };
@@ -92,7 +92,7 @@ export function createDefectSource(config: DefectSourceConfig, readPage: (page: 
     const page = cursor === undefined ? 1 : Number(cursor);
     if (!Number.isSafeInteger(page) || page < 1) throw new Error('Invalid page cursor');
     const result = parseDefectPage(await readPage(page), config, page);
-    const events: NormalizedEvent[] = [];
+    const events: NormalizedSourceEvent[] = [];
     for (const item of result.items) {
       const detail = parseDefectDetail(await readDetail(item.id), item.id, config.businessProjectId);
       if (!defectStatuses.some(status => status === detail.item.statusId)) continue;
@@ -110,7 +110,7 @@ export function createDefectSource(config: DefectSourceConfig, readPage: (page: 
 }
 
 export function parseDefectDetail(payload: unknown, expectedId: number, projectId: number): {
-  item: z.infer<typeof defect>; description: { body: string; attachments: NormalizedEvent['attachments'] };
+  item: z.infer<typeof defect>; description: { body: string; attachments: NormalizedSourceEvent['attachments'] };
 } {
   const response = z.object({ code: z.literal('200'), success: z.literal(true), data: defect }).parse(payload);
   if (response.data.id !== expectedId || response.data.businessProjectId !== projectId) throw new Error('Unexpected defect detail identity');
@@ -118,10 +118,10 @@ export function parseDefectDetail(payload: unknown, expectedId: number, projectI
   return { item: response.data, description: parseDescription(response.data.description) };
 }
 
-export function parseDescription(serialized: string, readImages = true): { body: string; attachments: NormalizedEvent['attachments'] } {
+export function parseDescription(serialized: string, readImages = true): { body: string; attachments: NormalizedSourceEvent['attachments'] } {
   const tree: unknown = JSON.parse(serialized);
   const text: string[] = [];
-  const attachments: NormalizedEvent['attachments'] = [];
+  const attachments: NormalizedSourceEvent['attachments'] = [];
   function visit(node: unknown): void {
     if (typeof node === 'string') { text.push(node); return; }
     if (!Array.isArray(node) || typeof node[0] !== 'string') throw new Error('Invalid defect description tree');

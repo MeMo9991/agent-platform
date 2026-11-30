@@ -23,11 +23,15 @@ export async function jsonRequest<T>(url: string, token: string, provider: 'gith
   if (!response.ok) throw new Error(`${provider} API ${method} returned HTTP ${response.status}`);
   return await response.json() as T;
 }
-export function baseUrl(repo: Repository, provider: 'github' | 'gitlab'): string {
+export function httpsOrigin(repo: Repository): URL {
   const host = new URL(repo.hostUrl);
   if (host.protocol !== 'https:' || host.username || host.password || host.search || host.hash || host.pathname !== '/')
     throw new Error('Code-host URL must be an HTTPS origin');
-  const base = host.origin.replace(/\/$/, '');
+  return host;
+}
+export function baseUrl(repo: Repository, provider: 'github' | 'gitlab'): string {
+  const host = httpsOrigin(repo);
+  const base = host.origin;
   return provider === 'github' ? (host.hostname === 'github.com' ? 'https://api.github.com' : `${base}/api/v3`)
     : `${base}/api/v4`;
 }

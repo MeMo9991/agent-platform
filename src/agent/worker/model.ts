@@ -29,6 +29,15 @@ export const run = z.object({ id, taskId: id, iteration: z.number().int().positi
   .refine(value => !value.skillRef || value.skillRef.stage === value.stage, 'Run and SkillRef stages must match')
   .refine(value => !value.execution || value.execution.runId === value.id, 'Run and isolation proof must match');
 export type Run = z.infer<typeof run>;
+export const runBinding = z.strictObject({
+  iteration: z.number().int().positive(), attempt: z.number().int().nonnegative(),
+  sessionId: id.optional(), workerId: id.optional(),
+});
+export type RunBinding = z.infer<typeof runBinding>;
+export type RunExecution = RunBinding & { id: string };
+export function bindingOfRun({ iteration, attempt, sessionId, workerId }: RunBinding): RunBinding {
+  return { iteration, attempt, sessionId, workerId };
+}
 export const sessionRef = z.object({ agentKind: id, sessionId: id });
 export const workspaceRef = z.object({ repoKey: id, path: id, baseSha: id });
 export const agentInput = z.discriminatedUnion('kind', [

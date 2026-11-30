@@ -5,7 +5,8 @@ import { SqliteStore } from '../../storage/sqlite/store.js';
 import type { PlatformConfig } from '../config/config.js';
 import { readConfigDocuments, validateConfiguredDocuments, type LegacyConfigPaths } from '../config/documents.js';
 import { createDevopsDefectTask } from './devops-task.js';
-import { createGithubPrTask, githubPrMetadataFields } from './github-pr-task.js';
+import { createGithubPrTask } from './github-pr-task.js';
+import { githubPrMetadataFields } from '../../event/sources/github/pulls.js';
 import { startSchedules, type ScheduleConfig } from './scheduler.js';
 
 export function withScheduledSources(platform: PlatformConfig, schedule: ScheduleConfig): PlatformConfig {
@@ -48,7 +49,7 @@ export function createScheduledRuntime(database: string, configured: PlatformCon
         if (stopTimers || stopped) throw new Error('Scheduled runtime already started or stopped');
         stopTimers = startSchedules(schedule, {
           'devops-defect-poll': createDevopsDefectTask(platform, ingress, authorizationHeaders, request),
-          'github-pr-poll': createGithubPrTask(platform, ingress, request),
+          'github-pr-poll': createGithubPrTask(platform, ingress, (repoKey, changeId) => store.hasOpenedChange(repoKey, changeId), request),
         }, onError);
       },
       async stop() { if (stopped) return; stopped = true; try { await stopTimers?.(); } finally { store.close(); } },

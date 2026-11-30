@@ -6,14 +6,20 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
 import type { SqliteStore } from '../storage/sqlite/store.js';
 import type { KernelCoordinator } from '../agent/kernel/model.js';
+import type { DeliveryRequestOperation } from '../authorization/scheduled-delivery.js';
 import type { AttachmentReader } from '../event/model.js';
 import { createEventIngress } from '../event/ingress.js';
+import { submitStopCommand } from '../agent/kernel/stop-inbox.js';
+import { submitLocalTaskCommand } from '../agent/kernel/task-control.js';
+import { deleteTask, resolveReviewFinding } from '../agent/kernel/task-decisions.js';
 import { answer, approvalDecision, routeReviewDecision } from '../interaction/model.js';
-import type { AgentRunner } from '../agent/worker/model.js';
 import type { AgentLinkStatus } from '../bootstrap/runtime/startup-tasks.js';
 import { isBlockingReview } from '../agent/task/workflow.js';
 import { id } from '../shared/model.js';
-import { completeTakeover, executeTaskCommand, type TakeoverEvidencePorts } from './task-command.js';
+import { resolveOpenRequest, submitDeliveryCommand } from '../agent/kernel/delivery-input.js';
+import { completeTakeover, type TakeoverEvidencePorts } from '../interaction/task-use-cases.js';
+import { contentReviewRequest, publishContentReview, publishReviewFinding,
+  reviewFindingRequest } from '../agent/kernel/review-publication.js';
 import { taskCommand } from '../interaction/task-command.js';
 import { readSettings, saveSettings, settingsGroup, type SettingsPaths, type SettingsSnapshot } from './settings.js';
 
@@ -47,12 +53,12 @@ function page(url: URL): { limit: number; offset: number } {
   return { limit, offset };
 }
 function safeTask(store: SqliteStore, taskId: string) {
-  const row = store.db.prepare('SELECT version FROM task WHERE id=?').get(taskId);
+  const version = store.taskVersion(taskId);
   const task = store.getTask(taskId);
-  return row && task ? { id: task.id, title: task.title, scope: task.scope, repoKey: task.repoKey,
+  return version !== undefined && task ? { id: task.id, title: task.title, scope: task.scope, repoKey: task.repoKey,
     originEventId: task.originEventId, state: task.state, iteration: task.iteration, priority: task.priority,
     owner: task.owner, parentTaskId: task.parentTaskId, createdAt: task.createdAt, updatedAt: task.updatedAt,
-    mandate: task.mandate, version: Number(row.version) } : undefined;
+    mandate: task.mandate, version } : undefined;
 }
 function safeText(value: string): string {
   return value.slice(0, 8192)
@@ -121,10 +127,15 @@ function safeRecord(record: Record<string, unknown>, evidenceRoot: string, store
     evidenceRoot, record.id, ['evidence']);
   if (record.kind === 'effect') {
     selected.action = record.action;
+    if (record.action === 'open_pr' && typeof record.id === 'string')
+      selected.dispatchStatus = store.getDeliveryDispatch(record.id)?.status;
     const receipt = record.receipt as Record<string, unknown> | undefined;
     if (receipt) selected.receipt = { changeId: receipt.changeId, merged: receipt.merged,
       mergedSha: receipt.mergedSha, observedSourceSha: receipt.observedSourceSha,
       observedTargetSha: receipt.observedTargetSha };
+    const resolution = record.resolution as Record<string, unknown> | undefined;
+    if (resolution) selected.resolution = { actorId: resolution.actorId, at: resolution.at,
+      reason: safeText(String(resolution.reason)), evidence: safeText(String(resolution.evidence)) };
   }
   if (record.kind === 'ci') {
     selected.state = record.state;
@@ -157,6 +168,15 @@ function safeRecord(record: Record<string, unknown>, evidenceRoot: string, store
     selected.reviewer = (record.actor as { id?: string } | undefined)?.id;
   }
   return selected;
+}
+function readCiStatus(store: SqliteStore, task: NonNullable<ReturnType<typeof safeTask>>) {
+  const effect = store.latestDeliveryEffect(task.id, 'open_pr', true);
+  if (effect?.request?.repoKey !== task.repoKey || !effect.receipt) return undefined;
+  const ci = store.latestCi(task.id, effect.receipt.changeId);
+  if (!ci) return undefined;
+  return { ...safeRecord(ci, '', store), observedAt: ci.at,
+    ready: ci.ready && ci.subjectSha === effect.request.sourceSha && ci.targetSha === effect.request.targetSha &&
+      store.latestReviewedSha(task.id) === ci.subjectSha && task.mandate.policyVersion === effect.request.policyVersion };
 }
 function linkedTaskId(store: SqliteStore, eventId: string): string | undefined {
   const row = store.db.prepare(`SELECT record.task_id FROM task_record AS record
@@ -217,19 +237,13 @@ export type DashboardOptions = { actorId: string; repoKeys: readonly string[];
   sourceRepoKeys?: Readonly<Record<string, readonly string[]>>;
   investigationApprovalSources?: ReadonlySet<string>;
   imageDirectory: string; attachmentReaders: Readonly<Record<string, AttachmentReader>>;
-  runners?: Readonly<Record<string, AgentRunner | undefined>>; workerCapacity?: number;
+  workerCapacity?: number;
   evidenceRoot?: string; takeoverEvidence?: TakeoverEvidencePorts; settingsPaths?: SettingsPaths;
   settingsSnapshot?: SettingsSnapshot;
   externalDevopsAuth?: boolean;
   manualCloneRoot?: string;
   agentLinks?: readonly AgentLinkStatus[];
-  stage5OpenChange?: { prepare(taskId: string, expectedVersion: number): Promise<{
-    kind: 'scope_request' | 'action_request' | 'ready'; requestId?: string;
-    sourceSha: string; targetSha: string }>;
-    execute(taskId: string, expectedVersion: number): Promise<unknown>;
-    status(taskId: string): Promise<unknown>;
-    prepareMerge(taskId: string, expectedVersion: number): Promise<unknown>;
-    observeManualMerge(taskId: string): Promise<'pending' | 'merged'> };
+  requestDelivery?: (taskId: string, expectedVersion: number, operation: DeliveryRequestOperation, actorId: string) => string;
   stage5WritesEnabled?: boolean };
 
 export async function handleDashboard(request: IncomingMessage, response: ServerResponse, store: SqliteStore,
@@ -410,7 +424,7 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     const taskMatch = /^\/api\/tasks\/([^/]+)$/.exec(path);
     if (request.method === 'DELETE' && taskMatch) {
       if (!roles.includes('command')) { send(response, 403, { error: 'Command role required' }); return true; }
-      const deleted = store.deleteTask(decodeURIComponent(taskMatch[1]!));
+      const deleted = deleteTask(store, coordinator.submitInput, decodeURIComponent(taskMatch[1]!), options.actorId);
       send(response, deleted ? 200 : 404, deleted ? { ok: true } : { error: 'Task not found' }); return true;
     }
     if (request.method === 'GET' && taskMatch) {
@@ -440,7 +454,15 @@ export async function handleDashboard(request: IncomingMessage, response: Server
       });
       const events = store.db.prepare('SELECT DISTINCT event_id FROM task_record WHERE task_id=? AND event_id IS NOT NULL UNION SELECT origin_event_id FROM task WHERE id=? AND origin_event_id IS NOT NULL')
         .all(id, id).map(row => safeEvent(store, String(row.event_id ?? row.origin_event_id), options.sourceRepoKeys));
-      send(response, 200, { task, runs, records, events }); return true;
+      const stop = roles.includes('command') ? store.latestStopCommand(id) : undefined;
+      const deliveryWork = roles.includes('command') ? store.latestDeliveryWork(id) : undefined;
+      const merge = roles.includes('command') ? store.latestDeliveryWork(id, 'merge') : undefined;
+      const ciWork = roles.includes('command') ? store.latestDeliveryWork(id, 'ci') : undefined;
+      const mergeIntent = merge?.result === 'manual_ready' ? store.latestDeliveryEffect(id, 'merge')?.request : undefined;
+      const mergeWork = merge && { ...merge, changeId: mergeIntent?.changeId, targetSha: mergeIntent?.targetSha };
+      send(response, 200, { task, runs, records, events, deliveryWork, mergeWork, ciWork,
+        ciStatus: readCiStatus(store, task), stopCommand: stop && {
+        id: stop.id, kind: stop.command.kind, status: stop.status, reason: stop.reason, version: stop.version } }); return true;
     }
     const eventMatch = /^\/api\/events\/([^/]+)$/.exec(path);
     if (request.method === 'GET' && eventMatch) {
@@ -452,74 +474,17 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     const reviewMatch = /^\/api\/tasks\/([^/]+)\/content-reviews$/.exec(path);
     if (request.method === 'POST' && reviewMatch) {
       const taskId = decodeURIComponent(reviewMatch[1]!);
-      const input = z.object({ expectedVersion: z.number().int().positive(), targetKind: z.enum(['question', 'review']),
-        targetId: z.string().min(1), text: z.string().trim().min(1).max(8192),
-        idempotencyKey: z.string().min(1) }).strict().parse(await readBody(request, 16_384));
+      const input = contentReviewRequest.parse(await readBody(request, 16_384));
       if (!roles.includes(input.targetKind === 'question' ? 'answer' : 'command')) throw new Error('Role not permitted');
-      const duplicate = store.transaction(() => {
-        checkVersion(store, taskId, input.expectedVersion);
-        if (input.targetKind === 'question') {
-          const target = store.getRecord(input.targetId);
-          if (!target || target.taskId !== taskId || target.kind !== 'question' || target.status !== 'open')
-            throw new Error('Review target is unavailable');
-        } else {
-          const target = store.getRecord(input.targetId);
-          if (!target || target.taskId !== taskId || target.kind !== 'review')
-            throw new Error('Review target is unavailable');
-        }
-        const existing = store.db.prepare(`SELECT payload_json FROM task_record WHERE kind='content_review'
-          AND task_id=? AND json_extract(payload_json,'$.targetKind')=?
-          AND json_extract(payload_json,'$.targetId')=? LIMIT 1`).get(taskId, input.targetKind, input.targetId);
-        if (existing) {
-          const prior = JSON.parse(String(existing.payload_json)) as { text: string; idempotencyKey: string; actor: { id: string } };
-          if (prior.idempotencyKey === input.idempotencyKey && prior.text === input.text && prior.actor.id === options.actorId) return true;
-          throw new Error('Target already has a published review');
-        }
-        store.saveRecord({ id: randomUUID(), taskId, kind: 'content_review', targetKind: input.targetKind,
-          targetId: input.targetId, text: input.text, status: 'published',
-          actor: { kind: 'human', id: options.actorId }, idempotencyKey: input.idempotencyKey,
-          at: new Date().toISOString() });
-        return false;
-      });
+      const duplicate = publishContentReview(coordinator.submitInput, { ...input, taskId, actor: { kind: 'human', id: options.actorId } });
       send(response, 200, { ok: true, duplicate }); return true;
     }
     const findingMatch = /^\/api\/tasks\/([^/]+)\/review-findings$/.exec(path);
     if (request.method === 'POST' && findingMatch) {
       if (!roles.includes('command')) throw new Error('Command role required');
       const taskId = decodeURIComponent(findingMatch[1]!);
-      const input = z.object({ expectedVersion: z.number().int().positive(), reviewRecordId: z.string().min(1),
-        findingIndex: z.number().int().nonnegative(), subjectSha: z.string().regex(/^[a-f0-9]{40}$/),
-        file: z.string().trim().min(1).max(500), line: z.number().int().positive().optional(),
-        severity: z.string().trim().min(1).max(40), evidence: z.string().trim().min(1).max(4000),
-        impact: z.string().trim().min(1).max(4000), action: z.string().trim().max(2000).optional(),
-        verificationMethod: z.string().trim().max(2000).optional(),
-        idempotencyKey: z.string().min(1) }).strict().parse(await readBody(request, 16_384));
-      const duplicate = store.transaction(() => {
-        checkVersion(store, taskId, input.expectedVersion);
-        const review = store.latestReview(taskId);
-        if (store.getTask(taskId)?.state !== 'waiting_human' || !review || review.id !== input.reviewRecordId ||
-            review.subjectSha !== input.subjectSha || input.findingIndex >= review.findings.length)
-          throw new Error('Review finding is stale or unavailable');
-        const sameKey = store.db.prepare("SELECT payload_json FROM task_record WHERE kind='review_finding_publication' AND idempotency_key=? LIMIT 1")
-          .get(input.idempotencyKey);
-        const existing = store.db.prepare(`SELECT payload_json FROM task_record WHERE task_id=?
-          AND kind='review_finding_publication' AND json_extract(payload_json,'$.reviewRecordId')=?
-          AND json_extract(payload_json,'$.findingIndex')=? LIMIT 1`)
-          .get(taskId, input.reviewRecordId, input.findingIndex);
-        if (sameKey && (!existing || String(sameKey.payload_json) !== String(existing.payload_json)))
-          throw new Error('Review publication idempotency key conflicts');
-        if (existing) {
-          const prior = JSON.parse(String(existing.payload_json)) as Record<string, unknown>;
-          const { expectedVersion, ...published } = input;
-          if (prior.idempotencyKey === input.idempotencyKey &&
-              (prior.actor as { id: string }).id === options.actorId &&
-              Object.entries(published).every(([key, value]) => prior[key] === value)) return true;
-          throw new Error('Review finding already has published content');
-        }
-        store.saveRecord({ ...input, id: randomUUID(), taskId, kind: 'review_finding_publication',
-          status: 'published', actor: { kind: 'human', id: options.actorId }, at: new Date().toISOString() });
-        return false;
-      });
+      const input = reviewFindingRequest.parse(await readBody(request, 16_384));
+      const duplicate = publishReviewFinding(coordinator.submitInput, { ...input, taskId, actor: { kind: 'human', id: options.actorId } });
       send(response, 200, { ok: true, duplicate }); return true;
     }
     const routeMatch = /^\/api\/events\/([^/]+)\/routes$/.exec(path);
@@ -645,67 +610,78 @@ export async function handleDashboard(request: IncomingMessage, response: Server
         findingIndex: z.number().int().nonnegative(), subjectSha: z.string().regex(/^[a-f0-9]{40}$/),
         disposition: z.enum(['accept_risk', 'false_positive']), reason: z.string().trim().min(1).max(2000),
         idempotencyKey: z.string().min(1) }).strict().parse(await readBody(request, 65_536));
-      const prior = store.db.prepare("SELECT payload_json FROM task_record WHERE kind='review_resolution' AND idempotency_key=?")
-        .get(input.idempotencyKey);
-      if (!prior) checkVersion(store, taskId, input.expectedVersion);
-      const fullyResolved = store.transaction(() => {
-        const complete = store.saveReviewResolution({ ...input, id: randomUUID(), taskId,
-          kind: 'review_resolution', actor: { kind: 'human', id: options.actorId },
-          at: new Date().toISOString() });
-        if (complete && store.getTask(taskId)?.state === 'waiting_human')
-          store.saveTransition(taskId, 'ready_to_merge', 'Blocking review findings resolved',
-            new Date().toISOString(), randomUUID(), { kind: 'human', id: options.actorId });
-        return complete;
-      });
+      const fullyResolved = resolveReviewFinding(coordinator.submitInput, { ...input, taskId,
+        actor: { kind: 'human', id: options.actorId } });
       send(response, 200, { ok: true, fullyResolved, task: safeTask(store, taskId) }); return true;
     }
     const openChangeMatch = /^\/api\/tasks\/([^/]+)\/open-change\/prepare$/.exec(path);
     if (request.method === 'POST' && openChangeMatch) {
-      if (!roles.includes('command') || !options.stage5OpenChange)
+      if (!roles.includes('command') || !options.requestDelivery)
         throw new Error('Code-host action is unavailable');
       const taskId = decodeURIComponent(openChangeMatch[1]!);
       const input = z.object({ expectedVersion: z.number().int().positive() }).strict()
         .parse(await readBody(request, 65_536));
-      const result = await options.stage5OpenChange.prepare(taskId, input.expectedVersion);
-      send(response, 200, { ...result, task: safeTask(store, taskId) }); return true;
+      const requestId = options.requestDelivery(taskId, input.expectedVersion, 'prepare', options.actorId);
+      send(response, 202, { kind: 'queued', requestId }); return true;
     }
-    const openExecuteMatch = /^\/api\/tasks\/([^/]+)\/open-change\/execute$/.exec(path);
+    const openResolveMatch = /^\/api\/tasks\/([^/]+)\/open-change\/abandon$/.exec(path);
+    if (request.method === 'POST' && openResolveMatch) {
+      if (!roles.includes('command')) throw new Error('Command role required');
+      const taskId = decodeURIComponent(openResolveMatch[1]!);
+      const input = resolveOpenRequest.parse(await readBody(request, 65_536));
+      submitDeliveryCommand(coordinator.submitInput, { ...input, kind: 'open_abandon', taskId,
+        actorId: options.actorId, at: new Date().toISOString() });
+      send(response, 200, { effectId: input.effectId, status: 'abandoned', task: safeTask(store, taskId) }); return true;
+    }
+    const openExecuteMatch = /^\/api\/tasks\/([^/]+)\/open-change\/(execute|reconcile)$/.exec(path);
     if (request.method === 'POST' && openExecuteMatch) {
-      if (!roles.includes('command') || !options.stage5WritesEnabled || !options.stage5OpenChange)
+      const operation = openExecuteMatch[2] === 'execute' ? 'open' : 'open_reconcile';
+      if (!roles.includes('command') || !options.requestDelivery)
+        throw new Error('Code-host action is unavailable');
+      if (operation === 'open' && !options.stage5WritesEnabled)
         throw new Error('External code-host writes are not enabled');
       const taskId = decodeURIComponent(openExecuteMatch[1]!);
       const input = z.object({ expectedVersion: z.number().int().positive() }).strict()
         .parse(await readBody(request, 65_536));
-      const result = await options.stage5OpenChange.execute(taskId, input.expectedVersion);
-      send(response, 200, { ...result as object, task: safeTask(store, taskId) }); return true;
+      const requestId = options.requestDelivery(taskId, input.expectedVersion, operation, options.actorId);
+      send(response, 202, { kind: 'queued', requestId }); return true;
     }
     const hostStatusMatch = /^\/api\/tasks\/([^/]+)\/code-host\/status$/.exec(path);
     if (request.method === 'GET' && hostStatusMatch) {
-      if (!options.stage5OpenChange) throw new Error('Code-host status is unavailable');
-      const taskId = decodeURIComponent(hostStatusMatch[1]!);
-      const result = await options.stage5OpenChange.status(taskId);
-      send(response, 200, { ...result as object, task: safeTask(store, taskId) }); return true;
+      const task = safeTask(store, decodeURIComponent(hostStatusMatch[1]!));
+      if (!task) { send(response, 404, { error: 'Task not found' }); return true; }
+      const status = readCiStatus(store, task) ?? { state: 'unknown', ready: false, observedAt: null };
+      send(response, 200, { ...status, task }); return true;
+    }
+    const hostRefreshMatch = /^\/api\/tasks\/([^/]+)\/code-host\/refresh$/.exec(path);
+    if (request.method === 'POST' && hostRefreshMatch) {
+      if (!roles.includes('command') || !options.requestDelivery)
+        throw new Error('Code-host refresh is unavailable');
+      const taskId = decodeURIComponent(hostRefreshMatch[1]!);
+      const input = z.object({ expectedVersion: z.number().int().positive() }).strict()
+        .parse(await readBody(request, 65_536));
+      const requestId = options.requestDelivery(taskId, input.expectedVersion, 'ci_refresh', options.actorId);
+      send(response, 202, { kind: 'queued', requestId }); return true;
     }
     const mergePrepareMatch = /^\/api\/tasks\/([^/]+)\/merge\/prepare$/.exec(path);
     if (request.method === 'POST' && mergePrepareMatch) {
-      if (!roles.includes('command') || !options.stage5OpenChange)
+      if (!roles.includes('command') || !options.requestDelivery)
         throw new Error('Merge preflight is unavailable');
       const taskId = decodeURIComponent(mergePrepareMatch[1]!);
       const input = z.object({ expectedVersion: z.number().int().positive() }).strict()
         .parse(await readBody(request, 65_536));
-      const result = await options.stage5OpenChange.prepareMerge(taskId, input.expectedVersion);
-      send(response, 200, { ...result as object, task: safeTask(store, taskId) }); return true;
+      const requestId = options.requestDelivery(taskId, input.expectedVersion, 'merge_prepare', options.actorId);
+      send(response, 202, { kind: 'queued', requestId }); return true;
     }
     const mergeReceiptMatch = /^\/api\/tasks\/([^/]+)\/merge\/observe$/.exec(path);
     if (request.method === 'POST' && mergeReceiptMatch) {
-      if (!roles.includes('command') || !options.stage5OpenChange)
+      if (!roles.includes('command') || !options.requestDelivery)
         throw new Error('Merge receipt observation is unavailable');
       const taskId = decodeURIComponent(mergeReceiptMatch[1]!);
       const input = z.object({ expectedVersion: z.number().int().positive() }).strict()
         .parse(await readBody(request, 65_536));
-      checkVersion(store, taskId, input.expectedVersion);
-      const state = await options.stage5OpenChange.observeManualMerge(taskId);
-      send(response, 200, { state, task: safeTask(store, taskId) }); return true;
+      const requestId = options.requestDelivery(taskId, input.expectedVersion, 'merge_observe', options.actorId);
+      send(response, 202, { kind: 'queued', requestId }); return true;
     }
     const commandMatch = /^\/api\/tasks\/([^/]+)\/commands$/.exec(path);
     if (request.method === 'POST' && commandMatch) {
@@ -714,8 +690,13 @@ export async function handleDashboard(request: IncomingMessage, response: Server
         taskId: decodeURIComponent(commandMatch[1]!) });
       if (input.kind === 'takeover') { send(response, 410, { error: 'Human takeover is no longer available' }); return true; }
       if (input.kind === 'split' || input.kind === 'takeover_result') throw new Error('Use the dedicated command endpoint');
-      const result = await executeTaskCommand(store, options.runners ?? {}, options.actorId,
-        input);
+      if (input.kind === 'pause' || input.kind === 'cancel' || input.kind === 'complete') {
+        const message = submitStopCommand(store, { ...input, actorId: options.actorId });
+        send(response, ['done', 'rejected', 'uncertain'].includes(message.status) ? 200 : 202,
+          { commandId: message.id, status: message.status, version: message.version, reason: message.reason });
+        return true;
+      }
+      const result = submitLocalTaskCommand(coordinator.submitInput, { ...input, actorId: options.actorId });
       send(response, 200, { ok: true, ...result }); return true;
     }
     const takeoverMatch = /^\/api\/tasks\/([^/]+)\/takeover-result$/.exec(path);
@@ -724,7 +705,7 @@ export async function handleDashboard(request: IncomingMessage, response: Server
       const input = taskCommand.parse({ ...(await readBody(request, 65_536) as Record<string, unknown>),
         kind: 'takeover_result', taskId: decodeURIComponent(takeoverMatch[1]!) });
       if (input.kind !== 'takeover_result') throw new Error('Invalid takeover command');
-      const result = await completeTakeover(store, options.actorId, input, options.takeoverEvidence);
+      const result = await completeTakeover(store, coordinator.submitInput, options.actorId, input, options.takeoverEvidence);
       send(response, 200, { ok: true, ...result }); return true;
     }
     const splitMatch = /^\/api\/tasks\/([^/]+)\/split$/.exec(path);
