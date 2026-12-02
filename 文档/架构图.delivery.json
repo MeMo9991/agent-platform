@@ -1,17 +1,38 @@
 {
   "schemaVersion": 1,
-  "receiptId": "b87fa7ce-61d0-47a6-854f-e9a15213cd21",
-  "status": "current",
+  "receiptId": "25420621-b7f4-4c4f-b4f7-7128ec798f8f",
+  "status": "modified",
   "command": "deliver",
   "type": "architecture",
-  "input": "/private/tmp/agent-platform-architecture-html-20261130/candidate.json",
+  "input": "/private/tmp/agent-platform-sqlite-aggregate-20261201/candidate.json",
   "output": "/Users/suijiaxuan/Program/Project/Python/Personal/agent-platform/文档/架构图.html",
   "specification": {
-    "sha256": "63228be6a8a7c4644c82a2d19460acaf22366247b33cf95d09a00e50e5e7e1b9",
-    "bytes": 17854
+    "sha256": "6127cb06607cb606061f51b4d7cc57a59e0b3470eaaf96e85b51e9c458f92c3b",
+    "bytes": 17525
   },
   "artifact": {
-    "sha256": "f02b99ea5c0a275720573a27b0178e3a45860a90e70906887f77eedff4cd4118",
-    "bytes": 866270
+    "sha256": "7d8662a3b7ab4ef4421c43734d6ad61d4b5b374046a65995b471e59b2bd0fec3",
+    "bytes": 863570
+  },
+  "manualLayout": {
+    "reason": "User-requested vertical arrows to the SQLite outer frame; native renderer only anchors at side centers.",
+    "baseArtifact": {
+      "sha256": "7d8662a3b7ab4ef4421c43734d6ad61d4b5b374046a65995b471e59b2bd0fec3",
+      "bytes": 863570
+    },
+    "artifact": {
+      "sha256": "de98333c96edfc7b65b32227431196c2db15548b15d95f66c18bd0d0eed3443d",
+      "bytes": 863252
+    },
+    "nodePositions": {
+      "ci-read": [
+        516,
+        706
+      ]
+    },
+    "edgePoints": {
+      "delivery-sqlite": "847.5,896;847.5,641",
+      "query-sqlite": "611,706;611,641"
+    }
   }
 }

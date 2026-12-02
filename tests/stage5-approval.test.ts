@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
+import { approvalDecision } from '../src/interaction/model.js';
 import { recordApproval } from '../src/authorization/human-approval.js';
 import { submitWorkerReport, createKernelCoordinator } from './kernel-fixture.js';
 import { startLocalApi } from '../src/api/local.js';
@@ -170,12 +171,17 @@ test('action approval binds reviewed source, target and policy without resuming 
     const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
     await coordinator.onSignal({ kind: 'human_response', response: { kind: 'approval_decision',
       value: { requestId: 'request', decision: 'approve', actor: { kind: 'human', id: 'owner' },
-        at, idempotencyKey: 'approval-key' } } });
+        at, idempotencyKey: 'approval-key', changeTitle: '  自定义检索标题  ' } } });
     const input = { taskId: 'task', action: 'open_pr' as const, sourceSha,
       targetBranch: 'main', targetSha, policyVersion: 'v1' };
     assert.equal(store.getTask('task')?.state, 'ready_to_merge');
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM run WHERE stage='develop'").get()?.n, 0);
     assert.equal(store.hasActionApproval(input), true);
+    assert.equal(store.actionApproval(input)?.changeTitle, '自定义检索标题');
+    const retry = { requestId: 'request', decision: 'approve' as const, actor: { kind: 'human' as const, id: 'owner' },
+      at, idempotencyKey: 'approval-key', changeTitle: '自定义检索标题' };
+    assert.equal(recordApproval(store, retry), undefined);
+    assert.throws(() => recordApproval(store, { ...retry, changeTitle: 'another title' }), /Idempotency key/);
     assert.equal(store.hasActionApproval({ ...input, targetSha: 'd'.repeat(40) }), false);
     assert.equal(store.hasActionApproval({ ...input, policyVersion: 'v2' }), false);
     store.saveRecord({ id: 'new-review', taskId: 'task', kind: 'review', subjectSha: 'e'.repeat(40),
@@ -361,4 +367,49 @@ test('empty blocking review requires human retry on the same SHA before merge re
     assert.equal(store.getTask('task')?.state, 'ready_to_merge');
     assert.equal(store.latestReviewedSha('task'), sourceSha);
   } finally { store.close(); }
+});
+
+test('optional PR title normalizes blank input and rejects multiline or oversized titles', () => {
+  const decision = { requestId: 'request', decision: 'approve', actor: { kind: 'human', id: 'owner' },
+    at: new Date().toISOString(), idempotencyKey: 'title' };
+  assert.equal(approvalDecision.parse(decision).changeTitle, undefined);
+  assert.equal(approvalDecision.parse({ ...decision, changeTitle: '  ' }).changeTitle, undefined);
+  for (const changeTitle of ['first\nsecond', 'title\0', 'a'.repeat(201)])
+    assert.equal(approvalDecision.safeParse({ ...decision, changeTitle }).success, false);
+});
+
+test('approval API saves a custom PR title and binds idempotent retries to that title', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'pr-title-approval-'));
+  const store = new SqliteStore(':memory:');
+  let server: Awaited<ReturnType<typeof startLocalApi>> | undefined;
+  const at = new Date().toISOString();
+  const sourceSha = 'a'.repeat(40);
+  const targetSha = 'b'.repeat(40);
+  try {
+    saveApprovedTask(store, 'waiting_human', at);
+    store.saveRecord({ id: 'review', taskId: 'task', kind: 'review', iteration: 1,
+      subjectSha: sourceSha, verdict: 'pass', findings: [], at });
+    store.saveApprovalRequest({ kind: 'action', id: 'request', taskId: 'task', action: 'open_pr',
+      sourceSha, reviewRecordId: 'review', targetBranch: 'main', targetSha, policyVersion: 'v1' });
+    const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
+    const credentialFile = join(directory, 'token');
+    server = await startLocalApi(store, coordinator, { credentialFile, actorId: 'owner', roles: ['approve'],
+      dashboard: { actorId: 'owner', repoKeys: ['repo'], imageDirectory: join(directory, 'images') } });
+    const headers = { authorization: `Bearer ${readFileSync(credentialFile, 'utf8').trim()}`, 'content-type': 'application/json' };
+    const version = store.taskVersion('task');
+    const send = (decision: string, changeTitle: string) => fetch(`http://127.0.0.1:${server!.port}/api/tasks/task/approvals`, {
+      method: 'POST', headers, body: JSON.stringify({ expectedVersion: version,
+        value: { requestId: 'request', decision, changeTitle, idempotencyKey: 'custom-title' } }) });
+    assert.equal((await send('reject', 'searchable title')).status, 409);
+    assert.equal(store.getRecord('request')?.status, 'open');
+    assert.equal((await send('approve', '  searchable title  ')).status, 200);
+    assert.equal((await send('approve', 'searchable title')).status, 200);
+    assert.equal((await send('approve', 'different title')).status, 409);
+    const detail = await (await fetch(`http://127.0.0.1:${server.port}/api/tasks/task`, { headers })).json();
+    const approval = detail.records.find((record: { kind: string }) => record.kind === 'approval');
+    assert.equal(approval.changeTitle, 'searchable title');
+    assert.equal(approval.requestId, 'request');
+    assert.equal(approval.subjectSha, sourceSha);
+    assert.equal(store.latestReviewedSha('task'), sourceSha);
+  } finally { await server?.stop(); store.close(); rmSync(directory, { recursive: true, force: true }); }
 });

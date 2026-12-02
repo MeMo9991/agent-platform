@@ -67,7 +67,7 @@ export function parseDefectPage(payload: unknown, config: DefectSourceConfig, ex
 export function parseDefectComments(payload: unknown, itemId: number): string {
   const fields = z.object({ id: z.number().int().positive(), itemId: z.number().int(),
     gmtCreated: z.iso.datetime({ offset: true }), content: z.string(), children: z.array(z.unknown()).nullish() });
-  const { data } = z.object({ code: z.literal('200'), success: z.literal(true), data: z.array(z.unknown()) }).parse(payload);
+  const { data } = z.object({ code: z.literal('200'), success: z.literal(true), data: z.array(z.unknown()).nullable() }).parse(payload);
   const lines: string[] = [];
   function append(items: unknown[], depth: number): void {
     if (depth > 16) throw new Error('Defect comment nesting exceeds the limit');
@@ -80,7 +80,7 @@ export function parseDefectComments(payload: unknown, itemId: number): string {
       if (item.children?.length) append(item.children, depth + 1);
     }
   }
-  append(data, 0);
+  append(data ?? [], 0);
   return lines.join('\n');
 }
 
@@ -97,11 +97,9 @@ export function createDefectSource(config: DefectSourceConfig, readPage: (page: 
       const detail = parseDefectDetail(await readDetail(item.id), item.id, config.businessProjectId);
       if (!defectStatuses.some(status => status === detail.item.statusId)) continue;
       const feedback = isDefectFeedback(detail.item.statusId);
-      if (feedback) {
-        if (!readComments) throw new Error('Defect comment reader is unavailable');
-        const comments = parseDefectComments(await readComments(item.id), item.id);
-        if (comments) detail.description.body += `\n\n复测反馈（DevOps 评论）：\n${comments}`;
-      }
+      if (!readComments) throw new Error('Defect comment reader is unavailable');
+      const comments = parseDefectComments(await readComments(item.id), item.id);
+      if (comments) detail.description.body += `\n\n${feedback ? '复测反馈（DevOps 评论）' : 'DevOps 评论'}：\n${comments}`;
       events.push(normalizeDefect(detail.item, config, detail.description,
         feedback ? undefined : selectRepository?.(detail.item.subject, detail.description.body)));
     }

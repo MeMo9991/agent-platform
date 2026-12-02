@@ -1,6 +1,8 @@
 import type { NormalizedEvent } from '../../event/message.js';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { businessFacts, EventRevisionConflict } from '../../event/facts.js';
 import { associationFor, normalizedSourceEvent, validateMetadataFields, type EventRepository, type MetadataFields, type NormalizedSourceEvent } from '../../event/model.js';
 import { sourceEvent, sourceEventMessage, type SourceEvent } from '../../agent/kernel/source-event.js';
 import { task, taskRecord, type Task, type TaskRecord } from '../../agent/task/model.js';
@@ -27,6 +29,8 @@ import { migration11 } from './migrations/011.js';
 import { migration12 } from './migrations/012.js';
 import { migration13 } from './migrations/013.js';
 import { migration14 } from './migrations/014.js';
+import { migration15 } from './migrations/015.js';
+import { workerOutputReceipt, type WorkerOutputReceipt } from '../../agent/worker/output-ingress.js';
 import { stopWork, type StopWork } from '../../agent/kernel/stop-work.js';
 import { inputEntry, type InputEntry } from '../../agent/kernel/input-inbox.js';
 import { approvalRequest, answer } from '../../interaction/model.js';
@@ -65,6 +69,7 @@ export class SqliteStore implements EventRepository {
         if (version < 12) this.db.exec(migration12);
         if (version < 13) this.db.exec(migration13);
         if (version < 14) this.db.exec(migration14);
+        if (version < 15) this.db.exec(migration15);
         this.db.exec(`PRAGMA user_version=${schemaVersion}`);
       });
     } catch (error) { this.db.close(); throw error; }
@@ -88,7 +93,7 @@ export class SqliteStore implements EventRepository {
     const value = normalizedSourceEvent.parse(input);
     validateMetadataFields(value, this.allowedMetaDataFields);
     return this.transaction(() => {
-      const source = this.db.prepare('SELECT enabled FROM event_source WHERE id=?').get(value.sourceId);
+      const source = this.db.prepare('SELECT enabled,kind FROM event_source WHERE id=?').get(value.sourceId);
       if (source?.enabled !== 1) throw new Error(`Source ${value.sourceId} is not registered or enabled`);
       const eventId = randomUUID();
       delete value.metaData.associationCycle;
@@ -107,13 +112,11 @@ export class SqliteStore implements EventRepository {
         .get(value.sourceId, value.externalId, value.revision);
       if (existing) {
         const eventId = String(existing.id);
-        const stored = value.attachments.some(ref => ref.stableKey) ? this.get(eventId) : undefined;
-        if (stored &&
-            stored.attachments.length === value.attachments.length &&
-            stored.attachments.every((ref, i) => {
-              const incoming = value.attachments[i]!;
-              return ref.kind === incoming.kind && (ref.stableKey ?? ref.sourceRef) === (incoming.stableKey ?? incoming.sourceRef);
-            })) {
+        const stored = this.get(eventId)!;
+        if (!isDeepStrictEqual(businessFacts(stored, String(source.kind)), businessFacts(value, String(source.kind))))
+          throw new EventRevisionConflict(eventId, value.sourceId, value.externalId, input.revision);
+        // Manual retries remove their newly allocated files after accepting the duplicate.
+        if (source.kind !== 'manual') {
           const attachments = JSON.stringify(value.attachments);
           this.db.prepare('UPDATE source_event SET attachments_json=? WHERE id=? AND attachments_json<>?')
             .run(attachments, eventId, attachments);
@@ -177,11 +180,13 @@ export class SqliteStore implements EventRepository {
   }
   candidateRows(repoKey: string, excludedTaskId: string, limit: number): CandidateRow[] {
     return this.db.prepare(`SELECT t.id,substr(t.title,1,2049) AS title,
-      t.origin_event_id AS originEventId,substr(e.title,1,2049) AS eventTitle,substr(e.body,1,2049) AS eventBody,
+      e.id AS eventId,substr(e.title,1,2049) AS eventTitle,substr(e.body,1,2049) AS eventBody,
       length(t.title) AS titleLength,length(t.scope) AS scopeLength,
       length(e.title) AS eventTitleLength,length(e.body) AS eventBodyLength FROM task t
-      LEFT JOIN source_event e ON e.id=t.origin_event_id
-      WHERE t.repo_key=? AND t.id<>? ORDER BY t.updated_at DESC,t.id LIMIT ?`)
+      LEFT JOIN source_event e ON e.id IN (SELECT t.origin_event_id UNION
+        SELECT r.event_id FROM task_record r WHERE r.task_id=t.id
+        AND r.kind='event_link' AND json_extract(r.payload_json,'$.mode')='handle')
+      WHERE t.repo_key=? AND t.id<>? ORDER BY t.updated_at DESC,t.id,e.rowid DESC LIMIT ?`)
       .all(repoKey, excludedTaskId, limit) as CandidateRow[];
   }
   hasBusyRun(taskId: string, iteration: number): boolean {
@@ -202,7 +207,10 @@ export class SqliteStore implements EventRepository {
     const run = this.getRun(runId);
     const latest = this.db.prepare('SELECT id FROM run WHERE task_id=? ORDER BY created_at DESC,id DESC LIMIT 1').get(taskId);
     return run?.taskId === taskId && run.iteration === iteration && run.stage === 'functional_verify' &&
-      ['paused', 'failed'].includes(run.status) && !run.processTerminationUnconfirmed &&
+      (['paused', 'failed'].includes(run.status) || (run.status === 'succeeded' && Boolean(this.db.prepare(`
+        SELECT 1 FROM task_record WHERE run_id=? AND kind='functional_verification' AND subject_sha=?
+        AND json_extract(payload_json,'$.verdict') IN ('unverifiable','fail') LIMIT 1`).get(runId, sha)))) &&
+      !run.processTerminationUnconfirmed &&
       run.commitSha === sha && latest?.id === runId && Boolean(this.db.prepare(`SELECT 1 FROM run
         WHERE task_id=? AND iteration=? AND stage='verify' AND status='succeeded' AND commit_sha=? LIMIT 1`)
         .get(taskId, iteration, sha));
@@ -251,6 +259,11 @@ export class SqliteStore implements EventRepository {
           throw new Error('Automatic Mandate does not match the claimed intake event');
         const initial: Task = { ...plan.task, originEventId: existingOrigin ? undefined : eventId };
         this.insertTask(initial);
+        if (plan.policyDecision) {
+          if (plan.policyDecision.taskId !== taskId || plan.policyDecision.kind !== 'policy_decision')
+            throw new Error('Policy decision does not belong to the intake Task');
+          this.saveRecord(plan.policyDecision);
+        }
         for (const item of plan.transitions!) this.saveTransition(taskId, item.state, item.reason,
           at, randomUUID(),
           { kind: 'system', id: 'router' }, 'source_accepted');
@@ -276,9 +289,10 @@ export class SqliteStore implements EventRepository {
         if (plan.continuation) {
           const { policyVersion, reopen } = plan.continuation;
           const shouldReopen = event.associationCycleId === event.id && continuationReopenStates.has(owner.state);
-          const matches = this.subscriptionMatches(event).filter(match => match.subscription.mode === 'handle');
-          if (!event.associationCycleId || matches.length !== 1 ||
-              matches[0]?.task.id !== owner.id || owner.state === 'cancelled' ||
+          const owners = new Set(this.subscriptionMatches(event)
+            .filter(match => match.subscription.mode === 'handle').map(match => match.task.id));
+          if (!event.associationCycleId || owners.size !== 1 ||
+              !owners.has(owner.id) || owner.state === 'cancelled' ||
               owner.mandate.policyVersion !== policyVersion)
             throw new Error('Continuation event owner or policy changed');
           if (shouldReopen !== Boolean(reopen)) throw new Error('Continuation reopen plan is stale');
@@ -344,6 +358,12 @@ export class SqliteStore implements EventRepository {
   }
   auditHumanRoute(eventId: string, decision: ReturnType<typeof routeDecision.parse>,
     value: z.infer<typeof routeReviewDecision>, taskId: string | undefined): void {
+    if (decision.kind === 'existing_task') {
+      const event = this.get(eventId)!;
+      if (event.objectKey) this.db.prepare(`INSERT INTO subscription(task_id,source_id,target_kind,target_key,mode)
+        VALUES (?,?,'object',?,'handle') ON CONFLICT(task_id,source_id,target_kind,target_key)
+        DO UPDATE SET mode='handle'`).run(decision.taskId, event.sourceId, event.objectKey);
+    }
     this.db.prepare('UPDATE source_event SET routing_data=? WHERE id=?')
       .run(JSON.stringify({ decision, humanDecision: value, taskId }), eventId);
   }
@@ -414,6 +434,23 @@ export class SqliteStore implements EventRepository {
   hasInFlightStop(taskId: string): boolean {
     return Boolean(this.db.prepare(`SELECT 1 FROM task_stop_work WHERE task_id=? AND
       status IN ('pending','stop_requested','stopping','stop_confirmed','stop_unconfirmed') LIMIT 1`).get(taskId));
+  }
+  getWorkerOutput(id: string): WorkerOutputReceipt | undefined {
+    const row = this.db.prepare('SELECT payload_json FROM worker_output WHERE id=?').get(id);
+    return row ? workerOutputReceipt.parse(JSON.parse(String(row.payload_json))) : undefined;
+  }
+  saveWorkerOutput(receipt: WorkerOutputReceipt): void {
+    const value = workerOutputReceipt.parse(receipt);
+    this.transaction(() => {
+      const previous = this.getWorkerOutput(value.id);
+      if (previous) {
+        if (previous.rawDigest !== value.rawDigest || previous.resultRef !== value.resultRef)
+          throw new Error('Worker final output conflicts with its previously recorded result');
+        return;
+      }
+      this.db.prepare('INSERT INTO worker_output(id,run_id,payload_json) VALUES (?,?,?)')
+        .run(value.id, value.runId, JSON.stringify(value));
+    });
   }
   enqueueInput(event: NormalizedEvent): void {
     const value = inputEntry.parse({ event, status: 'pending' });
@@ -517,11 +554,18 @@ export class SqliteStore implements EventRepository {
   }
   functionalReviewRecoveryCandidates() {
     return this.db.prepare(`SELECT run.id, task.repo_key AS repoKey,
-      (SELECT json_extract(record.payload_json,'$.summary') FROM task_record AS record
+      COALESCE((SELECT json_extract(evidence.payload_json,'$.reason') FROM task_record evidence
+        WHERE evidence.run_id=run.id AND evidence.kind='functional_verification'
+          AND evidence.subject_sha=run.commit_sha ORDER BY evidence.at DESC,evidence.id DESC LIMIT 1),
+        (SELECT json_extract(record.payload_json,'$.summary') FROM task_record AS record
         WHERE record.run_id=run.id AND record.kind='agent_report' AND record.status='failed'
-        ORDER BY record.at DESC,record.id DESC LIMIT 1) AS reason
+        ORDER BY record.at DESC,record.id DESC LIMIT 1)) AS reason
       FROM run JOIN task ON task.id=run.task_id
-      WHERE run.stage='functional_verify' AND run.status IN ('paused','failed')
+      WHERE run.stage='functional_verify' AND (run.status IN ('paused','failed') OR
+        (run.status='succeeded' AND EXISTS (SELECT 1 FROM task_record evidence
+          WHERE evidence.run_id=run.id AND evidence.kind='functional_verification'
+          AND evidence.subject_sha=run.commit_sha
+          AND json_extract(evidence.payload_json,'$.verdict') IN ('unverifiable','fail'))))
         AND task.state IN ('blocked','failed','paused','waiting_human')
         AND run.id=(SELECT id FROM run AS latest WHERE latest.task_id=task.id
           ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)`).all()
@@ -611,14 +655,13 @@ export class SqliteStore implements EventRepository {
       .run(at, at, id);
   }
   deliveryCandidates() {
-    return this.db.prepare(`SELECT task.id,task.version,task.state,task.repo_key,task.origin_event_id,
+    return this.db.prepare(`SELECT task.id,task.version,task.state,task.repo_key,
       json_extract(task.mandate,'$.authority.kind') AS authority,
       EXISTS (SELECT 1 FROM task_record AS effect WHERE effect.task_id=task.id AND effect.kind='effect'
         AND effect.status='done' AND json_extract(effect.payload_json,'$.action')='open_pr') AS opened
       FROM task WHERE task.state IN ('ready_to_merge', 'waiting_human')`).all()
       .filter(row => row.state === 'ready_to_merge' || row.opened).map(row => ({ taskId: String(row.id),
         version: Number(row.version), repoKey: String(row.repo_key), authority: String(row.authority),
-        originEventId: row.origin_event_id == null ? undefined : String(row.origin_event_id),
         opened: Boolean(row.opened), readyToDeliver: row.state === 'ready_to_merge' }));
   }
   enqueueDeliveryWork(work: DeliveryWork): string | undefined {
@@ -851,36 +894,56 @@ export class SqliteStore implements EventRepository {
       return this.latestReviewedSha(value.taskId) === value.subjectSha;
     });
   }
-  hasActionApproval(input: { taskId: string; action: 'open_pr' | 'merge'; sourceSha: string;
-    targetBranch: string; targetSha: string; changeRef?: string; policyVersion: string }): boolean {
+  approvedPolicyEvidence(taskId: string): import('../../authorization/policy/model.js').PolicyApproval[] {
+    return this.db.prepare(`SELECT r.payload_json FROM task_record r WHERE r.task_id=?
+      AND r.kind='approval_request' AND r.status='approved' AND EXISTS (
+        SELECT 1 FROM task_record a WHERE a.task_id=r.task_id AND a.kind='approval'
+        AND json_extract(a.payload_json,'$.requestId')=r.id
+        AND json_extract(a.payload_json,'$.decision')='approve')`).all(taskId).flatMap(row => {
+      const record = taskRecord.parse(JSON.parse(String(row.payload_json)));
+      if (record.kind !== 'approval_request') return [];
+      const request = approvalRequest.parse(record.request);
+      if (request.kind === 'action' && (request.action === 'open_pr' || request.action === 'merge') &&
+          (!request.targetBranch || !request.targetSha || !this.hasActionApproval({ taskId, action: request.action,
+            sourceSha: request.sourceSha, targetBranch: request.targetBranch, targetSha: request.targetSha,
+            changeRef: request.changeRef, policyVersion: request.policyVersion }))) return [];
+      return 'policy' in request && request.policy ? [request.policy] : [];
+    });
+  }
+  actionApproval(input: { taskId: string; action: 'open_pr' | 'merge'; sourceSha: string;
+    targetBranch: string; targetSha: string; changeRef?: string; policyVersion: string }): Extract<TaskRecord, { kind: 'approval' }> | undefined {
     const current = this.getTask(input.taskId);
     const review = this.latestReview(input.taskId);
     if (!current || current.state !== 'ready_to_merge' || !review ||
         current.mandate.policyVersion !== input.policyVersion ||
         !current.mandate.allowedActions.includes(input.action) ||
-        this.latestReviewedSha(input.taskId) !== input.sourceSha) return false;
+        this.latestReviewedSha(input.taskId) !== input.sourceSha) return undefined;
     const abandonedAt = input.action === 'open_pr' && this.db.prepare(`SELECT MAX(json_extract(payload_json,'$.resolution.at')) AS at
       FROM task_record WHERE task_id=? AND kind='effect' AND status='abandoned'
       AND json_extract(payload_json,'$.action')='open_pr'`).get(input.taskId)?.at;
     const rows = this.db.prepare(`SELECT payload_json FROM task_record WHERE task_id=?
       AND kind='approval_request' AND status='approved' ORDER BY at DESC,id DESC`).all(input.taskId);
-    return rows.some(row => {
+    for (const row of rows) {
       const record = taskRecord.parse(JSON.parse(String(row.payload_json)));
-      if (record.kind !== 'approval_request') return false;
+      if (record.kind !== 'approval_request') continue;
       const request = approvalRequest.parse(record.request);
       if (request.kind !== 'action' || request.action !== input.action ||
+          (request.iteration !== undefined && request.iteration !== current.iteration) ||
           request.sourceSha !== input.sourceSha || request.reviewRecordId !== review.id ||
           request.targetBranch !== input.targetBranch ||
           request.targetSha !== input.targetSha || request.changeRef !== input.changeRef ||
-          request.policyVersion !== input.policyVersion) return false;
+          request.policyVersion !== input.policyVersion) continue;
       const approval = this.db.prepare(`SELECT payload_json FROM task_record WHERE task_id=?
         AND kind='approval' AND json_extract(payload_json,'$.requestId')=? LIMIT 1`)
         .get(input.taskId, request.id);
-      if (!approval) return false;
+      if (!approval) continue;
       const decision = taskRecord.parse(JSON.parse(String(approval.payload_json)));
-      return decision.kind === 'approval' && decision.decision === 'approve' &&
-        (typeof abandonedAt !== 'string' || Date.parse(decision.at) > Date.parse(abandonedAt));
-    });
+      if (decision.kind === 'approval' && decision.decision === 'approve' &&
+          (typeof abandonedAt !== 'string' || Date.parse(decision.at) > Date.parse(abandonedAt))) return decision;
+    }
+  }
+  hasActionApproval(input: Parameters<SqliteStore['actionApproval']>[0]): boolean {
+    return Boolean(this.actionApproval(input));
   }
   invalidateOpenApprovals(taskId: string, reopeningRecordId: string): void {
     const reopening = this.getRecord(reopeningRecordId);

@@ -1,4 +1,5 @@
 import { relative, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { createScheduledRuntime } from './schedules/start-schedules.js';
 import { loadConfiguration } from '../configuration/load.js';
@@ -10,7 +11,9 @@ import { recoverStopInbox } from '../agent/kernel/stop-inbox.js';
 import { createTaskCandidateFinder } from '../agent/router/candidate-finder.js';
 import { startLocalApi } from '../api/local.js';
 import { createWorkerManager } from '../agent/worker/manager.js';
-import type { Run } from '../agent/worker/model.js';
+import type { AgentRunner, Run } from '../agent/worker/model.js';
+import { workerOutputId } from '../agent/worker/output-ingress.js';
+import { renderWorkerReport } from '../agent/worker/output.js';
 import { createQoderRunner, unavailableQoderLauncher } from '../agent/worker/agents/qoder.js';
 import { createMacQoderRuntime } from '../agent/worker/mac-sandbox.js';
 import { createGitWorkspaceManager } from '../agent/worker/workspace.js';
@@ -24,14 +27,16 @@ import { createRepositorySelector } from '../configuration/repository-selection.
 import { codeHostControlPaths, createCodeHosts } from '../repository-ci/providers/index.js';
 import { gitDelivery } from '../repository-ci/providers/git-delivery.js';
 import { createDeliveryRuntime } from '../authorization/delivery-runtime.js';
+import { builtinHooks } from '../authorization/policy/hooks.js';
 import { resolveReview } from '../authorization/policy/config.js';
-import { decide } from '../authorization/policy/evaluate.js';
 import { createPolicyAuditSink } from './runtime/policy-audit.js';
-import { autoPrMandate, autoPrRuleRef } from '../authorization/auto-pr.js';
+import { autoPrMandate } from '../authorization/auto-pr.js';
 import { authorizationHeaders as defaultAuthorizationHeaders } from '../infrastructure/credentials/devops-credentials.js';
 import { configuredGroupVerifier, configuredLocalVerification, stage5PreflightRepositories } from '../configuration/config.js';
 import type { GroupWorkspaceConfig } from '../agent/worker/workspace.js';
 import type { GroupVerifier } from '../agent/worker/verification.js';
+import { createWorkerRiskPolicy } from '../authorization/worker-risk-policy.js';
+import { createShutdown } from './runtime/shutdown.js';
 
 const root = process.cwd();
 const config = loadConfiguration(root);
@@ -60,7 +65,8 @@ const instanceLock = await acquireInstanceLock(database, () => {
   console.error('Instance lock was lost; stopping to prevent concurrent dispatch');
   process.exit(1);
 });
-let stopRuntime: (() => Promise<void>) | undefined;
+const shutdown = createShutdown();
+shutdown.add('lock', () => instanceLock.release());
 try {
 let authorizationProvider: Promise<() => Promise<HeadersInit>> | undefined;
 const authorizationHeaders = () => {
@@ -76,10 +82,15 @@ const authorizationHeaders = () => {
 
 const runtime = createScheduledRuntime(database, config.platform, config.schedules, authorizationHeaders,
   (taskId, error) => { console.error(`Scheduled task ${taskId} failed`, error); });
-stopRuntime = runtime.stop;
+shutdown.add('inputs', runtime.stopScanning);
+shutdown.add('storage', runtime.closeStore);
 const platform = runtime.platform;
 
-const reviewPolicy = resolveReview(platform.review, platform.policyRef, createPolicyAuditSink(runtimeRoot));
+const policyAudit = createPolicyAuditSink(runtimeRoot);
+const resolvedReview = resolveReview(platform.review ?? { mode: 'off' }, platform.policyRef, policyAudit)!;
+const reviewPolicy = { ...resolvedReview, hooks: builtinHooks,
+  repositories: Object.fromEntries(platform.repositories.filter(repo => repo.review).map(repo =>
+    [repo.repoKey, { ...resolveReview(repo.review, platform.policyRef, policyAudit)!, hooks: builtinHooks }])) };
 const sourceRepoKeys = runtime.sourceRepoKeys;
 const trustedRepoBySource: Record<string, string | readonly string[]> = { ...sourceRepoKeys };
 for (const repo of platform.repositories) trustedRepoBySource[`manual:${repo.repoKey}`] = repo.repoKey;
@@ -99,7 +110,7 @@ const qoderRuntime = qoderAgent
       qoderPath,
       writeEnabled: capabilities.qoderWrite });
   })() : undefined;
-const runners = { qoder: createQoderRunner(qoderRuntime?.launcher ?? unavailableQoderLauncher,
+const runners: Record<string, AgentRunner> = { qoder: createQoderRunner(qoderRuntime?.launcher ?? unavailableQoderLauncher,
   resolve(runtimeRoot, 'logs'), qoderAgent?.model) };
 const agentKind = 'qoder';
 const stage5WorkerEnabled = capabilities.stage5Worker;
@@ -154,8 +165,6 @@ const coordinator = createKernelCoordinator(runtime.store, trustedRepoBySource, 
   createTaskCandidateFinder(runtime.store), event => {
     const repo = platform.repositories.find(item => item.repoKey === event.repoKey);
     if (!repo) return undefined;
-    const policy = decide({ gate: 'intake', repoKey: repo.repoKey }, reviewPolicy);
-    if (policy?.enforced && policy.decision.effect !== 'allow') return undefined;
     return autoPrMandate(event, repo, platform.policyRef);
   }, sourceRepoKeys, reviewPolicy, repoKey =>
     Boolean(groupChecks[repoKey] || (!platform.projectGroups.some(group => group.repoKeys.includes(repoKey)) &&
@@ -169,8 +178,10 @@ for (const { runId, repoKey, reason } of runtime.store.functionalReviewRecoveryC
   if (functionalVerificationUrls[repoKey])
     coordinator.offerFunctionalReview(runId, reason ?? 'Functional verification stopped without a valid result');
 }
-let routeTimer: ReturnType<typeof setInterval> | undefined;
 let deliveryTimer: ReturnType<typeof setInterval> | undefined;
+shutdown.add('inputs', () => {
+  if (deliveryTimer) clearInterval(deliveryTimer);
+});
 const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
 const skills = createGitSkillLoader({ 'agent-platform': root });
 // 临时关闭自定义 Skill：启动时不再预加载 skills/verify、skills/review 的 SKILL.md。
@@ -178,7 +189,7 @@ const skills = createGitSkillLoader({ 'agent-platform': root });
 //   await skills.load({ repoRef: 'agent-platform', path: `skills/${stage}/SKILL.md`, commitSha: head, stage });
 const workspace = createGitWorkspaceManager(Object.fromEntries(platform.repositories.filter(repo => repo.localPath)
   .map(repo => [repo.repoKey, { path: resolve(repo.localPath!),
-    remote: `${repo.hostUrl}/${repo.projectRef}.git` }])), runtimeRoot,
+    remote: `${repo.hostUrl}/${repo.projectRef}.git`, fetchTarget: cwd => gitDelivery.fetchTarget(repo, cwd) }])), runtimeRoot,
   run => runtime.store.getTask(run.taskId)?.repoKey ?? '', run => {
     if (!run.commitSha) return undefined;
     const development = runtime.store.verifiedDevelopment(run.taskId, run.commitSha);
@@ -205,12 +216,7 @@ const manager = createWorkerManager({ store: runtime.store, coordinator,
   workspace, skills,
   boundary: qoderRuntime?.boundary ?? { async attest() { return undefined; } },
   skillRepoPath: 'agent-platform', skillCommitSha: head,
-  riskPolicy: { assess(task) {
-    if (task.mandate.authority.kind === 'human_approval') return 'high';
-    const repo = platform.repositories.find(item => item.repoKey === task.repoKey);
-    return repo && task.mandate.authority.kind === 'auto_pr' &&
-      task.mandate.authority.ruleRef === autoPrRuleRef(repo, platform.policyRef) ? 'high' : 'unknown';
-  } },
+  riskPolicy: createWorkerRiskPolicy(platform.repositories, platform.policyRef),
   policyVersion: platform.policyRef, reviewPolicy,
   localChecks: Object.fromEntries(platform.repositories.map(repo => [repo.repoKey, repo.localChecks])),
   groupChecks,
@@ -226,13 +232,11 @@ const processPendingInputs = () => {
   try { coordinator.processPending(100, reason => console.error('Kernel inbox rejected an input', reason)); }
   catch (error) { console.error('Kernel inbox processing failed', error); }
 };
-try {
-  recoverStopInbox(runtime.store);
-  processPendingInputs();
-  delivery.recover();
-  await manager.recover();
-}
-catch (error) { await runtime.stop(); throw error; }
+// Recover persisted work before opening inputs or starting dispatch.
+recoverStopInbox(runtime.store);
+processPendingInputs();
+delivery.recover();
+await manager.recover();
 const startup = await runStartupTasks({ platform, store: runtime.store, runtimeRoot,
   qoderPath, retentionMs: config.workspaceRetentionMs, orphanGraceMs: config.workspaceOrphanGraceMs,
   onError: (task, error) => console.error(`Startup task ${task} failed`, error) });
@@ -241,11 +245,8 @@ if (startup.prune && (startup.prune.clonesDeleted || startup.prune.checkWorkspac
 for (const agent of startup.agents) if (!agent.linked)
   console.warn(`Agent ${agent.kind} is not linked: ${agent.detail}`);
 const agentLinks = startup.agents;
-const workerLoop = startWorkerExecutionLoops(manager, processPendingInputs, 1000,
-  error => console.error('Worker loop failed', error));
-let api: Awaited<ReturnType<typeof startLocalApi>> | undefined;
-try {
-  api = platform.interaction ? await startLocalApi(runtime.store, coordinator, {
+// Confirm the API is listening before loops can claim new work.
+const api = platform.interaction ? await startLocalApi(runtime.store, coordinator, {
     ...platform.interaction,
     dashboard: { actorId: platform.interaction.actorId,
       repoKeys: platform.repositories.map(repo => repo.repoKey),
@@ -259,6 +260,16 @@ try {
       sourceRepoKeys,
       imageDirectory, attachmentReaders,
       evidenceRoot: runtimeRoot,
+      readWorkerConclusion: async run => {
+        const runner = run.agentKind && runners[run.agentKind];
+        if (!runner || !run.sessionId || !run.resultRef || !runner.resultSummary)
+          throw new Error('Worker conclusion is unavailable');
+        const raw = await runner.resultSummary(run.id, run.sessionId, run.resultRef);
+        const receipt = runtime.store.getWorkerOutput(workerOutputId(run));
+        if (receipt && receipt.rawDigest !== createHash('sha256').update(raw).digest('hex'))
+          throw new Error('Worker conclusion conflicts with its recorded output');
+        return receipt?.outcome ? renderWorkerReport(receipt.outcome) : raw;
+      },
       requestDelivery: delivery.requestDelivery,
       stage5WritesEnabled,
       agentLinks,
@@ -276,16 +287,14 @@ try {
     credentialFile: platform.interaction.credentialFile.startsWith('~/')
       ? resolve(homedir(), platform.interaction.credentialFile.slice(2)) : resolve(platform.interaction.credentialFile),
   }) : undefined;
-} catch (error) {
-  if (routeTimer) clearInterval(routeTimer);
-  await workerLoop.stop();
-  await runtime.stop();
-  throw error;
-}
-try { processPendingInputs(); runtime.start(); }
-catch (error) { await api?.stop(); await workerLoop.stop(); await runtime.stop(); throw error; }
-routeTimer = setInterval(processPendingInputs, 1000);
+if (api) shutdown.add('inputs', api.stop);
+processPendingInputs();
+runtime.start();
+const workerLoop = startWorkerExecutionLoops(manager, processPendingInputs, 1000,
+  error => console.error('Worker loop failed', error));
+shutdown.add('execution', workerLoop.stop);
 const deliveryLoop = startWorkerLoop(delivery, 1000, error => console.error('Delivery execution failed', error));
+shutdown.add('execution', deliveryLoop.stop);
 if (platform.delivery.scheduleEnabled && delivery.scheduleIntervalMs !== undefined) {
   const scheduleDelivery = () => {
     try { delivery.schedule(new Date().toISOString()); }
@@ -297,24 +306,13 @@ if (platform.delivery.scheduleEnabled && delivery.scheduleIntervalMs !== undefin
 if (api) console.log(`Local interaction API listening at http://127.0.0.1:${api.port}`);
 console.log('Agent platform ready');
 
-let stopping: Promise<void> | undefined;
 const stop = () => {
-  if (stopping) return;
-  if (routeTimer) clearInterval(routeTimer);
-  if (deliveryTimer) clearInterval(deliveryTimer);
-  stopping = (async () => {
-    try {
-      try { await api?.stop(); }
-      finally { try { await Promise.all([workerLoop.stop(), deliveryLoop.stop()]); }
-        finally { await runtime.stop(); } }
-    }
-    finally { await instanceLock.release(); }
-  })()
-    .catch(error => { console.error('Shutdown failed', error); process.exitCode = 1; });
+  void shutdown.stop().catch(error => { console.error('Shutdown failed', error); process.exitCode = 1; });
 };
 process.once('SIGINT', stop);
 process.once('SIGTERM', stop);
 } catch (error) {
-  try { await stopRuntime?.(); } finally { await instanceLock.release(); }
+  try { await shutdown.stop(); }
+  catch (cleanupError) { console.error('Shutdown failed', cleanupError); }
   throw error;
 }

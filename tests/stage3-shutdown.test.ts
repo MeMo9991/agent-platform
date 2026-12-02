@@ -104,7 +104,7 @@ test('the Worker loop processes a stop while Run polling is still blocked', asyn
     stopRequested = true;
     loop.runOnce();
     await stopFinished.promise;
-    assert.deepEqual(calls, ['tick', 'poll', 'stop']);
+    assert.deepEqual(calls, ['tick', 'poll', 'stop', 'tick']);
     let stopped = false;
     const stopping = loop.stop().then(() => { stopped = true; });
     await Promise.resolve();
@@ -116,3 +116,37 @@ test('the Worker loop processes a stop while Run polling is still blocked', asyn
     await loop.stop();
   }
 });
+
+for (const failure of ['inputs', 'stop'] as const) {
+  test(`control resumes after a ${failure} failure and stops consuming after shutdown`, async () => {
+    const error = new Error(failure);
+    const errors: unknown[] = [];
+    let fail = true;
+    let consumed = 0;
+    let stopped = 0;
+    const loop = startWorkerExecutionLoops({
+      async tick() {}, async poll() {},
+      async processStop() {
+        if (fail && failure === 'stop') { fail = false; throw error; }
+        stopped++;
+      },
+    }, () => {
+      if (fail && failure === 'inputs') { fail = false; throw error; }
+      consumed++;
+    }, 60_000, error => { errors.push(error); });
+    try {
+      loop.runOnce();
+      await setImmediate();
+      assert.deepEqual(errors, [error]);
+      loop.runOnce();
+      await setImmediate();
+      assert.equal(stopped, 1);
+      const beforeStop = consumed;
+      await loop.stop();
+      loop.runOnce();
+      await setImmediate();
+      assert.equal(consumed, beforeStop);
+      assert.equal(stopped, 1);
+    } finally { await loop.stop(); }
+  });
+}

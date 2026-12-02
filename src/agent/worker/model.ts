@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { id, timestamp } from '../../shared/model.js';
 import { mandate } from '../task/model.js';
 import { loadedSkill, skillRef } from '../../skills/model.js';
+import type { WorkerOutputAdapter } from './output.js';
 
 export const runStage = z.enum(['investigate', 'develop', 'verify', 'functional_verify', 'review', 'release_prepare']);
 export const runStatus = z.enum(['queued', 'running', 'waiting_human', 'paused', 'succeeded', 'failed', 'cancelled', 'completed']);
@@ -24,6 +25,7 @@ export const run = z.object({ id, taskId: id, iteration: z.number().int().positi
   groupManifest: groupManifest.optional(),
   processTerminationUnconfirmed: z.boolean().optional(),
   questionTerminationVerified: z.boolean().optional(),
+  outputProtocol: z.literal(1).optional(),
   usage: agentUsage.optional(), resultRef: id.optional(), createdAt: timestamp,
   startedAt: timestamp.optional(), endedAt: timestamp.optional() })
   .refine(value => !value.skillRef || value.skillRef.stage === value.stage, 'Run and SkillRef stages must match')
@@ -47,7 +49,7 @@ export const agentInput = z.discriminatedUnion('kind', [
 ]);
 export const developmentEvidence = z.object({ baseSha: z.string().regex(/^[a-f0-9]{40}$/),
   commitSha: z.string().regex(/^[a-f0-9]{40}$/), diffRef: id, cumulativeDiffRef: id.optional(),
-  changedPaths: z.array(id).optional(),
+  changedPaths: z.array(id).optional(), diff: z.string().optional(),
   postCheckVerified: z.boolean(), postCheckError: id.optional(),
   checks: z.array(z.object({ command: id, args: z.array(z.string()), timeoutMs: z.number().int().positive(),
     startedAt: timestamp, endedAt: timestamp, result: z.enum(['passed', 'failed', 'timeout', 'unavailable']),
@@ -80,7 +82,7 @@ export const agentSnapshot = z.discriminatedUnion('kind', [
     functionalVerification: functionalVerificationEvidence.optional(), review: reviewEvidence.optional() }),
   z.object({ kind: z.literal('unknown'), runId: id }),
 ]);
-export const runRequest = z.object({ taskId: id, runId: id, stage: runStage, mandate, repoKey: id,
+export const runRequest = z.object({ taskId: id, runId: id, stage: runStage, outputProtocol: z.literal(1).optional(), mandate, repoKey: id,
   workspace: workspaceRef, input: agentInput, skill: loadedSkill.optional(), execution: executionAttestation,
   attachmentPaths: z.array(id).optional(),
   timeoutMs: z.number().int().positive() });
@@ -88,6 +90,8 @@ export type AgentInput = z.infer<typeof agentInput>;
 export type AgentEvent = z.infer<typeof agentEvent>;
 export const agentModel = id.max(200).regex(/^(?!-)[^\u0000-\u001f\u007f]+$/u, 'Invalid agent model name');
 export interface AgentRunner {
+  readonly outputProtocol?: 1;
+  decodeOutput?: WorkerOutputAdapter;
   capabilities(): Record<string, 'supported' | 'unsupported' | 'unverified'>;
   start(request: z.infer<typeof runRequest>): Promise<{ sessionId: string; model?: string }>;
   resume(request: z.infer<typeof runRequest>): Promise<{ sessionId: string } | { kind: 'unsupported' }>;
@@ -102,7 +106,7 @@ export interface RunScheduler { claim(workerId: string): Promise<Run | undefined
 export interface WorkspaceManager {
   prepare(run: Run): Promise<z.infer<typeof workspaceRef>>;
   verifyDevelopment?(run: Run, cumulativeBaseSha?: string): Promise<{
-    baseSha: string; commitSha: string; diffRef: string; cumulativeDiffRef?: string }>;
+    baseSha: string; commitSha: string; diffRef: string; cumulativeDiffRef?: string; changedPaths?: string[]; diff?: string }>;
   verifyAfterChecks?(run: Run, commitSha: string): Promise<void>;
   prepareCheckCopy?(run: Run): Promise<{ path: string; baseSha: string; groupManifest?: GroupManifest }>;
   verifyGroupCheckCopy?(run: Run): Promise<void>;

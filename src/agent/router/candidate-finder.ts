@@ -1,7 +1,7 @@
 import type { SourceFact } from '../../event/model.js';
-import type { TaskCandidateFinder } from './model.js';
+import type { RouteDecision, TaskCandidateFinder } from './model.js';
 
-export type CandidateRow = { id: string; title: string; originEventId: string | null;
+export type CandidateRow = { id: string; title: string; eventId: string | null;
   eventTitle: string | null; eventBody: string | null; titleLength: number; scopeLength: number;
   eventTitleLength: number | null; eventBodyLength: number | null };
 
@@ -23,7 +23,7 @@ export function createTaskCandidateFinder(store: { candidateRows(repoKey: string
     const rows = store.candidateRows(repoKey, excludedTaskId, 501);
     const title = pairs(event.title);
     const body = pairs(event.body);
-    const candidates = rows.slice(0, 500).flatMap(row => {
+    const matches = rows.slice(0, 500).flatMap(row => {
       const oldTitle = pairs(row.eventTitle ?? row.title);
       const oldBody = pairs(row.eventBody ?? '');
       const titleMatch = similarity(title, oldTitle);
@@ -37,11 +37,17 @@ export function createTaskCandidateFinder(store: { candidateRows(repoKey: string
       if (!field) return [];
       const match = field === 'title' ? titleMatch : bodyMatch;
       return [{ taskId: row.id, evidence: [{ kind: 'text_similarity',
-        sourceRef: row.originEventId ?? row.id,
+        sourceRef: row.eventId ?? row.id,
         details: `${field} Dice score ${match.score.toFixed(3)}; ${match.shared} shared character pairs` }],
         score: match.score }];
-    }).sort((left, right) => right.score - left.score || left.taskId.localeCompare(right.taskId))
-      .slice(0, 5).map(({ score: _score, ...candidate }) => candidate);
+    }).sort((left, right) => right.score - left.score || left.taskId.localeCompare(right.taskId));
+    const byTask = new Map<string, Extract<RouteDecision, { kind: 'needs_human' }>['candidates'][number]>();
+    for (const { taskId, evidence } of matches) {
+      const prior = byTask.get(taskId);
+      if (prior) prior.evidence.push(...evidence);
+      else byTask.set(taskId, { taskId, evidence });
+    }
+    const candidates = [...byTask.values()].slice(0, 5);
     return { candidates, complete: rows.length <= 500 && (rows.length === 0 || title.size >= 3 || body.size >= 5) &&
       event.title.length <= 2048 &&
       event.body.length <= 2048 && rows.every(row => row.titleLength <= 2048 && row.scopeLength <= 2048 &&

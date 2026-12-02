@@ -16,6 +16,7 @@ import { stopHandlers, type StopInboxStore } from './stop-inbox.js';
 import { createTaskWorkflowInputs, type TaskWorkflowStore } from './task-workflow-inputs.js';
 import { ciObservationHandler, type CiObservationStore } from './ci-observation.js';
 import { reviewPublicationHandlers, type ReviewPublicationStore } from './review-publication.js';
+import type { NormalizedEvent } from '../../event/message.js';
 
 export type KernelStore = EventLoopStore & TaskWorkflowStore & TaskControlStore &
   DeliveryInputStore & TaskDecisionStore & StopInboxStore & CiObservationStore & ReviewPublicationStore;
@@ -37,7 +38,7 @@ export function createKernelCoordinator(store: KernelStore, trustedRepoBySource:
     registerInputGroup(handlers: readonly InputHandler[]): void;
     resolveHumanRoute(value: z.infer<typeof routeReviewDecision>): string | undefined } {
   const sourceEvent = createEventLoop(store, trustedRepoBySource, policyVersion, ruleRef, agentKind, finder,
-    60_000, autoMandate, investigationApprovalSources);
+    60_000, autoMandate, investigationApprovalSources, reviewPolicy);
   const workflow = createTaskWorkflowInputs(store, policyVersion, agentKind, allowedRepos, autoMandate,
     sourceRepoKeys, reviewPolicy, verificationConfigured, developmentChecksRequired, automaticDeliveryConfigured,
     functionalVerificationConfigured, investigationApprovalSources);
@@ -50,6 +51,26 @@ export function createKernelCoordinator(store: KernelStore, trustedRepoBySource:
     delivery: [...deliveryHandlers(store, policyVersion, automaticDeliveryConfigured), ciObservationHandler(store)],
   };
   const dispatcher = createInputDispatcher(store, [...Object.values(businessGroups).flat(), workflow.legacySignal]);
+  function submitWorkerMessage(event: NormalizedEvent, messageId?: string): void {
+    if (!messageId) { dispatcher.submit(event); return; }
+    const rejection = store.transaction(() => {
+      const previous = store.getKernelInput(messageId);
+      if (!previous) {
+        store.enqueueInput({ ...event, id: messageId, idempotencyKey: messageId });
+        const result = dispatcher.consume(messageId);
+        return result.kind === 'rejected' ? result.reason : undefined;
+      }
+      if (previous.event.kind !== event.kind || previous.event.schemaVersion !== event.schemaVersion ||
+          JSON.stringify(previous.event.payload) !== JSON.stringify(event.payload))
+        throw new Error('Worker message conflicts with its previously submitted payload');
+      if (previous.status === 'rejected') return previous.reason ?? 'Worker message was rejected';
+      if (previous.status === 'pending') {
+        const result = dispatcher.consume(messageId);
+        if (result.kind === 'rejected') return result.reason;
+      }
+    });
+    if (rejection) throw new Error(rejection);
+  }
   return {
     submitInput: dispatcher.submit,
     registerInput: dispatcher.register,
@@ -65,12 +86,15 @@ export function createKernelCoordinator(store: KernelStore, trustedRepoBySource:
       const consumed = dispatcher.consume(eventId);
       if (consumed.kind === 'rejected') throw new Error(consumed.reason);
     },
-    async onSignal(signal) {
+    async onSignal(signal, messageId) {
       if (signal.kind === 'source_event') { dispatcher.processPending(); return; }
-      dispatcher.submit(workflow.eventForSignal(signal));
+      const event = workflow.eventForSignal(signal);
+      if (messageId && signal.kind !== 'agent_event' && signal.kind !== 'recovery')
+        throw new Error('Stable Worker message IDs require a Worker fact');
+      submitWorkerMessage(event, messageId);
     },
-    onQuestionProcessEnded(run, sessionId) {
-      dispatcher.submit(workflow.questionEnded.create({ runId: run.id, sessionId, binding: bindingOfRun(run) }, 'worker'));
+    onQuestionProcessEnded(run, sessionId, messageId) {
+      submitWorkerMessage(workflow.questionEnded.create({ runId: run.id, sessionId, binding: bindingOfRun(run) }, 'worker'), messageId);
     },
     onWorkerFailure(run, reason, disposition, terminationUnconfirmed = false) {
       dispatcher.submit(workflow.workerFailure.create({ runId: run.id, reason, disposition, terminationUnconfirmed,

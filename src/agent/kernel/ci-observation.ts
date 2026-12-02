@@ -7,6 +7,7 @@ import { changeSnapshot } from '../../repository-ci/model.js';
 import { checksReady } from '../../repository-ci/gate.js';
 import type { TaskRecord } from '../task/model.js';
 import type { DeliveryInputStore } from './delivery-input.js';
+import { applyTaskLifecycle, type TaskLifecycleStore } from './task-lifecycle.js';
 import { defineInput, type InputInboxStore } from './input-inbox.js';
 
 const ciObservationKind = 'ci_observed';
@@ -18,7 +19,7 @@ const ciObservationMessage = defineMessage('fact', ciObservationKind, ciObservat
 type CiRecord = Extract<TaskRecord, { kind: 'ci' }>;
 type CiStatus = Omit<CiRecord, 'id' | 'taskId' | 'runId' | 'eventId' | 'kind' | 'at'>;
 
-export interface CiObservationStore extends InputInboxStore, Pick<DeliveryInputStore,
+export interface CiObservationStore extends InputInboxStore, TaskLifecycleStore, Pick<DeliveryInputStore,
   'getTask' | 'latestDeliveryEffect' | 'latestReviewedSha' | 'saveRecord'> {
   latestCi(taskId: string, changeId?: string): CiRecord | undefined;
   refreshCiObservedAt(id: string, at: string): void;
@@ -41,10 +42,20 @@ export function ciObservationHandler(store: CiObservationStore) {
     const observation: CiStatus = {
       subjectSha: snapshot.sourceSha, targetSha: snapshot.targetSha, changeId: snapshot.change.id,
       state: snapshot.state, gate: snapshot.gate, requiredChecks, checks: snapshot.checks,
+      ...(snapshot.mergedSha ? { mergedSha: snapshot.mergedSha } : {}),
+      ...(snapshot.preMergeTargetSha ? { preMergeTargetSha: snapshot.preMergeTargetSha } : {}),
+      mergeVerified: snapshot.state === 'merged' && snapshot.change.sourceSha === snapshot.sourceSha &&
+        snapshot.change.targetSha === snapshot.targetSha && snapshot.sourceSha === effect.request.sourceSha &&
+        snapshot.preMergeTargetSha === effect.request.targetSha &&
+        Boolean(snapshot.mergedSha && /^[a-f0-9]{40}$/.test(snapshot.mergedSha)) &&
+        store.latestReviewedSha(taskId) === effect.request.sourceSha && policyVersion === effect.request.policyVersion,
       ready: snapshot.sourceSha === effect.request.sourceSha && snapshot.targetSha === effect.request.targetSha &&
         store.latestReviewedSha(taskId) === effect.request.sourceSha &&
         policyVersion === effect.request.policyVersion && checksReady(snapshot, requiredChecks),
     };
+    if (observation.mergeVerified && task.state === 'ready_to_merge' && !store.latestDeliveryEffect(taskId, 'merge'))
+      applyTaskLifecycle(store, task, { kind: 'external_merge_confirmed' },
+        { at, actor: { kind: 'system', id: 'code-host' } });
     if (prior) {
       const { id, taskId, runId, eventId, kind, at: priorAt, ...status } = prior;
       if (isDeepStrictEqual(status, observation)) {

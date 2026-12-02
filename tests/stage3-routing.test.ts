@@ -534,7 +534,11 @@ test('a question keeps its slot until the same process has durable termination e
   }
 });
 
-test('a structured Qoder result becomes a waiting question only after durable termination', async () => {
+for (const format of ['structured', 'fenced', 'grilling', 'quoted-example', 'invalid', 'v1', 'adapter', 'unknown-v1', 'completed-v1', 'failed-v1'] as const)
+test(`a ${format} Qoder question waits for a human answer after durable termination`, async () => {
+  const expectedPrompt = format === 'grilling'
+    ? '❓ **Q1** - **Expected behavior**: Which service owns this behavior?\n\n➡️ Recommended: the API service.\n\n---\n\n❓ **Q2** - **Scope**: Preserve the existing interface?\n\n➡️ Recommended: yes.'
+    : 'Which service owns this behavior?';
   const store = new SqliteStore(':memory:', { [sourceId]: [] });
   try {
     store.registerSource(sourceId, 'fixture', 'fixture', true);
@@ -547,7 +551,10 @@ test('a structured Qoder result becomes a waiting question only after durable te
     let launches = 0;
     let resumedAnswer: unknown;
     const manager = createWorkerManager({ store, coordinator, enabledAgents: ['qoder'],
-      runners: { qoder: { capabilities: () => ({ start: 'supported', resume: 'unsupported', send: 'unsupported' }),
+      runners: { qoder: {
+        outputProtocol: ['v1', 'adapter', 'unknown-v1', 'completed-v1', 'failed-v1'].includes(format) ? 1 : undefined,
+        decodeOutput: format === 'adapter' ? raw => ({ version: 1, kind: 'needs_input', prompt: raw.slice('ASK:'.length) }) : undefined,
+        capabilities: () => ({ start: 'supported', resume: 'unsupported', send: 'unsupported' }),
         async start(request) {
           if (++launches === 2 && request.input.kind === 'task')
             resumedAnswer = JSON.parse(request.input.prompt).answers[0];
@@ -557,7 +564,19 @@ test('a structured Qoder result becomes a waiting question only after durable te
         async read() { return finished ? { kind: 'finished', runId, exitCode: 0, resultRef: '/trusted/result.json' }
           : { kind: 'running', runId }; },
         async readDurable() { return { kind: 'finished', runId, exitCode: 0, resultRef: '/trusted/result.json' }; },
-        async resultSummary() { return 'Investigation conclusion: the quantity comparison needs clarification.\n\n{"kind":"question","prompt":"Which service owns this behavior?"}'; },
+        async resultSummary() {
+          if (format === 'v1') return JSON.stringify({ version: 1, kind: 'needs_input', prompt: expectedPrompt });
+          if (format === 'adapter') return 'ASK:' + expectedPrompt;
+          if (format === 'unknown-v1') return 'I might need a decision before continuing.';
+          if (format === 'completed-v1') return JSON.stringify({ version: 1, kind: 'completed', report: { summary: 'Code checked' } });
+          if (format === 'failed-v1') return JSON.stringify({ version: 1, kind: 'failed', reason: 'Could not inspect source' });
+          if (format === 'invalid') return '{"kind":"question","prompt":""}';
+          if (format === 'quoted-example') return 'No open questions.\n\n```markdown\n❓ **Q1** - Quoted skill example only.\n```';
+          if (format === 'grilling') return 'Investigation summary.\n\n```markdown\n❓ **Q9** - This is only a quoted example.\n```\n\n' + expectedPrompt;
+          const value = JSON.stringify({ kind: 'question', prompt: expectedPrompt });
+          return 'Investigation conclusion: clarification is required.\n\n' +
+            (format === 'fenced' ? '```json\n' + value + '\n```' : value);
+        },
         async cancel() { return { kind: 'accepted' }; } } },
       workspace: { async prepare() { return { repoKey: 'agent-platform', path: '/tmp/structured-question', baseSha: 'a'.repeat(40) }; } },
       skills: { async load(ref) { return { ref, content: 'Investigate safely' }; } },
@@ -568,10 +587,20 @@ test('a structured Qoder result becomes a waiting question only after durable te
     assert.equal(await manager.tick(), true);
     finished = true;
     assert.equal(await manager.poll(), 1);
+    if (['invalid', 'quoted-example', 'unknown-v1', 'completed-v1', 'failed-v1'].includes(format)) {
+      const expectedStatus = format === 'failed-v1' ? 'failed' : ['invalid', 'unknown-v1'].includes(format) ? 'paused' : 'succeeded';
+      assert.equal(store.getRun(runId)?.status, expectedStatus);
+      assert.equal(store.db.prepare('SELECT count(*) AS n FROM worker_output WHERE run_id=?').get(runId)?.n, 1);
+      assert.equal(store.openQuestionForRun(runId), undefined);
+      assert.equal(store.db.prepare("SELECT count(*) AS n FROM run WHERE stage='develop'").get()?.n, 0);
+      return;
+    }
     assert.equal(store.getRun(runId)?.status, 'waiting_human');
     assert.equal(store.getTask(taskId)?.state, 'waiting_human');
     const question = store.openQuestionForRun(runId);
-    assert.equal(question?.prompt, 'Which service owns this behavior?');
+    assert.equal(question?.prompt, expectedPrompt);
+    assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_record WHERE kind='answer'").get()?.n, 0);
+    assert.equal(store.db.prepare("SELECT count(*) AS n FROM run WHERE stage='develop'").get()?.n, 0);
     assert.equal(await manager.recover(), 0);
     assert.equal(store.openQuestionForRun(runId)?.id, question?.id);
     await coordinator.onSignal({ kind: 'human_response', taskId,
@@ -995,7 +1024,7 @@ test('develop waits for a low-risk policy result before workspace or CLI startup
         perAgentConcurrentRuns: 2, reservedHumanResume: 1 } });
     assert.equal(await manager.tick(), true);
     assert.equal(prepared, false);
-    assert.equal(store.getTask(taskId)?.state, 'waiting_human');
+    assert.equal(store.getTask(taskId)?.state, 'blocked');
   } finally { store.close(); }
 });
 
@@ -1060,7 +1089,7 @@ test('Source continuation reopens the same completed Task once per observed stat
     store.registerSource(sourceId, 'fixture', 'fixture', true);
     const loop = createEventLoop(store, { [sourceId]: 'agent-platform' }, 'p1', 'fixture-rule', 'qoder');
     const snapshot = (phase: string, body = event.body, gmtModified = '2026-11-25T10:00:00Z', project = 42) =>
-      ({ ...event, objectKey: event.externalId, revision: `${phase}:${body}`, body,
+      ({ ...event, objectKey: event.externalId, threadKey: 'defect-discussion', revision: `${phase}:${body}`, body,
         metaData: { association: { scope: String(project), phase, continueTask: phase !== 'initial' }, snapshotTime: gmtModified } });
     store.accept(snapshot('initial'));
     assert.equal(loop.processOne(), true);
@@ -1087,7 +1116,7 @@ test('Source continuation reopens the same completed Task once per observed stat
     assert.equal(store.db.prepare("SELECT event_id FROM task_record WHERE task_id=? AND kind='event_link' AND event_id=?")
       .get(taskId, open.eventId)?.event_id, open.eventId);
     assert.equal(store.db.prepare('SELECT count(*) AS n FROM task').get()?.n, 1);
-    assert.deepEqual(store.accept(snapshot('open', '复测失败', '2026-11-25T10:05:00Z')),
+    assert.deepEqual(store.accept(snapshot('open', '复测失败')),
       { eventId: open.eventId, duplicate: true });
     finish();
     store.accept(snapshot('open', '复测失败，补充说明'));

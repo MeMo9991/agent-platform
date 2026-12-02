@@ -39,7 +39,8 @@ function repository(root: string, directory: string, repoKey: string) {
   writeFileSync(join(path, 'pom.xml'), `<project>${repoKey}</project>\n`);
   git(path, 'add', 'pom.xml');
   git(path, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'initial');
-  return { path, remote: `https://git.example/team/${repoKey}.git` };
+  return { path, remote: `https://git.example/team/${repoKey}.git`,
+    fetchTarget: async (cwd: string) => git(cwd, 'rev-parse', 'HEAD') };
 }
 
 test('group verification snapshots every repository and detects changed check inputs', async () => {

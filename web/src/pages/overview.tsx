@@ -11,7 +11,7 @@ type Inbox = { events: Event[]; requests: (RecordItem & { taskTitle?: string })[
   notices?: InboxNotice[]; running?: InboxRun[]; queued?: InboxRun[] };
 const taskStates: Record<string, string> = { failed: '失败', blocked: '受阻', paused: '已暂停', waiting_human: '等待人工' };
 const approvalTitles: Record<string, string> = {
-  investigation: '开始调查审批', continue: '继续验证审批', functional_review: '功能验证异常审批', manual_delivery: '人工交付审批',
+  edit_policy: '开发前策略审批', investigation: '开始调查审批', continue: '继续验证审批', functional_review: '功能验证异常审批', manual_delivery: '人工交付审批',
 };
 const actions: Record<string, string> = { open_pr: '提交 PR', merge: '合并', release: '发布', rollback: '回滚' };
 function requestTitle(request: RecordItem) {

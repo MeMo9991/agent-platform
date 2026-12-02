@@ -24,7 +24,7 @@ test('development Git proof checks repository, ancestor, clean HEAD and nonempty
     const run = { id: 'run-1', taskId: 'task-1', iteration: 1, stage: 'develop' as const,
       status: 'running' as const, priority: 0, attempt: 1, createdAt: new Date().toISOString() };
     const manager = createGitWorkspaceManager({ 'agent-platform': { path: repo,
-      remote: 'https://github.com/MeMo9991/agent-platform.git' } }, join(directory, 'runtime'), () => 'agent-platform');
+      remote: 'https://github.com/MeMo9991/agent-platform.git', fetchTarget: async cwd => git(cwd, 'rev-parse', 'HEAD') } }, join(directory, 'runtime'), () => 'agent-platform');
     await assert.rejects(manager.prepare({ ...run, id: '../escape' }), /safe clone name/);
     const workspace = await manager.prepare(run);
     assert.ok(existsSync(join(workspace.path, '.git')));
@@ -45,6 +45,7 @@ test('development Git proof checks repository, ancestor, clean HEAD and nonempty
     assert.equal(proof.baseSha, workspace.baseSha);
     assert.equal(proof.commitSha, git(workspace.path, 'rev-parse', 'HEAD'));
     assert.match(readFileSync(proof.diffRef, 'utf8'), /after/);
+    assert.match(proof.diff!, /after/);
     await manager.verifyAfterChecks!(execution, proof.commitSha);
     writeFileSync(join(workspace.path, 'file.txt'), 'final\n');
     git(workspace.path, 'add', '.'); git(workspace.path, 'commit', '-qm', 'follow-up');

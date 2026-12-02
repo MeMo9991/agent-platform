@@ -21,5 +21,6 @@ export function buildQoderSystemPrompt(request: z.infer<typeof runRequest>, dire
     ...(request.stage === 'investigate' ? [read('investigate')] : []),
     ...(request.stage === 'develop' ? [read('develop')] : []),
     ...(request.stage === 'functional_verify' ? [read('functional-verify')] : []),
-    ...(request.stage === 'review' ? [read('review')] : [])].join('\n');
+    ...(request.stage === 'review' ? [read('review')] : []),
+    ...(request.outputProtocol === 1 ? [read('worker-output')] : [])].join('\n');
 }

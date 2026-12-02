@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
 import { autoPrDiffAllowed, autoPrMandate, autoPrPathsAllowed, autoPrRuleRef } from '../src/authorization/auto-pr.js';
 import { createStage5OpenChange } from '../src/authorization/stage5-open-change.js';
+import { resolveReview } from '../src/authorization/policy/config.js';
 import { gitDelivery } from '../src/repository-ci/providers/git-delivery.js';
 import { createEventLoopWithFinder as createEventLoop } from './kernel-fixture.js';
 import { planRoute } from '../src/agent/kernel/task-loop.js';
@@ -108,7 +109,8 @@ test('submission API accepts code-change text without a selector and rejects a f
   } finally { await server?.stop(); store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('verified ordinary diff waits for PR approval before any push and merge still needs scope', async () => {
+for (const authority of ['legacy', 'automatic', 'manual'] as const) test(`verified ${authority} diff waits for PR approval before any push and merge still needs scope`, async () => {
+  const reviewPolicy = authority === 'legacy' ? undefined : resolveReview({ mode: 'enforce', contentDeny: ['feature = 2'] }, 'v1');
   const directory = mkdtempSync(join(tmpdir(), 'auto-pr-'));
   const store = new SqliteStore(':memory:', { [event.sourceId]: [] });
   const git = (...args: string[]) => execFileSync('git', args, { cwd: directory, encoding: 'utf8' }).trim();
@@ -120,6 +122,12 @@ test('verified ordinary diff waits for PR approval before any push and merge sti
     writeFileSync(join(directory, 'src/feature.ts'), 'export const feature = 1;\n');
     git('add', '.'); git('commit', '-qm', 'base');
     const baseSha = git('rev-parse', 'HEAD');
+    let developmentBase = baseSha;
+    if (authority === 'manual') {
+      writeFileSync(join(directory, 'src/previous-fix.ts'), 'export const previousFix = 1;\n');
+      git('add', '.'); git('commit', '-qm', 'earlier repair round');
+      developmentBase = git('rev-parse', 'HEAD');
+    }
     writeFileSync(join(directory, 'src/feature.ts'), 'export const feature = 2;\n');
     git('add', '.'); git('commit', '-qm', 'change');
     const sourceSha = git('rev-parse', 'HEAD');
@@ -132,46 +140,65 @@ test('verified ordinary diff waits for PR approval before any push and merge sti
       undefined, false, 'qoder', at, true);
     assert.throws(() => store.saveTask(plan.task!), /intake route/);
     store.commitRoute(eventId, { ...plan, taskId: 'task', task: { ...plan.task!, id: 'task' },
-      investigationApproval: { ...plan.investigationApproval!, taskId: 'task' }, subscriptions: [] }, at);
-    const fixture = { ...store.getTask('task')!, state: 'ready_to_merge', baseRef: baseSha };
+      investigationApproval: { ...plan.investigationApproval!, taskId: 'task' },
+      policyDecision: plan.policyDecision && { ...plan.policyDecision, taskId: 'task' }, subscriptions: [] }, at);
+    const fixture = { ...store.getTask('task')!, state: 'ready_to_merge', baseRef: baseSha,
+      mandate: authority === 'manual' ? { ...mandate, authority: { kind: 'human_approval', approvalRef: 'scope' } } : mandate };
     store.db.prepare("UPDATE task SET state='ready_to_merge',base_ref=?,payload_json=? WHERE id='task'")
       .run(baseSha, JSON.stringify(fixture));
     for (const stage of ['develop', 'verify', 'review'] as const) store.saveRun({ id: stage,
       taskId: 'task', iteration: 1, stage, status: 'succeeded', priority: 0, attempt: 0,
       commitSha: sourceSha, workspaceRef: directory, createdAt: at });
     store.saveRecord({ id: 'development', taskId: 'task', runId: 'develop', kind: 'development',
-      baseSha, commitSha: sourceSha, diffRef: 'fixture', postCheckVerified: true, at });
+      baseSha: developmentBase, commitSha: sourceSha, diffRef: 'fixture', postCheckVerified: true, at });
     store.saveRecord({ id: 'check', taskId: 'task', runId: 'verify', kind: 'check', subjectSha: sourceSha,
       command: 'npm', args: ['test'], timeoutMs: 1000, startedAt: at, endedAt: at,
       result: 'passed', exitCode: 0, logRef: 'fixture', terminationConfirmed: true, at });
     store.saveRecord({ id: 'review-record', taskId: 'task', runId: 'review', kind: 'review',
       iteration: 1, subjectSha: sourceSha, verdict: 'pass', findings: [], at });
     let pushes = 0;
+    const customTitle = authority === 'manual' ? 'BOM-11480050 修复增量计算路线' : undefined;
     const host: CodeHost = { repoKey: repo.repoKey, provider: 'github',
       async readTarget() { return targetSha; }, async readChecks() { return []; },
       async readBranch() { return undefined; },
       async readRequiredChecks() { return ['verify']; }, async findChangeByBranch() { return undefined; },
-      async openChange() { return { provider: 'github', repoKey: repo.repoKey, id: '2', sourceSha, targetSha }; },
+      async openChange(input) {
+        assert.equal(input.title, customTitle ?? fixture.title);
+        assert.equal(input.sourceSha, sourceSha);
+        return { provider: 'github', repoKey: repo.repoKey, id: '2', sourceSha, targetSha };
+      },
       async readChange(change) { return { change, state: 'open', sourceSha, targetSha,
         checks: [{ repoKey: repo.repoKey, commitSha: sourceSha, name: 'verify',
           status: 'completed', conclusion: 'success' }], gate: 'ready', observedAt: at }; },
       async merge() { throw new Error('Merge must stay manual'); } };
     const coordinator = createKernelCoordinator(store, {}, 'v1', 'intake', 'qoder', [repo.repoKey],
-      { find: () => ({ candidates: [], complete: true }) });
+      { find: () => ({ candidates: [], complete: true }) }, undefined, {}, reviewPolicy);
     const service = createStage5OpenChange(store, coordinator.submitInput, { [repo.repoKey]: repo }, { [repo.repoKey]: host },
       { async prepare() { throw new Error('unexpected'); }, async verifyAfterChecks() {} },
-      'v1', { ...gitDelivery, async pushBranch() { pushes++; } }, new Set([repo.repoKey]));
+      'v1', { ...gitDelivery, async readDiff(cwd, reviewedBase, sha) {
+        assert.equal(reviewedBase, baseSha);
+        const result = await gitDelivery.readDiff(cwd, reviewedBase, sha);
+        if (authority === 'manual') assert.ok(result.changed.includes('src/previous-fix.ts'));
+        return result;
+      }, async verifyTargetDiff(_repo, _cwd, reviewedBase) { assert.equal(reviewedBase, baseSha); },
+      async pushBranch(_repo, _cwd, pushedSha) { assert.equal(pushedSha, sourceSha); pushes++; } }, new Set([repo.repoKey]), reviewPolicy);
     const version = () => Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('task')?.version);
     assert.equal(store.hasActionApproval({ taskId: 'task', action: 'open_pr', sourceSha,
       targetBranch: 'main', targetSha, policyVersion: 'v1' }), false);
     const request = await service.prepare('task', version());
     assert.equal(request.kind, 'action_request');
+    if (reviewPolicy) {
+      const record = store.getRecord(request.requestId!);
+      assert.equal(record?.kind, 'approval_request');
+      assert.deepEqual((record as { request: { policy: { ruleIds: string[] } } }).request.policy.ruleIds,
+        ['authorization:action', 'content-deny']);
+    }
     assert.equal(store.getTask('task')?.state, 'waiting_human');
     await assert.rejects(service.submitOpen('task', version()));
     assert.equal(pushes, 0);
     await coordinator.onSignal({ kind: 'human_response', response: { kind: 'approval_decision',
       value: { requestId: request.requestId!, decision: 'approve', actor: { kind: 'human', id: 'owner' },
-        at, idempotencyKey: 'approve-open-pr' } } });
+        at, idempotencyKey: 'approve-open-pr', changeTitle: customTitle ?? '   ' } } });
     assert.equal((await service.prepare('task', version())).kind, 'ready');
     assert.deepEqual(await service.submitOpen('task', version()), { kind: 'queued' });
     assert.equal(pushes, 0);

@@ -49,7 +49,8 @@ test('event ingress preserves facts, deduplicates by source identity and survive
     const ingress = createEventIngress(store, allowedMetaDataFields);
     const first = await ingress.accept(event);
     assert.equal(first.duplicate, false);
-    assert.deepEqual(await ingress.accept({ ...event, body: 'changed with same revision' }), { eventId: first.eventId, duplicate: true });
+    await assert.rejects(ingress.accept({ ...event, body: 'changed with same revision' }), /revision conflict/);
+    assert.equal(store.get(first.eventId)?.body, event.body);
     assert.equal(store.get(first.eventId)?.body, event.body);
     assert.equal(store.get(first.eventId)?.attachments[0]?.sourceRef, 'page/shot');
     assert.equal((await ingress.accept({ ...event, sourceId: 'another' })).duplicate, false);
@@ -94,12 +95,12 @@ test('migration is idempotent, future schema rejected, transactions roll back', 
   const path = join(directory, 'test.sqlite3');
   const store = new SqliteStore(path);
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get()?.user_version, 14);
+    assert.equal(store.db.prepare('PRAGMA user_version').get()?.user_version, 15);
     assert.throws(() => store.transaction(() => { store.db.exec("INSERT INTO event_source VALUES ('x','page','ref',NULL,1)"); throw new Error('fail'); }));
     assert.equal(store.db.prepare('SELECT count(*) AS n FROM event_source').get()?.n, 0);
   } finally { store.close(); }
   const reopened = new SqliteStore(path);
-  reopened.db.exec('PRAGMA user_version=15');
+  reopened.db.exec('PRAGMA user_version=16');
   reopened.close();
   try { assert.throws(() => new SqliteStore(path), /future database version/); }
   finally { rmSync(directory, { recursive: true, force: true }); }

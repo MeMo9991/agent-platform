@@ -3,7 +3,6 @@ import type { AttachmentReader } from '../../event/model.js';
 import { SqliteStore } from '../../storage/sqlite/store.js';
 import type { PlatformConfig } from '../../configuration/config.js';
 import { readConfigDocuments, validateConfiguredDocuments, type LegacyConfigPaths } from '../../configuration/documents.js';
-import { resolveDeliveryPolicy } from '../../configuration/delivery-policy.js';
 import { requireSourceAdapter, sourceAdapters, type SourceAdapter } from '../source-adapters.js';
 import { startSchedules } from './scheduler.js';
 import type { ScheduleConfig, TaskHandler } from '../../configuration/schedules.js';
@@ -32,7 +31,7 @@ export function startConfiguredSchedules(paths: LegacyConfigPaths & { database: 
 export function createScheduledRuntime(database: string, configured: PlatformConfig, schedule: ScheduleConfig,
   authorizationHeaders: () => Promise<HeadersInit>, onError: (taskId: string, error: unknown) => void,
   request: typeof fetch = fetch, adapters: Readonly<Record<string, SourceAdapter>> = sourceAdapters) {
-  const platform = withScheduledSources(resolveDeliveryPolicy(configured, schedule), schedule, adapters);
+  const platform = withScheduledSources(configured, schedule, adapters);
   const metadata: Record<string, readonly string[]> = Object.fromEntries(platform.sources.map(source =>
     [source.id, requireSourceAdapter(adapters, source.kind).metadataFields]));
   const sourceRepoKeys = Object.fromEntries(platform.sources.filter(source => source.projectKey)
@@ -57,6 +56,13 @@ export function createScheduledRuntime(database: string, configured: PlatformCon
     const ingress = createEventIngress(store, metadata);
     let stopTimers: (() => Promise<void>) | undefined;
     let stopped = false;
+    let closed = false;
+    let stopping: Promise<void> | undefined;
+    const stopScanning = () => {
+      stopped = true;
+      return stopping ??= stopTimers?.() ?? Promise.resolve();
+    };
+    const closeStore = () => { if (!closed) { closed = true; store.close(); } };
     return { store, platform, ingress, sourceRepoKeys, attachmentReaders,
       start() {
         if (stopTimers || stopped) throw new Error('Scheduled runtime already started or stopped');
@@ -71,7 +77,9 @@ export function createScheduledRuntime(database: string, configured: PlatformCon
         }
         stopTimers = startSchedules(schedule, handlers, onError);
       },
-      async stop() { if (stopped) return; stopped = true; try { await stopTimers?.(); } finally { store.close(); } },
+      stopScanning,
+      closeStore,
+      async stop() { try { await stopScanning(); } finally { closeStore(); } },
     };
 
   } catch (error) { store.close(); throw error; }

@@ -6,10 +6,12 @@ import { claimStop, recordStopResult, type StopExecutionStore } from '../kernel/
 import type { Task, TaskMandate } from '../task/model.js';
 import type { AgentRunner, Run, WorkspaceManager } from './model.js';
 import { z } from 'zod';
+import { readWorkerOutcome, workerOutputId, type WorkerOutputStore, type WorkerOutputReceipt } from './output-ingress.js';
+export { parseReviewOutput } from './output.js';
 import { bindingOfRun, reviewEvidence, functionalVerificationEvidence, type executionAttestation, type developmentEvidence,
   type verificationEvidence, type agentSnapshot } from './model.js';
 import type { SkillLoader } from '../../skills/model.js';
-import { decide, policyWarning, shouldWarn } from '../../authorization/policy/evaluate.js';
+import { editPolicyCheck } from '../kernel/task-workflow-inputs.js';
 import type { ResolvedReview } from '../../authorization/policy/config.js';
 import type { TaskRecord } from '../task/model.js';
 import type { SourceFact } from '../../event/model.js';
@@ -25,29 +27,6 @@ export interface VerifyPlan {
   cacheKeyFiles: readonly string[];
 }
 const defaultVerifyPlan: VerifyPlan = { mode: 'agent', workspace: 'clone', prepare: [], env: {}, cacheKeyFiles: [] };
-const questionOutput = z.object({ kind: z.literal('question'), prompt: z.string().trim().min(1).max(2000) }).strict();
-function parseQuestionOutput(summary: string): string | undefined {
-  for (const candidate of [summary, summary.trim().split(/\r?\n/).at(-1)!]) {
-    try { const prompt = questionOutput.safeParse(JSON.parse(candidate)).data?.prompt; if (prompt) return prompt; }
-    catch { /* A conclusion may precede the final question line. */ }
-  }
-  return undefined;
-}
-export function parseReviewOutput(summary: string): z.infer<typeof reviewEvidence> {
-  try { return reviewEvidence.parse(JSON.parse(summary)); }
-  catch { /* Qoder may wrap its structured result in one JSON code block. */ }
-  const lines = summary.split(/\r?\n/);
-  const fences = lines.flatMap((line, index) => line.startsWith('```') ? [index] : []);
-  if (!fences.length) {
-    const starts = lines.flatMap((line, index) => line.startsWith('{') ? [index] : []);
-    if (starts.length !== 1) throw new Error('Review result has no unique final JSON object');
-    return reviewEvidence.parse(JSON.parse(lines.slice(starts[0]!).join('\n')));
-  }
-  if (fences.length !== 2 || !/^```json[ \t]*$/.test(lines[fences[0]!]!) ||
-      !/^```[ \t]*$/.test(lines[fences[1]!]!) || fences[1]! <= fences[0]! + 1)
-    throw new Error('Review result has no unique JSON code block');
-  return reviewEvidence.parse(JSON.parse(lines.slice(fences[0]! + 1, fences[1]!).join('\n')));
-}
 export interface ExecutionBoundary {
   attest(input: { runId: string; repoKey: string; workspacePath: string; mode: 'read' | 'write';
     mandate: TaskMandate; agentRequired?: boolean; checkWorkspacePath?: string;
@@ -64,7 +43,7 @@ export interface ExecutionBoundary {
     logRef: string; terminationConfirmed: boolean } | undefined>;
   release?(proof: ExecutionAttestation): Promise<void>;
 }
-export interface WorkerStore extends StopExecutionStore {
+export interface WorkerStore extends StopExecutionStore, WorkerOutputStore {
   claimRun(workerId: string, at: string, leaseUntil: string, limits: {
     maxConcurrentRuns: number; perRepoConcurrentRuns: number; perAgentConcurrentRuns: number; reservedHumanResume: number;
   }, agentKinds: readonly string[], stages?: readonly Run['stage'][],
@@ -387,12 +366,14 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
     return { path, bytes: size };
   }
   async function completeRun(run: Run, snapshot: Extract<z.infer<typeof agentSnapshot>, { kind: 'finished' }>,
-    recovered = false): Promise<void> {
+    recovered = false, output?: WorkerOutputReceipt): Promise<void> {
+    const successful = snapshot.exitCode === 0 && output?.outcome?.kind !== 'failed';
+    const error = output?.outcome?.kind === 'failed' ? output.outcome.reason.slice(0, 2048) : snapshot.error;
     let development: z.infer<typeof developmentEvidence> | undefined;
     let verification: z.infer<typeof verificationEvidence> | undefined;
     let functionalVerification: z.infer<typeof functionalVerificationEvidence> | undefined;
     let review: z.infer<typeof reviewEvidence> | undefined;
-    if ((run.stage === 'develop' || run.stage === 'verify') && snapshot.exitCode === 0 && snapshot.resultRef) {
+    if ((run.stage === 'develop' || run.stage === 'verify') && successful && snapshot.resultRef) {
       try {
         const task = input.store.getTask(run.taskId);
         if (!task || !run.execution || run.execution.mode !== (run.stage === 'develop' ? 'write' : 'read') ||
@@ -485,15 +466,14 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
           at: new Date().toISOString() });
       }
     }
-    if (run.stage === 'review' && snapshot.exitCode === 0 && snapshot.resultRef && run.sessionId && run.commitSha) {
+    if (run.stage === 'review' && successful && snapshot.resultRef && run.sessionId && run.commitSha) {
       try {
         const runner = run.agentKind ? input.runners[run.agentKind] : undefined;
         if (!runner?.resultSummary || !run.execution || run.execution.mode !== 'read' ||
             run.execution.workspacePath !== run.workspaceRef || !input.workspace.verifyAfterChecks)
           throw new Error('Review session or isolation proof is missing');
-        const summary = await runner.resultSummary(run.id, run.sessionId, snapshot.resultRef);
-        if (Buffer.byteLength(summary, 'utf8') > 65_536) throw new Error('Review result exceeds limit');
-        review = parseReviewOutput(summary);
+        if (output?.outcome?.kind !== 'completed') throw new Error('Review report is missing');
+        review = reviewEvidence.parse(output.outcome.report);
         if (review.subjectSha !== run.commitSha) throw new Error('Review result names another SHA');
         await input.workspace.verifyAfterChecks(run, run.commitSha);
       } catch (error) {
@@ -503,15 +483,14 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
           at: new Date().toISOString() });
       }
     }
-    if (run.stage === 'functional_verify' && snapshot.exitCode === 0 && snapshot.resultRef && run.sessionId && run.commitSha) {
+    if (run.stage === 'functional_verify' && successful && snapshot.resultRef && run.sessionId && run.commitSha) {
       try {
         const runner = run.agentKind ? input.runners[run.agentKind] : undefined;
         if (!runner?.resultSummary || !run.execution || run.execution.mode !== 'read' ||
             run.execution.workspacePath !== run.workspaceRef || !input.workspace.verifyAfterChecks)
           throw new Error('Functional verification session or isolation proof is missing');
-        const summary = await runner.resultSummary(run.id, run.sessionId, snapshot.resultRef);
-        if (Buffer.byteLength(summary, 'utf8') > 8192) throw new Error('Functional verification result exceeds limit');
-        functionalVerification = functionalVerificationEvidence.parse(JSON.parse(summary));
+        if (output?.outcome?.kind !== 'completed') throw new Error('Functional verification report is missing');
+        functionalVerification = functionalVerificationEvidence.parse(output.outcome.report);
         if (functionalVerification.subjectSha !== run.commitSha)
           throw new Error('Functional verification names another SHA');
         await input.workspace.verifyAfterChecks(run, run.commitSha);
@@ -525,12 +504,12 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
     try {
       if (recovered) await input.coordinator.onSignal({ kind: 'recovery', taskId: run.taskId, runId: run.id, binding: bindingOfRun(run),
         observation: { kind: 'finished', sessionId: run.sessionId!, exitCode: snapshot.exitCode,
-          resultRef: snapshot.resultRef, error: snapshot.error, development, verification,
-          functionalVerification, review } });
+          resultRef: snapshot.resultRef, error, ...(output?.outcome?.kind === 'failed' ? { workerStatus: 'failed' as const } : {}), development, verification,
+          functionalVerification, review } }, output && `${output.id}:recovered`);
       else await input.coordinator.onSignal({ kind: 'agent_event', taskId: run.taskId, binding: bindingOfRun(run),
-        event: { kind: 'result', runId: run.id, status: snapshot.exitCode === 0 ? 'succeeded' : 'failed',
-          exitCode: snapshot.exitCode, resultRef: snapshot.resultRef, error: snapshot.error,
-          development, verification, functionalVerification, review } });
+        event: { kind: 'result', runId: run.id, status: successful ? 'succeeded' : 'failed',
+          exitCode: snapshot.exitCode, resultRef: snapshot.resultRef, error,
+          development, verification, functionalVerification, review } }, output && `${output.id}:result`);
     } finally {
       if (run.workspaceRef) await rm(resolve(run.workspaceRef, '.git', 'agent-input'), { recursive: true, force: true });
       if (run.execution) await input.boundary.release?.(run.execution);
@@ -538,13 +517,30 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
   }
   async function settleFinishedRun(run: Run, runner: AgentRunner | undefined,
     snapshot: Extract<z.infer<typeof agentSnapshot>, { kind: 'finished' }>, recovered = false): Promise<void> {
-    if (!input.store.openQuestionForRun(run.id) && (run.stage === 'investigate' || run.stage === 'develop') &&
-        snapshot.exitCode === 0 && snapshot.resultRef && run.sessionId && runner?.resultSummary) {
-      const prompt = parseQuestionOutput(await runner.resultSummary(run.id, run.sessionId, snapshot.resultRef));
-      if (prompt) await input.coordinator.onSignal({ kind: 'agent_event', taskId: run.taskId, binding: bindingOfRun(run),
-        event: { kind: 'question', runId: run.id, questionId: randomUUID(), prompt } });
+    let output: WorkerOutputReceipt | undefined;
+    if (snapshot.exitCode === 0 && (runner?.resultSummary || run.outputProtocol === 1)) {
+      try {
+        if (!runner || !snapshot.resultRef) throw new Error('Worker final result reference is missing');
+        output = await readWorkerOutcome(input.store, run, runner, snapshot.resultRef);
+        if (output.error) throw new Error(output.error);
+        const outcome = output.outcome!;
+        if (outcome.kind === 'needs_input' && !input.store.openQuestionForRun(run.id))
+          await input.coordinator.onSignal({ kind: 'agent_event', taskId: run.taskId, binding: bindingOfRun(run),
+            event: { kind: 'question', runId: run.id, questionId: `${output.id}:question`, prompt: outcome.prompt } },
+          `${output.id}:question`);
+      } catch (error) {
+        let confirmed = false;
+        try {
+          const durable = run.sessionId && await runner?.readDurable?.(run.id, run.sessionId);
+          confirmed = !!durable && durable.kind === 'finished' && durable.runId === run.id;
+        } catch { /* A result read failure cannot establish process termination. */ }
+        if (confirmed && run.execution) await input.boundary.release?.(run.execution);
+        input.coordinator.onWorkerFailure(run, error instanceof Error ? error.message : 'Worker result could not be parsed',
+          'pause', !confirmed);
+        return;
+      }
     }
-    if (!input.store.openQuestionForRun(run.id)) { await completeRun(run, snapshot, recovered); return; }
+    if (!input.store.openQuestionForRun(run.id)) { await completeRun(run, snapshot, recovered, output); return; }
     if (!run.sessionId || !runner?.readDurable) {
       if (recovered) await input.coordinator.onSignal({ kind: 'recovery', taskId: run.taskId, runId: run.id, binding: bindingOfRun(run),
         observation: { kind: 'unknown', reason: 'Question process has no durable termination evidence' } });
@@ -577,7 +573,7 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
     }
     if (recovered) await input.coordinator.onSignal({ kind: 'recovery', taskId: run.taskId, runId: run.id, binding: bindingOfRun(run),
       observation: { kind: 'finished', sessionId: run.sessionId, exitCode: durable.exitCode } });
-    else input.coordinator.onQuestionProcessEnded(run, run.sessionId);
+    else input.coordinator.onQuestionProcessEnded(run, run.sessionId, `${workerOutputId(run)}:question-ended`);
   }
   return { async processStop(): Promise<void> {
     const message = claimStop(input.store, busyTasks);
@@ -611,13 +607,12 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
     const at = new Date();
     const claimed = input.store.claimRun(workerId, at.toISOString(),
       new Date(at.getTime() + input.maxRunMs + 60_000).toISOString(), input.limits, Object.keys(input.runners),
-      input.enabledStages, (run, task) => run.stage !== 'verify' ||
-        verifyPlanFor(task.repoKey).mode === 'platform' || input.agentVerifyEnabled !== false);
+      input.enabledStages, (run, task) => !busyTasks.has(task.id) && (run.stage !== 'verify' ||
+        verifyPlanFor(task.repoKey).mode === 'platform' || input.agentVerifyEnabled !== false));
     if (!claimed) return false;
     const task = input.store.getTask(claimed.taskId);
     if (!task) { input.coordinator.onWorkerFailure(claimed, 'Task is missing', 'pause'); return true; }
     const verifyPlan = claimed.stage === 'verify' ? verifyPlanFor(task.repoKey) : undefined;
-    if (verifyPlan?.mode === 'platform') return await startPlatformVerify(claimed, task, verifyPlan);
     let launchedSession: string | undefined;
     let launchedRunner: AgentRunner | undefined;
     let executionRun = claimed;
@@ -629,6 +624,7 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
     let attachmentDirectory: string | undefined;
     busyTasks.add(task.id);
     try {
+      if (verifyPlan?.mode === 'platform') return await startPlatformVerify(claimed, task, verifyPlan);
       const runner = claimed.agentKind && input.runners[claimed.agentKind];
       if (!runner || !claimed.agentKind || !input.enabledAgents.includes(claimed.agentKind) ||
           runner.capabilities().start !== 'supported') throw new Error('Agent runner is unavailable or unverified');
@@ -643,25 +639,10 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
         if (claimed.execution) await input.boundary.release?.(claimed.execution);
       }
       const mode = claimed.stage === 'develop' ? 'write' : 'read';
-      const risk = mode === 'write' ? input.riskPolicy?.assess(task, claimed) ?? 'unknown' : 'low';
-      const riskRank = { low: 0, medium: 1, high: 2, unknown: 3 } as const;
-      if (mode === 'write' && (!task.mandate.allowedActions.includes('edit') ||
-          task.mandate.repoKey !== task.repoKey ||
-          (input.policyVersion && task.mandate.policyVersion !== input.policyVersion) ||
-          risk === 'unknown' || riskRank[risk] > riskRank[task.mandate.maxAutoRisk]))
-        throw new Error('Edit Mandate does not authorize this repository');
-      if (mode === 'write') {
-        const context = { gate: 'edit' as const, repoKey: task.repoKey, taskId: task.id, runId: claimed.id };
-        const policy = decide(context, input.reviewPolicy);
-        if (shouldWarn(policy) && policy) {
-          const at = new Date().toISOString();
-          if (!input.store.hasPolicyWarning(task.id, policy.decision.ruleId, 'edit'))
-            input.store.saveRecord({ id: randomUUID(), taskId: task.id, runId: claimed.id, at,
-              kind: 'policy_warning', ...policyWarning(context, policy) });
-        }
-        if (policy?.enforced && policy.decision.effect === 'deny')
-          throw new Error(`Policy denied edit: ${policy.decision.reason}`);
-      }
+      const checkEdit = (current: Task) => input.coordinator.submitInput(editPolicyCheck.create<boolean>({
+        runId: claimed.id, binding: bindingOfRun(claimed),
+        risk: input.riskPolicy?.assess(current, claimed) ?? 'unknown' }, 'worker'));
+      if (mode === 'write' && !checkEdit(task)) return true;
       // 临时关闭自定义 Skill 加载：不读取 skills/<stage>/SKILL.md，也不把提示词注入 Qoder。
       // 需要恢复时取消下面注释，并同步恢复 runRequest.skill 与 system-prompt 的 {{skill}} 占位符。
       // const skill = await input.skills.load({ repoRef: input.skillRepoPath,
@@ -800,14 +781,26 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
         events: eventFacts, answers: answeredFacts,
         functionalVerificationUrl: claimed.stage === 'functional_verify'
           ? input.functionalVerificationUrls?.[task.repoKey] : undefined };
-      const reviewContract = claimed.stage === 'review'
+      const reviewContract = claimed.stage === 'review' && runner.outputProtocol !== 1
         ? `${JSON.stringify(facts)}\n\nYou are the independent reviewer, not the implementer. Do not implement, modify files, run tests, or summarize the change. Return exactly one raw JSON object and nothing else: {"subjectSha":"${claimed.commitSha}","verdict":"pass" or "block","findings":[...]}. If evidence is missing, use verdict "block".`
         : JSON.stringify(facts);
-      const request = { taskId: task.id, runId: claimed.id, stage: claimed.stage,
+      const outputProtocol = claimed.sessionId ? claimed.outputProtocol : runner.outputProtocol;
+      const request = { taskId: task.id, runId: claimed.id, stage: claimed.stage, outputProtocol,
         mandate: latest.mandate, repoKey: latest.repoKey, workspace,
         input: { kind: 'task' as const, runId: claimed.id, prompt: reviewContract,
           sourceEventIds: initialEventIds }, execution: attestation,
         attachmentPaths, timeoutMs: input.maxRunMs };
+      if (mode === 'write') {
+        const current = input.store.getTask(task.id);
+        if (!current || current.iteration !== claimed.iteration || current.state !== 'developing' ||
+            JSON.stringify(current.mandate) !== JSON.stringify(latest.mandate))
+          throw new Error('Task or Mandate changed before CLI start');
+        if (!checkEdit(current)) {
+          await input.boundary.release?.(attestation);
+          if (attachmentDirectory) await rm(attachmentDirectory, { recursive: true, force: true });
+          return true;
+        }
+      }
       let started: Awaited<ReturnType<AgentRunner['start']>> | { kind: 'unsupported' };
       if (humanResume && claimed.sessionId && runner.capabilities().resume === 'supported' &&
           runner.capabilities().send === 'supported')
@@ -822,7 +815,7 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
       }
       launchedSession = started.sessionId;
       launchedRunner = runner;
-      const running = { ...claimed, sessionId: started.sessionId, workspaceRef: workspace.path,
+      const running = { ...claimed, outputProtocol, sessionId: started.sessionId, workspaceRef: workspace.path,
         ...(startedNewSession ? { model: started.model } : {}),
         commitSha: workspace.baseSha, execution: attestation };
       input.store.replaceRun(running, 'running');

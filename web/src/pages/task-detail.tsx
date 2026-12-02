@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { Diff, Hunk, parseDiff } from 'react-diff-view';
 import 'react-diff-view/style/index.css';
-import { RiCheckLine, RiCloseLine, RiEditLine, RiFileCopyLine, RiPauseLine, RiPlayLine, RiRefreshLine, RiRestartLine } from '@remixicon/react';
+import { RiCheckLine, RiCloseLine, RiEditLine, RiFileCopyLine, RiPauseLine, RiPlayLine, RiQuestionLine, RiRefreshLine, RiRestartLine, RiUserSmileLine } from '@remixicon/react';
 import { api } from '../app/api';
 import { Badge, Button, Card } from '../components/ui';
+import { Input } from '@/components/base/input/input';
 import { Chip } from '@/components/base/badges/chip';
 import { Tab, TabList, TabPanel, Tabs } from '@/components/base/tabs/tabs';
 import type { Detail, RecordItem, ReviewFinding, Run } from '../shared/types';
@@ -119,6 +120,30 @@ function PublishedFinding({ finding }: { finding: RecordItem }) {
   </dl>;
 }
 
+function WorkerConclusion({ taskId, runId }: { taskId: string; runId: string }) {
+  const id = useId();
+  const [open, setOpen] = useState(false);
+  const [content, setContent] = useState<string>();
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  async function load() {
+    setLoading(true); setError('');
+    try {
+      const result = await api<{ content: string }>(
+        `/api/tasks/${encodeURIComponent(taskId)}/runs/${encodeURIComponent(runId)}/conclusion`);
+      setContent(result.content);
+    } catch (cause) { setError(String(cause)); }
+    finally { setLoading(false); }
+  }
+  return <><button type="button" className="task-development-toggle" aria-expanded={open} aria-controls={id}
+    onClick={() => { setOpen(!open); if (!open && content === undefined && !loading) void load(); }}>输出结论</button>
+    <div id={id} hidden={!open}>
+      {loading && <p className="muted">读取中…</p>}
+      {error && <p role="alert" className="error">{error}</p>}
+      {content && <p className="task-worker-conclusion">{content}</p>}
+    </div></>;
+}
+
 function DevelopmentDiff({ record }: { record: RecordItem }) {
   const [open, setOpen] = useState(false);
   const [preview, setPreview] = useState<{ content: string; baseSha: string; commitSha: string }>();
@@ -199,6 +224,7 @@ function ReviewStageDetails({ review, records, nextRun, canInspect }: { review: 
 function HumanAction({ taskId, version, record, onDone }: { taskId: string; version: number;
   record: RecordItem; onDone: () => void }) {
   const [content, setContent] = useState('');
+  const [changeTitle, setChangeTitle] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [decisionKey, setDecisionKey] = useState(() => crypto.randomUUID());
@@ -209,7 +235,9 @@ function HumanAction({ taskId, version, record, onDone }: { taskId: string; vers
       await api(`/api/tasks/${encodeURIComponent(taskId)}/${isQuestion ? 'answers' : 'approvals'}`,
         { method: 'POST', body: { expectedVersion: version, value: isQuestion
           ? { questionId: record.id, content, idempotencyKey: decisionKey }
-          : { requestId: record.request?.id ?? record.id, decision: approval, idempotencyKey: decisionKey } } });
+          : { requestId: record.request?.id ?? record.id, decision: approval, idempotencyKey: decisionKey,
+              ...(approval === 'approve' && record.request?.kind === 'action' && record.request.action === 'open_pr' && changeTitle.trim()
+                ? { changeTitle: changeTitle.trim() } : {}) } } });
       onDone();
     } catch (cause) { setError(String(cause)); }
     finally { setBusy(false); }
@@ -218,6 +246,7 @@ function HumanAction({ taskId, version, record, onDone }: { taskId: string; vers
     release: '发布', rollback: '回滚' };
   const action = record.request?.action;
   const actionText = action ? actionLabels[action] ?? action
+    : record.request?.kind === 'edit_policy' ? '开始开发'
     : record.request?.kind === 'investigation' ? '开始调查'
       : record.request?.kind === 'functional_review' ? '跳过本次功能验收，进入 review'
       : record.request?.proposedMandate?.allowedActions.join('、');
@@ -227,11 +256,12 @@ function HumanAction({ taskId, version, record, onDone }: { taskId: string; vers
       <Chip color="gray" variant="caption">{isQuestion ? 'Agent 提问'
         : record.request?.kind === 'action' ? '动作审批'
           : record.request?.kind === 'investigation' ? '开始调查审批'
+          : record.request?.kind === 'edit_policy' ? '开发前策略审批'
           : record.request?.kind === 'continue' ? '继续验证审批'
             : record.request?.kind === 'functional_review' ? '功能验证异常审批'
             : record.request?.kind === 'manual_delivery' ? (record.request.verificationSkipped
               ? '未验证人工移交审批' : '人工交付审批') : '范围变更'}</Chip></div>
-    {(record.request?.kind === 'continue' || record.request?.kind === 'manual_delivery' ||
+    {(record.request?.kind === 'edit_policy' || record.request?.kind === 'continue' || record.request?.kind === 'manual_delivery' ||
       record.request?.kind === 'functional_review' || record.request?.kind === 'investigation') && record.request.reason &&
       <p className="task-review-summary">{record.request.reason}</p>}
     {record.prompt && <p className="task-review-summary">{record.prompt}</p>}
@@ -245,6 +275,12 @@ function HumanAction({ taskId, version, record, onDone }: { taskId: string; vers
       {record.request.proposedMandate?.maxAutoRisk && <div><dt>风险上限</dt><dd>{record.request.proposedMandate.maxAutoRisk}</dd></div>}
       {record.request.policyVersion && <div><dt>策略版本</dt><dd>{record.request.policyVersion}</dd></div>}
     </dl>}
+    {record.request?.kind === 'action' && action === 'open_pr' && <Input className="task-pr-title" label="PR/MR 标题（可选）" type="text" tooltip
+      size="small"
+      placeholder="输入 PR/MR 标题" errorMessage="请输入不超过 200 字的标题。"
+      leadingIcon={RiUserSmileLine} trailingIcon={RiQuestionLine}
+      value={changeTitle} maxLength={200} isDisabled={busy}
+      onChange={value => { setChangeTitle(value); setDecisionKey(crypto.randomUUID()); }} />}
     {isQuestion && !record.prompt && <QuestionReview taskId={taskId} version={version} targetId={record.id} onDone={onDone} />}
     {isQuestion ? record.prompt && <form onSubmit={submit} className="task-decision-form">
       <label>回答<textarea value={content} onChange={event => { setContent(event.target.value); setDecisionKey(crypto.randomUUID()); }} required /></label>
@@ -297,10 +333,11 @@ function Commands({ detail, actorId, onDone }: { detail: Detail; actorId: string
   const stop = detail.stopCommand;
   const stopPending = Boolean(stop && !['done', 'rejected', 'uncertain'].includes(stop.status));
   const stopLabel = stop && { pause: '暂停', cancel: '取消', complete: '标记完成', takeover: '接管' }[stop.kind];
-  const stopStatus = !stop ? '' : stop.status === 'done' ? `上次${stopLabel}请求已完成`
+  const stopStatus = !stop || stop.status === 'done' ? ''
     : stop.status === 'rejected' ? `${stopLabel}请求未执行：${stop.reason?.includes('version') ? '任务已更新，请刷新后重新决定' : stop.reason ?? '当前状态不允许执行此请求'}`
     : stop.status === 'uncertain' ? `${stopLabel}结果待核对`
     : `${stopLabel}请求已接收，正在处理`;
+  const commandStatus = (expanded && receipt) || stopStatus;
   return <div className="task-command-menu"><Button variant="secondary" size="xs" iconOnly leadingIcon={expanded ? RiCloseLine : RiEditLine}
     aria-label={expanded ? '收起任务操作' : '展开任务操作'} title={expanded ? '收起任务操作' : '展开任务操作'} aria-expanded={expanded}
     onClick={() => { setExpanded(value => !value); setError(''); setReceipt(''); }} />
@@ -334,7 +371,7 @@ function Commands({ detail, actorId, onDone }: { detail: Detail; actorId: string
       <Button type="submit" disabled={busy}>记录结果</Button></form>}
     {expanded && detail.task.owner && detail.task.owner !== actorId && <p className="muted">由 {detail.task.owner} 接管中</p>}
     {expanded && error && <p role="alert" className="error">{error.includes('version') ? '任务已更新，请刷新后重新决定' : error}</p>}
-    <p role="status">{(expanded && receipt) || stopStatus}</p>
+    {commandStatus && <p role="status">{commandStatus}</p>}
   </div>;
 }
 
@@ -406,10 +443,10 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
   const ciWork = detail?.ciWork;
   const ciActive = ciWork?.status === 'queued' || ciWork?.status === 'running';
   const ciRefreshStatus = ciActive ? '平台检查刷新已受理'
-    : ciWork?.status === 'failed' ? '平台检查刷新失败'
-    : ciWork?.status === 'done' ? '平台检查刷新完成' : '';
+    : ciWork?.status === 'failed' ? '平台检查刷新失败' : '';
   const mergedSha = detail?.records.filter(item => item.kind === 'effect' && item.action === 'merge' &&
-    item.receipt?.merged && item.receipt.observedSourceSha === latestReview?.subjectSha).at(-1)?.receipt?.mergedSha;
+    item.receipt?.merged && item.receipt.observedSourceSha === latestReview?.subjectSha).at(-1)?.receipt?.mergedSha ??
+    (reviewedCi?.mergeVerified ? reviewedCi.mergedSha : undefined);
   const pendingReview = detail?.task.state === 'waiting_human' && latestReview?.verdict === 'block'
     ? latestReview : undefined;
   const pendingFindings = Array.from({ length: pendingReview?.findingCount ?? 0 }, (_, index) => index)
@@ -420,6 +457,8 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
     item.request?.action === 'open_pr' && item.request.reviewRecordId === latestReview.id).at(-1);
   const prEffect = latestReview && detail?.records.filter(item => item.kind === 'effect' &&
     item.action === 'open_pr' && item.subjectSha === latestReview.subjectSha).at(-1);
+  const approvedPrTitle = detail?.records.find(item => item.kind === 'approval' &&
+    item.requestId === prApproval?.id && item.decision === 'approve')?.changeTitle;
   const prScopeApproval = latestReview && openDecisions.find(item => item.request?.kind === 'scope_change' &&
     item.request.sourceSha === latestReview.subjectSha && item.request.proposedMandate?.allowedActions.includes('open_pr'));
   const manualPrReady = Boolean(detail && latestReview?.verdict === 'pass' && detail.task.state === 'ready_to_merge' &&
@@ -463,7 +502,7 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
       {initialTab === 'actions' ? '← 返回待办总览' : '← 返回任务列表'}</a>
     {detail && roles.includes('command') && <Commands detail={detail} actorId={actorId} onDone={() => setRevision(value => value + 1)} />}</div>
     {error && <p role="alert" className="error">{error}</p>}
-    <div role="status">{hostResult || ciRefreshStatus}</div>
+    {(hostResult || ciRefreshStatus) && <div role="status">{hostResult || ciRefreshStatus}</div>}
     {!detail && !error && <p>正在加载…</p>}
     {detail && <><header className="detail-heading"><span className="eyebrow">任务 / {detail.task.id}</span>
       <h1 ref={heading} tabIndex={-1} title={detail.task.title}>{detail.task.title}</h1><div className="detail-meta"><Badge>{detail.task.state}</Badge>
@@ -553,8 +592,11 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
           {run.commitSha && <div><dt>提交 SHA</dt><dd><code>{run.commitSha}</code></dd></div>}
           {failureReason && <div className="task-run-reason"><dt>原因</dt><dd title={failureReason}><code>{failureReason}</code></dd></div>}
         </dl>}
+        <div className="task-run-outputs">
+        {run.hasConclusion && ['investigate', 'develop'].includes(run.stage) && <WorkerConclusion taskId={id} runId={run.id} />}
         {development?.diff?.available && !development.diff.truncated &&
           (roles.includes('command') || roles.includes('approve')) && <DevelopmentDiff record={development} />}
+        </div>
         {review && <ReviewStageDetails review={review} records={detail.records} nextRun={detail.runs[index + 1]}
           canInspect={roles.includes('command') || roles.includes('approve')} />}
       </div>; }) : <p className="muted">尚无运行</p>}
@@ -579,6 +621,7 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
           <p className="muted">审查通过后发起审批；批准后创建 PR，合并由人工操作。</p>
           <dl className="task-run-meta"><div><dt>源 SHA</dt><dd><code>{latestReview?.subjectSha}</code></dd></div>
             {prApproval && <div><dt>审批请求</dt><dd><code>{prApproval.id}</code></dd></div>}
+            {prApproval?.status === 'approved' && <div><dt>PR/MR 标题</dt><dd>{approvedPrTitle ?? detail.task.title}</dd></div>}
             {prApproval?.request?.targetBranch && <div><dt>目标分支</dt><dd><code>{prApproval.request.targetBranch}</code></dd></div>}
             {prApproval?.request?.targetSha && <div><dt>目标 SHA</dt><dd><code>{prApproval.request.targetSha}</code></dd></div>}
             {prEffect?.receipt?.changeId && <div><dt>PR/MR</dt><dd><code>{prEffect.receipt.changeId}</code></dd></div>}
@@ -589,7 +632,9 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
           {showPrDelivery && <details className="task-stage-details task-pr-delivery"><summary>CI 与合并</summary>
             {reviewedCi ? <div className="run-row task-review"><div className="task-run-heading">
               <strong>变更请求 {reviewedCi.changeId}</strong><Badge>{reviewedCi.state}</Badge>
-              <Chip color={reviewedCi.ready ? 'lime' : 'yellow'} variant="caption">门禁{reviewedCi.ready ? '通过' : '未通过'}</Chip></div>
+              <Chip color={reviewedCi.ready || reviewedCi.mergeVerified ? 'lime' : 'yellow'} variant="caption">
+                {reviewedCi.state === 'merged' ? reviewedCi.mergeVerified ? '已合并' : '已合并，待核实'
+                  : reviewedCi.state === 'closed' ? '已关闭' : `门禁${reviewedCi.ready ? '通过' : '未通过'}`}</Chip></div>
               <dl className="task-run-meta"><div><dt>源 SHA</dt><dd><code>{reviewedCi.subjectSha}</code></dd></div>
                 <div><dt>目标 SHA</dt><dd><code>{reviewedCi.targetSha}</code></dd></div>
                 <div><dt>平台状态</dt><dd>{reviewedCi.gate}</dd></div>

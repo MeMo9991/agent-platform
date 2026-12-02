@@ -56,6 +56,12 @@ for (const verdict of ['pass', 'fail', 'unverifiable'] as const)
         .get('functional')?.stage, verdict === 'pass' ? 'review' : verdict === 'fail' ? 'develop' : 'verify');
       assert.equal(store.countFunctionalFailures('task', 1), verdict === 'fail' ? 1 : 0);
       if (verdict === 'unverifiable') {
+        assert.equal(store.getRecord('functional-review-functional')?.status, 'open');
+        assert.equal(store.functionalReviewReady('task', 'functional', 1, sha), true);
+        assert.ok(store.functionalReviewRecoveryCandidates().some(row => row.runId === 'functional'));
+        await coordinator.onSignal({ kind: 'human_response', response: { kind: 'approval_decision',
+          value: { requestId: 'functional-review-functional', actor: { kind: 'human', id: 'reviewer' },
+            decision: 'reject', at: new Date().toISOString(), idempotencyKey: 'retry-instead-of-review' } } });
         const version = Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('task')?.version);
         submitLocalTaskCommand(coordinator.submitInput, { actorId: 'owner', kind: 'retry', taskId: 'task',
           expectedVersion: version, idempotencyKey: 'retry-functional', reason: 'Local service is now ready' });
@@ -176,3 +182,26 @@ test('startup can offer approval for an existing paused functional verification'
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_record WHERE kind='approval_request'").get()?.n, 1);
   } finally { store.close(); }
 });
+
+for (const verdict of ['unverifiable', 'pass'] as const)
+  test(`startup recovery for completed functional verification respects ${verdict} evidence`, async () => {
+    const { store, sha, coordinator } = interruptedFunctional('paused');
+    try {
+      const run = store.getRun('functional')!;
+      store.replaceRun({ ...run, status: 'succeeded' }, 'paused');
+      store.saveRecord({ id: 'proof', taskId: 'task', runId: 'functional', kind: 'functional_verification',
+        subjectSha: sha, verdict, reason: 'Local service unavailable', at: new Date().toISOString() });
+      assert.equal(store.functionalReviewRecoveryCandidates().length, verdict === 'unverifiable' ? 1 : 0);
+      assert.equal(store.functionalReviewReady('task', 'functional', 1, 'c'.repeat(40)), false);
+      coordinator.offerFunctionalReview('functional', 'Local service unavailable');
+      coordinator.offerFunctionalReview('functional', 'Duplicate reconciliation');
+      const request = store.getRecord('functional-review-functional');
+      if (verdict === 'pass') { assert.equal(request, undefined); return; }
+      assert.equal(request?.status, 'open');
+      await coordinator.onSignal({ kind: 'human_response', response: { kind: 'approval_decision',
+        value: { requestId: request!.id, actor: { kind: 'human', id: 'reviewer' }, decision: 'approve',
+          at: new Date().toISOString(), idempotencyKey: 'approve-completed-review' } } });
+      assert.equal(store.getTask('task')?.state, 'reviewing');
+      assert.equal(store.db.prepare("SELECT count(*) AS n FROM run WHERE stage='review'").get()?.n, 1);
+    } finally { store.close(); }
+  });

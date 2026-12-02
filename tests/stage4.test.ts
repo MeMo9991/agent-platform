@@ -365,7 +365,7 @@ test('scheduled human routing can approve investigation once and requires both r
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('task detail withholds unreviewed Agent text and returns path-free development evidence', async () => {
+test('task detail exposes sanitized questions, withholds other unreviewed text and returns path-free evidence', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'agent-platform-stage4-evidence-'));
   const store = new SqliteStore(':memory:');
   const coordinator = createKernelCoordinator(store, {}, 'p1', 'test', 'qoder', ['repo'], createTaskCandidateFinder(store));
@@ -423,7 +423,7 @@ test('task detail withholds unreviewed Agent text and returns path-free developm
     assert.equal(detail.runs[0].hasResult, undefined);
     assert.doesNotMatch(JSON.stringify(detail), /历史 Run 结论/);
     assert.equal(detail.records.find((item: any) => item.id === 'secret-progress').summary, 'Agent 记录待审查');
-    assert.equal(detail.records.find((item: any) => item.id === 'secret-question').prompt, undefined);
+    assert.match(detail.records.find((item: any) => item.id === 'secret-question').prompt, /Can you check/);
     assert.doesNotMatch(JSON.stringify(detail), /\/Users\/test|demo-secret|super-secret|progress-secret|question-secret|error-secret|check-secret|sensitive-review-value/);
     assert.equal(detail.records.find((item: any) => item.id === 'review-secret').findingCount, 1);
     assert.equal(detail.records.find((item: any) => item.id === 'review-secret').findings, undefined);
@@ -510,7 +510,7 @@ test('inbox separates human requests, active runs and abnormal stops', async () 
         status: entry.run, priority: 0, attempt: 0, createdAt: at });
     }
     store.saveRecord({ id: 'request-question', taskId: 'question', runId: 'run-question', kind: 'question',
-      status: 'open', prompt: 'question-secret', at });
+      status: 'open', prompt: 'token: question-secret', at });
     store.saveRecord({ id: 'request-approval', taskId: 'approval', kind: 'approval_request',
       status: 'open', request: { kind: 'scope_change' }, at });
     store.saveRecord({ id: 'failure', taskId: 'abnormal', runId: 'run-abnormal', kind: 'agent_report',
@@ -648,7 +648,7 @@ test('human committed code needs verified diff and isolated passing checks befor
     const prior = { id: 'human-run', taskId: 'human-task', iteration: 1, stage: 'develop' as const,
       status: 'cancelled' as const, priority: 0, attempt: 1, agentKind: 'qoder', createdAt: at };
     const workspace = createGitWorkspaceManager({ repo: { path: repo,
-      remote: 'https://github.com/example/repo.git' } }, join(directory, 'runtime'), () => 'repo');
+      remote: 'https://github.com/example/repo.git', fetchTarget: async cwd => git(cwd, 'rev-parse', 'HEAD') } }, join(directory, 'runtime'), () => 'repo');
     const clone = await workspace.prepare(prior);
     git(clone.path, 'config', 'user.email', 'test@example.test');
     git(clone.path, 'config', 'user.name', 'Test');

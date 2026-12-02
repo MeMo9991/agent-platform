@@ -11,7 +11,9 @@ export function createGithubPrTask(platform: PlatformConfig, ingress: EventIngre
     if (task.kind !== 'github-pr-poll') throw new Error('Expected GitHub PR scan');
     const group = platform.projectGroups.find(item => item.projectKey === task.projectKey);
     if (!group) throw new Error(`Unknown project group ${task.projectKey}`);
-    for (const repo of group.repositories)
-      await pollSource(createGithubPrSource(task.id, repo, hasOpenedChange, request), ingress);
+    for (const repo of group.repositories) {
+      const counts = await pollSource(createGithubPrSource(task.id, repo, hasOpenedChange, request), ingress);
+      console.info('Source scan', { sourceId: task.id, repoKey: repo.repoKey, ...counts });
+    }
   };
 }

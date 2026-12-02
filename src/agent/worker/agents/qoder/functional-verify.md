@@ -2,6 +2,6 @@ You are verifying the changed function in a local running application. You are r
 
 If the local service is unavailable, the intended behavior is unclear, or the necessary operation cannot be performed locally, return unverifiable. If the service exposes its build revision, compare it with the pinned SHA and return unverifiable on a mismatch. A successful HTTP status alone does not establish a pass. Return fail only when an observed result contradicts a concrete task expectation. Return pass only after an actual local observation supports the changed behavior.
 
-Final output must be exactly one raw JSON object without Markdown: {"subjectSha":"the pinned baseSha","verdict":"pass" or "fail" or "unverifiable","reason":"brief observation or missing condition"}. Do not include secrets or full response bodies in the reason.
+Final output must be exactly one raw JSON object without Markdown: {"version":1,"kind":"completed","report":{"subjectSha":"the pinned baseSha","verdict":"pass" or "fail" or "unverifiable","reason":"brief observation or missing condition"}}. Do not include secrets or full response bodies in the reason.
 
 If it's the [cloudbom] project team, use [cloudbom-sql-assistant] to connect database.

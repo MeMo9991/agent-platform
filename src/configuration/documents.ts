@@ -4,7 +4,6 @@ import { parseDocument } from 'yaml';
 import { z } from 'zod';
 import { id } from '../shared/model.js';
 import { platformConfig, platformFields, type PlatformConfig } from './config.js';
-import { resolveDeliveryPolicy } from './delivery-policy.js';
 import { scheduleConfig, type ScheduleConfig } from './schedules.js';
 
 export type LegacyConfigPaths = { platform: string; schedules: string };
@@ -68,9 +67,6 @@ export function validateConfiguredDocuments(platform: PlatformConfig, schedules:
         (!group.repositories.length || group.repositories.some(repo => repo.provider !== 'github')))
       throw new Error(`GitHub PR scan requires GitHub repositories in ${task.projectKey}`);
   }
-  for (const repo of platform.repositories)
-    if (repo.scheduledApprovalSources?.some(sourceId => !sourceIds.has(sourceId)))
-      throw new Error(`Scheduled approval for ${repo.repoKey} references an unknown event source`);
   if (platform.agents.some(agent => agent.enabled && agent.kind !== 'qoder'))
     throw new Error('Only Qoder is available in this stage');
 }
@@ -98,7 +94,7 @@ export function readConfigDocuments(paths: ConfigPaths, localBytes?: string) {
         if (group.verification === true) throw new Error(`Project group ${group.projectKey} must set verification.type`);
       const schedules = scheduleConfig.parse({ tasks: local.schedules });
       validateConfiguredDocuments(platform, schedules);
-      return { local, platform: resolveDeliveryPolicy(platform, schedules), schedules };
+      return { local, platform, schedules };
     });
     return { platform, platformRaw: local.platform, schedules, local, revision: revision(platformBytes, '') };
   }
@@ -108,5 +104,5 @@ export function readConfigDocuments(paths: ConfigPaths, localBytes?: string) {
     ({ platform: platformConfig.parse(raw), platformRaw: raw as Record<string, unknown> }));
   const schedules = parseFile(paths.schedules, scheduleBytes, scheduleConfig.parse);
   validateConfiguredDocuments(platform, schedules);
-  return { platform: resolveDeliveryPolicy(platform, schedules), platformRaw, schedules, local: undefined, revision: revision(platformBytes, scheduleBytes) };
+  return { platform, platformRaw, schedules, local: undefined, revision: revision(platformBytes, scheduleBytes) };
 }

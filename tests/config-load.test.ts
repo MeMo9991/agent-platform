@@ -155,8 +155,8 @@ test('legacy local JSON migrates to YAML and startup rejects both formats togeth
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('delivery policy compatibility preserves repository, source, event kind and explicit-off boundaries through migration', () => {
-  const root = mkdtempSync(join(tmpdir(), 'agent-platform-delivery-policy-'));
+test('delivery migration preserves the global schedule switch without source filters', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-platform-delivery-config-'));
   try {
     mkdirSync(join(root, 'config'));
     const json = join(root, 'config/local.json');
@@ -165,8 +165,8 @@ test('delivery policy compatibility preserves repository, source, event kind and
       autoPr: { enabled: true, allowedPrefixes: [] }, ...extra });
     writeFileSync(json, JSON.stringify({ platform: { interaction: false, delivery: { scheduleEnabled: false },
       projectGroups: [{ projectKey: 'project', repositories: [repository('legacy'),
-        repository('off', 'gitlab', { scheduledApprovalSources: [] }),
-        repository('explicit', 'github', { scheduledApprovalSources: ['stopped'] }),
+        repository('gitlab'),
+        repository('explicit', 'github'),
         repository('github', 'github'), repository('no-auto', 'gitlab', { autoPr: { enabled: false, allowedPrefixes: [] } })] }],
     }, schedules: [
       { id: 'active', kind: 'devops-defect-poll', projectKey: 'project', businessProjectId: 1,
@@ -179,16 +179,8 @@ test('delivery policy compatibility preserves repository, source, event kind and
     raw.platform.projectGroups.push({ projectKey: 'other', repositories: [] });
     writeFileSync(json, JSON.stringify(raw));
     const original = loadConfiguration(root, {});
-    const repos = Object.fromEntries(original.platform.repositories.map(repo => [repo.repoKey, repo]));
-    assert.deepEqual(repos.legacy.scheduledApprovalSources, ['active']);
-    assert.deepEqual(repos.legacy.scheduledApprovalEventKinds, ['bug']);
-    assert.deepEqual(repos.off.scheduledApprovalSources, []);
-    assert.deepEqual(repos.explicit.scheduledApprovalSources, ['stopped']);
-    assert.equal(repos.explicit.scheduledApprovalEventKinds, undefined);
-    assert.deepEqual(repos.github.scheduledApprovalSources, []);
-    assert.deepEqual(repos['no-auto'].scheduledApprovalSources, []);
     const yaml = previewConfigMigration(root, original).yaml;
-    assert.match(yaml, /scheduledApprovalEventKinds:/);
+    assert.doesNotMatch(yaml, /scheduledApproval/);
     writeFileSync(join(root, 'config/local.yaml'), yaml);
     rmSync(json);
     const migrated = loadConfiguration(root, {});

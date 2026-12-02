@@ -13,27 +13,41 @@ export const routeReviewDecision = z.discriminatedUnion('choice', [
     actor: humanActor, at: timestamp, idempotencyKey: id, reason: id }),
   z.object({ choice: z.literal('ignored'), eventId: id, actor: humanActor, at: timestamp, idempotencyKey: id, reason: id }),
 ]);
+export const policyApprovalEvidence = z.object({ repoKey: id, iteration: z.number().int().positive(),
+  policyVersion: id, fingerprint: id, gate: z.enum(['intake', 'edit', 'develop-complete', 'openPr', 'merge']),
+  subject: z.string().regex(/^[a-f0-9]{64}$/), ruleIds: z.array(id).min(1), expiresAt: timestamp.optional() });
+export const policyReviewFacts = z.object({ gate: z.literal('develop-complete'), repoKey: id, taskId: id,
+  runId: id, iteration: z.number().int().positive(), policyVersion: id,
+  authorization: z.object({ mandate, risk: z.enum(['low', 'medium', 'high', 'unknown']) }),
+  baseSha: id, commitSha: id, paths: z.array(id), diff: z.string().optional(),
+  checks: z.array(z.object({ result: id, exitCode: z.number().nullable(), terminationConfirmed: z.boolean().optional() })).optional() });
 export const approvalRequest = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('investigation'), id, taskId: id, eventId: id,
-    iteration: z.number().int().positive(), policyVersion: id, reason: id }),
+    iteration: z.number().int().positive(), policyVersion: id, reason: id, policy: policyApprovalEvidence.optional() }),
   z.object({ kind: z.literal('scope_change'), id, taskId: id, iteration: z.number().int().positive(),
     proposedMandate: mandate, sourceSha: id, policyVersion: id }),
+  z.object({ kind: z.literal('edit_policy'), id, taskId: id, iteration: z.number().int().positive(),
+    sourceSha: z.string().regex(/^[a-f0-9]{40}$/), policyVersion: id, reason: id,
+    risk: z.enum(['low', 'medium', 'high']), policy: policyApprovalEvidence }),
   z.object({ kind: z.literal('continue'), id, taskId: id, iteration: z.number().int().positive(),
-    sourceSha: z.string().regex(/^[a-f0-9]{40}$/), policyVersion: id, reason: id }),
+    sourceSha: z.string().regex(/^[a-f0-9]{40}$/), policyVersion: id, reason: id, policy: policyApprovalEvidence.optional(), policyFacts: policyReviewFacts.optional() }),
   z.object({ kind: z.literal('manual_delivery'), id, taskId: id, iteration: z.number().int().positive(),
     sourceSha: z.string().regex(/^[a-f0-9]{40}$/), policyVersion: id, reason: id,
+    policy: policyApprovalEvidence.optional(), policyFacts: policyReviewFacts.optional(),
     verificationSkipped: z.boolean().default(true) }),
   z.object({ kind: z.literal('functional_review'), id, taskId: id, runId: id,
     iteration: z.number().int().positive(), sourceSha: z.string().regex(/^[a-f0-9]{40}$/),
     policyVersion: id, reason: id }),
-  z.object({ kind: z.literal('action'), id, taskId: id, action, sourceSha: id, reviewRecordId: id.optional(),
+  z.object({ kind: z.literal('action'), id, taskId: id, action, sourceSha: id, iteration: z.number().int().positive().optional(), policy: policyApprovalEvidence.optional(), reviewRecordId: id.optional(),
     targetBranch: id.optional(), targetSha: id.optional(), changeRef: id.optional(), environment: id.optional(), releaseVersion: id.optional(), releaseTargetDigest: id.optional(), policyVersion: id })
     .superRefine((value, context) => { if (['open_pr', 'merge'].includes(value.action) && (!value.targetBranch || !value.targetSha || !value.reviewRecordId))
       context.addIssue({ code: 'custom', message: 'Code-host approval needs review, target branch and SHA' });
       if (value.action === 'merge' && !value.changeRef) context.addIssue({ code: 'custom', message: 'Merge approval needs change ref' });
       if ((value.action === 'release' || value.action === 'rollback') && (!value.environment || !value.releaseVersion || !value.releaseTargetDigest)) context.addIssue({ code: 'custom', message: 'Release approval needs environment, version and target digest' }); }),
 ]);
-export const approvalDecision = z.object({ requestId: id, actor: humanActor, decision: z.enum(['approve', 'reject']), at: timestamp, idempotencyKey: id });
+export const approvalDecision = z.object({ requestId: id, actor: humanActor, decision: z.enum(['approve', 'reject']), at: timestamp, idempotencyKey: id,
+  changeTitle: z.string().trim().max(200).refine(value => !/[\r\n\0]/.test(value), 'PR/MR title must be a single line')
+    .transform(value => value || undefined).optional() });
 export const reopenTaskCommand = z.object({ taskId: id, relatedTaskId: id, evidenceRunId: id,
   evidenceRecordId: id, finding: z.enum(['original_defect_reproduced', 'prior_fix_caused_defect']),
   reviewedSha: z.string().regex(/^[a-f0-9]{40}$/), expectedIteration: z.number().int().positive(),

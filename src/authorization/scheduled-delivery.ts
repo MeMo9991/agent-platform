@@ -2,7 +2,6 @@ import { defineMessage, type InputSubmitter } from '../event/message.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { id, timestamp } from '../shared/model.js';
-import type { SourceFact } from '../event/model.js';
 import type { InputInboxStore } from '../agent/kernel/input-inbox.js';
 import { request, result, type DeliveryRequestOperation, type DeliveryWork, type DeliveryWorkResult } from './delivery-work.js';
 import type { createStage5OpenChange } from './stage5-open-change.js';
@@ -12,13 +11,12 @@ import { applyDeliveryInput, type DeliveryInputStore } from '../agent/kernel/del
 type Delivery = Pick<ReturnType<typeof createStage5OpenChange>,
   'prepare' | 'submitOpen' | 'reconcileOpen' | 'status' | 'prepareMerge' | 'observeManualMerge'>;
 export interface DeliveryCandidate {
-  taskId: string; version: number; repoKey: string; authority: string; originEventId?: string;
+  taskId: string; version: number; repoKey: string; authority: string;
   opened: boolean; readyToDeliver: boolean;
 }
 export interface ScheduledDeliveryStore extends DeliveryInputStore,
   Pick<InputInboxStore, 'enqueueInput' | 'getKernelInput' | 'transaction'> {
   deliveryCandidates(): DeliveryCandidate[];
-  get(id: string): SourceFact | undefined;
   hasOpenHumanRequest(taskId: string): boolean;
   scheduledApprovalOutstanding(taskId: string, reviewId: string, sourceSha: string): boolean;
   hasPendingMerge(taskId: string): boolean;
@@ -27,15 +25,12 @@ export interface ScheduledDeliveryStore extends DeliveryInputStore,
   settleDeliveryWork(id: string, result: DeliveryWorkResult): DeliveryWork | undefined;
   recoverDeliveryWork(): void;
 }
-type ScheduledApprovalPolicy = (repoKey: string, event: SourceFact) => boolean;
 
 export const deliveryScheduleIntervalMs = 30_000;
 
 export function scheduledApprovalEligible(store: ScheduledDeliveryStore,
-  candidate: DeliveryCandidate, allows: ScheduledApprovalPolicy): boolean {
-  if (candidate.authority !== 'human_approval' || !candidate.originEventId) return false;
-  const event = store.get(candidate.originEventId);
-  if (!event || !allows(candidate.repoKey, event) ||
+  candidate: DeliveryCandidate): boolean {
+  if (candidate.authority !== 'human_approval' ||
       !store.getTask(candidate.taskId)?.mandate.allowedActions.includes('edit')) return false;
   const review = store.latestReview(candidate.taskId);
   return Boolean(review && store.latestReviewedSha(candidate.taskId) === review.subjectSha &&
@@ -45,7 +40,7 @@ export function scheduledApprovalEligible(store: ScheduledDeliveryStore,
 
 export function createDeliveryRequests(store: ScheduledDeliveryStore, submit: InputSubmitter, delivery: Delivery,
   access: { readableRepos: () => ReadonlySet<string>; writableRepos: ReadonlySet<string> },
-  allows: ScheduledApprovalPolicy, onError: (taskId: string, error: unknown) => void) {
+  onError: (taskId: string, error: unknown) => void) {
   const { writableRepos } = access;
   const requested = defineInput(defineMessage('command', 'delivery_requested', request), work => {
     const task = store.getTask(work.taskId);
@@ -84,7 +79,7 @@ export function createDeliveryRequests(store: ScheduledDeliveryStore, submit: In
       }
       if (!readyToDeliver || !writableRepos.has(repoKey)) continue;
       const automatic = authority === 'auto_pr' && !opened;
-      if (!automatic && !scheduledApprovalEligible(store, candidate, allows)) continue;
+      if (!automatic && !scheduledApprovalEligible(store, candidate)) continue;
       const effect = automatic ? store.latestDeliveryEffect(taskId, 'open_pr') : undefined;
       if (effect && effect.subjectSha === store.latestReviewedSha(taskId)) continue;
       store.enqueueDeliveryWork({ id: randomUUID(), taskId, expectedVersion, operation: 'scheduled_open' });

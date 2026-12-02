@@ -45,6 +45,13 @@ export const reviewFindingPublicationRecord = recordBase.extend({ kind: z.litera
   impact: z.string().trim().min(1).max(4000), action: z.string().trim().max(2000).optional(),
   verificationMethod: z.string().trim().max(2000).optional(), status: z.literal('published'),
   actor: actorRef.extend({ kind: z.literal('human') }), idempotencyKey: id });
+export const policyRuleDecision = z.object({ effect: z.enum(['allow', 'require-approval', 'deny']),
+  ruleId: z.string().trim().min(1), reason: z.string().trim().min(1), approvalKind: z.literal('scope_change').optional() });
+
+export const policyEvaluationRecord = recordBase.extend({ kind: z.literal('policy_decision'), gate: z.enum(['intake', 'edit', 'develop-complete', 'openPr', 'merge']),
+    effect: z.enum(['allow', 'require-approval', 'deny']), ruleId: id, reason: id, fingerprint: id, subject: id,
+    matches: z.array(policyRuleDecision), requirements: z.array(policyRuleDecision), satisfiedRuleIds: z.array(id) });
+
 export const taskRecord = z.discriminatedUnion('kind', [
   recordBase.extend({ kind: z.literal('event_link'), eventId: id, mode: z.enum(['handle', 'context']), status: z.enum(['recorded', 'pending', 'delivered', 'handled', 'uncertain', 'handback']) }),
   recordBase.extend({ kind: z.literal('question'), prompt: id, status: z.enum(['open', 'answered', 'dismissed']) }),
@@ -86,6 +93,7 @@ export const taskRecord = z.discriminatedUnion('kind', [
     reason: z.string().trim().min(1).max(2000) }),
   recordBase.extend({ kind: z.literal('ci'), subjectSha: id, targetSha: id,
     changeId: id, state: z.enum(['open', 'merged', 'closed', 'unknown']),
+    mergedSha: id.optional(), preMergeTargetSha: id.optional(), mergeVerified: z.boolean().optional(),
     gate: z.enum(['ready', 'blocked', 'unknown']), ready: z.boolean(),
     requiredChecks: z.array(id), checks: z.array(checkResult) }),
   recordBase.extend({ kind: z.literal('external_approval'), subjectSha: id, changeId: id, effectId: id,
@@ -95,8 +103,9 @@ export const taskRecord = z.discriminatedUnion('kind', [
     line: z.number().int().positive().optional(), severity: id, evidence: id, impact: id,
     action: id.optional(), verificationMethod: id.optional() })) }),
   reviewResolutionRecord,
+  policyEvaluationRecord,
   recordBase.extend({ kind: z.literal('approval'), requestId: id, action: action.or(z.literal('review')),
-    subjectSha: id.optional(), policyVersion: id,
+    subjectSha: id.optional(), policyVersion: id, changeTitle: z.string().trim().min(1).max(200).optional(),
     idempotencyKey: id, actor: actorRef.extend({ kind: z.literal('human') }), decision: z.enum(['approve', 'reject']) })
     .refine(value => Boolean(value.subjectSha || (value.action === 'investigate' && value.eventId)),
       'Approval must identify its event or reviewed commit'),

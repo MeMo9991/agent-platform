@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { id, timestamp } from '../../shared/model.js';
 import { approvalRequest } from '../../interaction/model.js';
 import { changeRef, changeSnapshot } from '../../repository-ci/model.js';
+import { policyEvaluationRecord } from '../task/model.js';
 import type { Task, TaskRecord } from '../task/model.js';
 import { defineInput } from './input-inbox.js';
 import { applyTaskLifecycle, type TaskLifecycleStore } from './task-lifecycle.js';
@@ -18,7 +19,7 @@ export const deliveryDispatch = z.discriminatedUnion('kind', [
 ]);
 export type DeliveryDispatch = z.infer<typeof deliveryDispatch>;
 const request = z.object({ repoKey: id, targetBranch: id, sourceSha: sha, targetSha: sha, policyVersion: id });
-const proof = { taskId: id, expectedVersion: z.number().int().positive(), reviewRecordId: id, at: timestamp };
+const proof = { taskId: id, expectedVersion: z.number().int().positive(), reviewRecordId: id, at: timestamp, policyDecision: policyEvaluationRecord.optional() };
 export const resolveOpenRequest = z.strictObject({ effectId: id, expectedVersion: proof.expectedVersion,
   reason: id.max(2000), evidence: id.max(2000) });
 const deliveryCommand = z.discriminatedUnion('kind', [
@@ -30,6 +31,7 @@ const deliveryCommand = z.discriminatedUnion('kind', [
   resolveOpenRequest.extend({ kind: z.literal('open_abandon'), taskId: id, actorId: id, at: timestamp }),
 ]);
 const deliveryFact = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('policy_evaluated'), taskId: id, record: policyEvaluationRecord }),
   z.object({ kind: z.literal('open_observed'), taskId: id, effectId: id, at: timestamp,
     change: changeRef, approvalId: id.optional() }),
   z.object({ kind: z.literal('open_reconciled'), taskId: id, effectId: id, change: changeRef }),
@@ -129,6 +131,12 @@ export function applyDeliveryInput(store: DeliveryInputStore, value: DeliveryCom
     store.abandonOpenEffect(effect.id, value.expectedVersion, resolution);
     return { ...effect, status: 'abandoned', resolution };
   }
+  if (value.kind === 'policy_evaluated') {
+    if (!task || value.record.taskId !== task.id || !['openPr', 'merge'].includes(value.record.gate))
+      throw new Error('Delivery policy decision does not belong to the Task');
+    store.saveRecord(value.record);
+    return;
+  }
   if (value.kind === 'automatic_preflight_failed') {
     if (task?.state === 'ready_to_merge' && task.mandate.authority.kind === 'auto_pr' &&
         task.mandate.policyVersion === policyVersion && canWrite(task.repoKey) && store.taskVersion(task.id) === value.expectedVersion)
@@ -143,6 +151,16 @@ export function applyDeliveryInput(store: DeliveryInputStore, value: DeliveryCom
         !('sourceSha' in value.request) || store.latestReviewedSha(task.id) !== value.request.sourceSha ||
         task.mandate.policyVersion !== policyVersion || value.request.policyVersion !== policyVersion)
       throw new Error('Task, approval or review changed before delivery preflight');
+    if (value.policyDecision) {
+      const action = value.kind === 'merge_intent' ? 'merge' : value.kind === 'open_intent' ? 'open_pr'
+        : value.request.kind === 'action' ? value.request.action : undefined;
+      const expectedGate = action === 'merge' ? 'merge' : action === 'open_pr' ? 'openPr' : undefined;
+      if (value.policyDecision.taskId !== task.id || !['openPr', 'merge'].includes(value.policyDecision.gate) ||
+          (expectedGate && value.policyDecision.gate !== expectedGate) ||
+          value.policyDecision.effect !== (value.kind === 'approval' ? 'require-approval' : 'allow'))
+        throw new Error('Delivery policy decision does not match its operation');
+      store.saveRecord(value.policyDecision);
+    }
     if (value.kind === 'approval') {
       if (value.request.taskId !== task.id || !['scope_change', 'action'].includes(value.request.kind))
         throw new Error('Delivery approval request does not match its Task');

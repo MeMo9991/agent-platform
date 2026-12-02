@@ -21,6 +21,7 @@ export interface ApprovalStore {
   latestTaskRun(taskId: string): Run | undefined;
   functionalReviewReady(taskId: string, runId: string, iteration: number, sha: string): boolean;
   hasSuccessfulRun(taskId: string, stage: Run['stage'], sha: string, runId?: string, iteration?: number): boolean;
+  approvedPolicyEvidence(taskId: string): import('./policy/model.js').PolicyApproval[];
   commitApproval(plan: ApprovalPlan): void;
 }
 
@@ -38,12 +39,25 @@ function currentApprovalTask(store: ApprovalFacts, request: Request, taskId: str
   const delivery = request.kind === 'action' || (request.kind === 'scope_change' &&
     request.proposedMandate.allowedActions.some(action => action === 'open_pr' || action === 'merge'));
   if (!current || current.state !== 'waiting_human' || request.taskId !== taskId ||
-      (request.kind !== 'action' && current.iteration !== request.iteration) ||
+      ('iteration' in request && request.iteration !== undefined && current.iteration !== request.iteration) ||
       current.mandate.policyVersion !== request.policyVersion) return undefined;
+  if ('policy' in request && request.policy && (request.policy.repoKey !== current.repoKey ||
+      request.policy.iteration !== current.iteration || request.policy.policyVersion !== current.mandate.policyVersion ||
+      (request.policy.expiresAt && Date.parse(request.policy.expiresAt) <= Date.now()))) return undefined;
+  if ('policy' in request && request.policy) {
+    const gate = request.kind === 'edit_policy' ? 'edit' : request.kind === 'investigation' ? 'intake'
+      : request.kind === 'action' ? request.action === 'merge' ? 'merge' : 'openPr' : 'develop-complete';
+    if (request.policy.gate !== gate) return undefined;
+  }
+  if ('policyFacts' in request && request.policyFacts && (request.policyFacts.taskId !== current.id ||
+      request.policyFacts.repoKey !== current.repoKey || request.policyFacts.iteration !== current.iteration ||
+      request.policyFacts.policyVersion !== current.mandate.policyVersion ||
+      request.policyFacts.commitSha !== request.sourceSha || request.policyFacts.baseSha !== current.baseRef)) return undefined;
   const ready = request.kind === 'investigation'
     ? canApproveInvestigation(current, request.eventId, Boolean(store.latestTaskRun(current.id)))
     : request.kind === 'functional_review'
       ? store.functionalReviewReady(taskId, request.runId, request.iteration, request.sourceSha)
+      : request.kind === 'edit_policy' ? current.baseRef === request.sourceSha
       : request.kind === 'continue' || request.kind === 'manual_delivery'
         ? store.hasSuccessfulRun(taskId, 'develop', request.sourceSha, undefined, request.iteration)
         : (delivery ? store.latestReviewedSha(taskId) : current.baseRef) === request.sourceSha;
@@ -75,7 +89,8 @@ export function recordApproval(store: ApprovalStore, input: z.infer<typeof appro
     const prior = store.approvalByKey(value.idempotencyKey);
     if (prior) {
       if (prior.kind === 'approval' && prior.requestId === value.requestId &&
-          prior.actor.id === value.actor.id && prior.decision === value.decision) return undefined;
+          prior.actor.id === value.actor.id && prior.decision === value.decision &&
+          prior.changeTitle === value.changeTitle) return undefined;
       throw new Error('Idempotency key conflicts with another decision');
     }
     const record = store.getRecord(value.requestId);
@@ -86,6 +101,8 @@ export function recordApproval(store: ApprovalStore, input: z.infer<typeof appro
     if (!current || (request.kind === 'action' && store.latestReview(current.id)?.id !== request.reviewRecordId))
       throw new Error('Approval request is stale');
     const accepted = value.decision === 'approve';
+    if (value.changeTitle !== undefined && !(accepted && request.kind === 'action' && request.action === 'open_pr'))
+      throw new Error('A custom PR/MR title is only allowed when approving open_pr');
     const nextMandate = accepted && request.kind === 'scope_change' ? request.proposedMandate : undefined;
     store.commitApproval({
       approval: { id: randomUUID(), taskId: current.id, kind: 'approval', requestId: request.id,
@@ -93,7 +110,8 @@ export function recordApproval(store: ApprovalStore, input: z.infer<typeof appro
           : request.kind === 'action' ? request.action : 'edit',
         ...(request.kind === 'investigation' ? { eventId: request.eventId } : { subjectSha: request.sourceSha }),
         policyVersion: request.policyVersion, actor: value.actor, decision: value.decision,
-        idempotencyKey: value.idempotencyKey, at: value.at },
+        idempotencyKey: value.idempotencyKey, at: value.at,
+        ...(value.changeTitle ? { changeTitle: value.changeTitle } : {}) },
       status: accepted ? 'approved' : 'rejected', nextMandate,
     });
     return nextMandate ? { ...current, mandate: nextMandate } : accepted || request.kind === 'investigation' ? current : undefined;

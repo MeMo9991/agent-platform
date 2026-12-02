@@ -32,11 +32,8 @@ export function createDeliveryRuntime(options: {
   }
   let readableRepos = readableRepositories();
   const requests = createDeliveryRequests(store, kernel.submitInput, delivery,
-    { writableRepos, readableRepos: () => readableRepos }, (repoKey, event) => {
-      const repo = repositories[repoKey];
-      return Boolean(repo?.scheduledApprovalSources?.includes(event.sourceId) &&
-        (!repo.scheduledApprovalEventKinds || repo.scheduledApprovalEventKinds.includes(event.kind)));
-    }, (taskId, error) => console.error(`Code-host preflight failed for Task ${taskId}`, error));
+    { writableRepos, readableRepos: () => readableRepos },
+    (taskId, error) => console.error(`Code-host preflight failed for Task ${taskId}`, error));
   kernel.registerInputGroup(requests.handlers);
 
   return {

@@ -1,3 +1,4 @@
+import { reviewConfig } from '../authorization/policy/review-config.js';
 import { z } from 'zod';
 import { isAbsolute } from 'node:path';
 import { id, timestamp } from '../shared/model.js';
@@ -25,10 +26,9 @@ export type VerifyConfig = z.infer<typeof verifyConfig>;
 export const repositoryConfig = z.object({ repoKey: id, provider: id, hostUrl: z.url(),
   projectRef: id, targetBranch: id, requiredChecks: z.array(id).default([]), credentialsRef: id, localPath: id.optional(),
   autoPr: z.object({ enabled: z.boolean(), allowedPrefixes: z.array(z.string().regex(/^(?:[\w-][\w.-]*\/)+$/)) }).optional(),
-  scheduledApprovalSources: z.array(id).optional(),
-  scheduledApprovalEventKinds: z.array(id).optional(),
   syncExternalApproval: z.boolean().optional(),
   sensitivePaths: z.array(id).optional(),
+  review: reviewConfig.optional(),
   localChecks: z.array(checkCommand).default([]), verify: verifyConfig.optional() });
 export const changeRef = z.object({ provider: id, repoKey: id, id, sourceSha: id, targetSha: id });
 export const checkResult = z.object({ repoKey: id, commitSha: id, status: z.enum(['pending', 'completed']),

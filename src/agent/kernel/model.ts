@@ -12,6 +12,7 @@ export const runRecovery = z.object({ taskId: id, runId: id.optional(), effectRe
   observation: z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('unknown'), reason: id }),
     z.object({ kind: z.literal('finished'), sessionId: id, exitCode: z.number().int(),
+      workerStatus: z.enum(['succeeded', 'failed']).optional(),
       resultRef: id.optional(), error: z.string().max(2048).optional(),
       development: developmentEvidence.optional(), verification: verificationEvidence.optional(),
       functionalVerification: functionalVerificationEvidence.optional(),
@@ -29,9 +30,9 @@ export type WorkerSignal = Extract<KernelSignal, { kind: 'agent_event' | 'recove
 export type SubmittedKernelSignal = Exclude<KernelSignal, { kind: WorkerSignal['kind'] }> | WorkerSignal;
 export interface KernelCoordinator {
   submitInput: InputSubmitter;
-  onSignal(signal: SubmittedKernelSignal): Promise<void>;
+  onSignal(signal: SubmittedKernelSignal, messageId?: string): Promise<void>;
   reopenTask(value: z.infer<typeof reopenTaskCommand>): { taskId: string; iteration: number };
-  onQuestionProcessEnded(run: RunExecution, sessionId: string): void;
+  onQuestionProcessEnded(run: RunExecution, sessionId: string, messageId?: string): void;
   onWorkerFailure(run: RunExecution, reason: string, kind: 'pause' | 'missing_skill',
     processTerminationUnconfirmed?: boolean): void;
 }

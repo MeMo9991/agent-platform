@@ -13,7 +13,7 @@ import { submitStopCommand } from '../agent/kernel/stop-inbox.js';
 import { submitLocalTaskCommand } from '../agent/kernel/task-control.js';
 import { deleteTask, resolveReviewFinding } from '../agent/kernel/task-decisions.js';
 import { answer, approvalDecision, routeReviewDecision } from '../interaction/model.js';
-import type { AgentLinkStatus } from '../agent/worker/model.js';
+import type { AgentLinkStatus, Run } from '../agent/worker/model.js';
 import { isBlockingReview } from '../agent/task/workflow.js';
 import { id } from '../shared/model.js';
 import { resolveOpenRequest, submitDeliveryCommand } from '../agent/kernel/delivery-input.js';
@@ -60,8 +60,8 @@ function safeTask(store: SqliteStore, taskId: string) {
     owner: task.owner, parentTaskId: task.parentTaskId, createdAt: task.createdAt, updatedAt: task.updatedAt,
     mandate: task.mandate, version } : undefined;
 }
-function safeText(value: string): string {
-  return value.slice(0, 8192)
+function safeText(value: string, limit = 8192): string {
+  return value.slice(0, limit)
     .replace(/file:\/\/\/[^\s"'`<>)]*/gi, '[本机路径]')
     .replace(/(^|[\s"'`(=:])\/(?!\/)[^\s"'`<>)]{2,}/gm, '$1[本机路径]')
     .replace(/\b(authorization|api[_-]?key|token|password)\s*[:=][^\r\n]*/gi, '$1=[已隐藏]');
@@ -97,16 +97,16 @@ function safeRun(run: Record<string, unknown>) {
 function safeRecord(record: Record<string, unknown>, evidenceRoot: string, store: SqliteStore) {
   const selected: Record<string, unknown> = {};
   for (const key of ['id', 'taskId', 'runId', 'eventId', 'kind', 'at', 'status', 'content',
-    'from', 'to', 'decision', 'subjectSha', 'questionId', 'policyVersion', 'reviewedSha',
+    'from', 'to', 'decision', 'requestId', 'changeTitle', 'subjectSha', 'questionId', 'policyVersion', 'reviewedSha',
     'baseSha', 'commitSha', 'developmentRecordId', 'codeChange', 'postCheckVerified', 'postCheckError',
     'projectKey', 'buildFile', 'buildFileSha256', 'changedModules', 'changedTests', 'inputs',
     'command', 'args', 'exitCode', 'terminationConfirmed', 'timeoutMs', 'startedAt', 'endedAt',
     'reviewRecordId', 'findingIndex', 'disposition', 'reason', 'targetSha', 'changeId', 'ready',
-    'gate', 'ruleId', 'effect'])
+    'gate', 'ruleId', 'effect', 'mergedSha', 'preMergeTargetSha', 'mergeVerified'])
     if (record[key] !== undefined && !(record.kind === 'functional_verification' && key === 'reason'))
       selected[key] = key === 'args' && Array.isArray(record[key])
       ? (record[key] as unknown[]).map(value => typeof value === 'string' ? safeText(value) : '')
-      : ['content', 'command', 'postCheckError', 'reason'].includes(key) && typeof record[key] === 'string'
+      : ['content', 'command', 'postCheckError', 'reason', 'changeTitle'].includes(key) && typeof record[key] === 'string'
         ? safeText(record[key] as string) : record[key];
   if (record.kind === 'approval_request' && record.request && typeof record.request === 'object') {
     const request = record.request as Record<string, unknown>;
@@ -160,7 +160,10 @@ function safeRecord(record: Record<string, unknown>, evidenceRoot: string, store
   }
   if (typeof record.summary === 'string') selected.summary = record.kind === 'human_result'
     ? safeText(record.summary) : 'Agent 记录待审查';
-  if (record.kind === 'question') selected.prompt = reviewedText(store, 'question', String(record.id));
+  if (record.kind === 'question') {
+    const prompt = reviewedText(store, 'question', String(record.id)) ?? record.prompt;
+    if (typeof prompt === 'string') selected.prompt = safeText(prompt);
+  }
   if (record.kind === 'content_review') {
     selected.targetKind = record.targetKind;
     selected.targetId = record.targetId;
@@ -243,6 +246,7 @@ export type DashboardOptions = { actorId: string; repoKeys: readonly string[];
   externalDevopsAuth?: boolean;
   manualCloneRoot?: string;
   agentLinks?: readonly AgentLinkStatus[];
+  readWorkerConclusion?: (run: Run) => Promise<string>;
   requestDelivery?: (taskId: string, expectedVersion: number, operation: DeliveryRequestOperation, actorId: string) => string;
   stage5WritesEnabled?: boolean };
 
@@ -421,6 +425,20 @@ export async function handleDashboard(request: IncomingMessage, response: Server
       send(response, 200, { content: bytes.toString('utf8'), baseSha, commitSha: record.commitSha,
         sha256: createHash('sha256').update(bytes).digest('hex') }); return true;
     }
+    const conclusionMatch = /^\/api\/tasks\/([^/]+)\/runs\/([^/]+)\/conclusion$/.exec(path);
+    if (request.method === 'GET' && conclusionMatch) {
+      if (!roles.includes('command') && !roles.includes('approve')) throw new Error('Worker conclusion inspection role required');
+      const taskId = decodeURIComponent(conclusionMatch[1]!);
+      const run = store.getRun(decodeURIComponent(conclusionMatch[2]!));
+      if (!run || run.taskId !== taskId || !['investigate', 'develop'].includes(run.stage) ||
+          run.status !== 'succeeded' || !run.sessionId || !run.resultRef || !options.readWorkerConclusion) {
+        send(response, 404, { error: 'Worker conclusion is unavailable' }); return true;
+      }
+      const content = await options.readWorkerConclusion(run);
+      if (!content.trim() || Buffer.byteLength(content, 'utf8') > 65_536)
+        throw new Error('Worker conclusion is empty or exceeds 64 KiB');
+      send(response, 200, { runId: run.id, stage: run.stage, content: safeText(content, 65_536) }); return true;
+    }
     const taskMatch = /^\/api\/tasks\/([^/]+)$/.exec(path);
     if (request.method === 'DELETE' && taskMatch) {
       if (!roles.includes('command')) { send(response, 403, { error: 'Command role required' }); return true; }
@@ -450,7 +468,9 @@ export async function handleDashboard(request: IncomingMessage, response: Server
           if (failed) reason = `Fixed-SHA check ${failed.command} ${failed.result} ` +
             `(exit ${failed.exitCode ?? 'unknown'}); inspect its check log`;
         }
-        return { ...safeRun(run), reason };
+        const hasConclusion = Boolean(options.readWorkerConclusion && (roles.includes('command') || roles.includes('approve')) &&
+          ['investigate', 'develop'].includes(String(run.stage)) && run.status === 'succeeded' && run.sessionId && run.resultRef);
+        return { ...safeRun(run), reason, ...(hasConclusion ? { hasConclusion: true } : {}) };
       });
       const events = store.db.prepare('SELECT DISTINCT event_id FROM task_record WHERE task_id=? AND event_id IS NOT NULL UNION SELECT origin_event_id FROM task WHERE id=? AND origin_event_id IS NOT NULL')
         .all(id, id).map(row => safeEvent(store, String(row.event_id ?? row.origin_event_id), options.sourceRepoKeys));
@@ -590,7 +610,8 @@ export async function handleDashboard(request: IncomingMessage, response: Server
         const record = prior ? store.getRecord(String(prior.id)) : undefined;
         if (record && record.taskId === taskId && 'actor' in record && record.actor.id === actor.id &&
             (record.kind === 'answer' && record.questionId === input.value.questionId && record.content === input.value.content ||
-             record.kind === 'approval' && record.requestId === input.value.requestId && record.decision === input.value.decision)) {
+             record.kind === 'approval' && record.requestId === input.value.requestId && record.decision === input.value.decision &&
+              record.changeTitle === approvalDecision.shape.changeTitle.parse(input.value.changeTitle))) {
           send(response, 200, { ok: true, duplicate: true, task: safeTask(store, taskId) }); return true;
         }
         if (record) throw new Error('Idempotency key belongs to another decision');

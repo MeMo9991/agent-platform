@@ -135,3 +135,35 @@ test('registered non-GitHub polling passes shared validation while GitHub retain
   configured.projectGroups[0]!.repositories = [];
   assert.throws(() => withScheduledSources(configured, github), /GitHub PR scan requires GitHub repositories/);
 });
+
+test('stopping scans drains accepted input and keeps storage open for final executor results', async () => {
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const tasks = scheduleConfig.parse({ tasks: [{ id: 'scan', kind: 'github-pr-poll', projectKey: 'project',
+    enabled: true, runOnStart: true, intervalSeconds: 60 }] });
+  const runtime = createScheduledRuntime(':memory:', platform(), tasks, noAuth,
+    (_id, error) => { throw error; }, noNetwork, {
+      'github-pr': { ...sourceAdapters['github-pr']!, createHandler(_platform, ingress) {
+        return async task => { entered.resolve(); await finish.promise; await ingress.accept(fact(task.id)); };
+      } },
+    });
+  try {
+    runtime.start();
+    await entered.promise;
+    const first = runtime.stopScanning();
+    assert.equal(runtime.stopScanning(), first);
+    let stopped = false;
+    void first.then(() => { stopped = true; });
+    await Promise.resolve();
+    assert.equal(stopped, false);
+    finish.resolve();
+    await first;
+    assert.equal(runtime.store.listPending(10).length, 1);
+    assert.equal(kernel(runtime).processPending(), 1);
+    assert.equal(runtime.store.db.prepare('SELECT count(*) AS n FROM task').get()?.n, 1);
+    assert.throws(() => runtime.start(), /already started or stopped/);
+    runtime.closeStore();
+    runtime.closeStore();
+    assert.throws(() => runtime.store.listPending(10), /not open|closed/);
+  } finally { finish.resolve(); await runtime.stop(); }
+});

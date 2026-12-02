@@ -1,4 +1,6 @@
-import type { Subscription, Task, TaskState } from '../task/model.js';
+import { decide, intakePolicyContext, policyDecisionRecord } from '../../authorization/policy/evaluate.js';
+import type { ResolvedReview } from '../../authorization/policy/config.js';
+import type { Subscription, Task, TaskState, TaskRecord } from '../task/model.js';
 import type { Run } from '../worker/model.js';
 import type { SourceEvent } from './source-event.js';
 import type { RouteDecision } from '../router/model.js';
@@ -19,6 +21,7 @@ export function newTaskFromRoute(event: SourceEvent, decision: Extract<RouteDeci
 export interface RoutePlan {
   decision: RouteDecision;
   task?: Task;
+  policyDecision?: TaskRecord;
   run?: Run;
   taskId?: string;
   transitions?: readonly { state: TaskState; reason: string }[];
@@ -34,18 +37,24 @@ export function planContinuation(event: SourceEvent, owner: Task, policyVersion:
 }
 
 export function planRoute(event: SourceEvent, decision: RouteDecision, owner: Task | undefined,
-  busy: boolean, agentKind: string, at: string, investigationApproval = false): RoutePlan {
+  busy: boolean, agentKind: string, at: string, investigationApproval = false, reviewPolicy?: ResolvedReview): RoutePlan {
   if (decision.kind === 'new_task') {
     const task = newTaskFromRoute(event, decision, randomUUID(), at);
+    const policy = decide(intakePolicyContext(task), reviewPolicy);
+    if (policy?.enforced && policy.decision.effect === 'deny') throw new Error(policy.decision.reason);
+    investigationApproval ||= Boolean(policy?.enforced && policy.decision.effect === 'require-approval');
     const subscriptions: Subscription[] = [];
     if (event.objectKey) subscriptions.push({ taskId: task.id, sourceId: event.sourceId,
       targetKind: 'object', targetKey: event.objectKey, mode: 'handle' });
     if (event.threadKey) subscriptions.push({ taskId: task.id, sourceId: event.sourceId,
       targetKind: 'thread', targetKey: event.threadKey, mode: 'handle' });
     return { decision, task, taskId: task.id, subscriptions,
+      policyDecision: policy ? policyDecisionRecord(intakePolicyContext(task), policy, randomUUID(), at) : undefined,
       investigationApproval: investigationApproval ? { kind: 'investigation', id: randomUUID(),
         taskId: task.id, eventId: event.id, iteration: task.iteration, policyVersion: task.mandate.policyVersion,
-        reason: '定时扫描发现此事件，请确认是否开始调查。' } : undefined,
+        reason: policy?.enforced && policy.decision.effect === 'require-approval'
+          ? policy.decision.reason : '定时扫描发现此事件，请确认是否开始调查。',
+        ...(policy?.approval.ruleIds.length ? { policy: policy.approval } : {}) } : undefined,
       ...planTaskIntake(task, event.id, agentKind, at, investigationApproval) };
   }
   if (decision.kind === 'existing_task') {

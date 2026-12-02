@@ -11,7 +11,7 @@ export type GroupWorkspaceConfig = { projectKey: string; searchRoot: string; bui
   repositories: Readonly<Record<string, { path: string; remote: string }>> };
 
 const exec = promisify(execFile);
-export function createGitWorkspaceManager(repositories: Readonly<Record<string, { path: string; remote: string }>>,
+export function createGitWorkspaceManager(repositories: Readonly<Record<string, { path: string; remote: string; fetchTarget: (cwd: string) => Promise<string> }>>,
   runtimeRoot: string, repoForRun: (run: Run) => string,
   sourceForRun?: (run: Run) => string | undefined,
   taskBaseForRun?: (run: Run) => string | undefined,
@@ -173,7 +173,16 @@ export function createGitWorkspaceManager(repositories: Readonly<Record<string, 
         baseSha = await git(source, 'rev-parse', 'HEAD');
         if (await git(source, 'status', '--porcelain=v1', '--untracked-files=all'))
           throw new Error('Task base clone has uncommitted changes');
-      } else baseSha = await git(cwd, 'rev-parse', 'HEAD');
+      } else {
+        try {
+          await exec('git', ['clone', '--no-hardlinks', '--no-checkout', '--', cwd, path], { cwd });
+          await exec('git', ['remote', 'set-url', 'origin', repo.remote], { cwd: path });
+          baseSha = await repo.fetchTarget(path);
+        } catch (error) {
+          await rm(path, { recursive: true, force: true });
+          throw error;
+        }
+      }
     }
     if (!baseSha || !/^[a-f0-9]{40}$/.test(baseSha)) throw new Error('Git HEAD is not a full SHA');
     if (expectedBase && expectedBase !== baseSha)
@@ -192,9 +201,7 @@ export function createGitWorkspaceManager(repositories: Readonly<Record<string, 
         throw error;
       }
     }
-    await exec('git', ['clone', '--no-hardlinks', '--no-checkout', '--', cwd, path], { cwd });
     await chmod(path, 0o700);
-    await exec('git', ['remote', 'set-url', 'origin', repo.remote], { cwd: path });
     await exec('git', ['checkout', '--detach', baseSha], { cwd: path });
     await verifyClone(path, repo.remote);
     return { repoKey, path, baseSha };
@@ -320,7 +327,7 @@ export function createGitWorkspaceManager(repositories: Readonly<Record<string, 
       cumulativeDiffRef = resolve(evidenceDir, `${randomUUID()}.patch`);
       await writeFile(cumulativeDiffRef, cumulative, { mode: 0o600, flag: 'wx' });
     }
-    return { baseSha: run.commitSha, commitSha, diffRef, cumulativeDiffRef, changedPaths };
+    return { baseSha: run.commitSha, commitSha, diffRef, cumulativeDiffRef, changedPaths, diff };
   }, async verifyAfterChecks(run, commitSha) {
     const repo = repositories[repoForRun(run)];
     const path = clonePath(run);

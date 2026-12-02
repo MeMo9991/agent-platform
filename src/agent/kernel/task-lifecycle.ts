@@ -92,7 +92,7 @@ type LifecycleAction =
       idempotencyKey: string; agentKind: string }
   | { kind: 'answer_saved' | 'question_terminated' | 'worker_started' | 'termination_observed'; run: Run }
   | { kind: 'worker_failed'; run: Run; disposition: 'pause' | 'missing_skill'; terminationUnconfirmed: boolean }
-  | { kind: 'worker_policy_wait'; run: Run; acceptedResult?: { sourceSha: string; resultRef?: string } }
+  | { kind: 'worker_policy_wait'; run: Run; denied?: boolean; acceptedResult?: { sourceSha: string; resultRef?: string } }
   | { kind: 'worker_usage'; run: Run; usage: NonNullable<Run['usage']> }
   | { kind: 'worker_advanced'; run: Run; event: AgentEvent; decision: WorkflowDecision; agentKind: string }
   | { kind: 'stop_confirmed'; command: StopAction; run?: Run }
@@ -100,7 +100,7 @@ type LifecycleAction =
   | { kind: 'task_retried'; previous: Run; idempotencyKey: string; stage: Run['stage']; commitSha?: string; repeatReview: boolean }
   | { kind: 'takeover_completed'; disposition: 'resume' | 'cancel'; idempotencyKey: string; previous?: Run; commitSha?: string }
   | { kind: 'review_resolved' | 'investigation_transferred' | 'delivery_waiting' |
-      'functional_review_requested' | 'merge_confirmed' };
+      'functional_review_requested' | 'merge_confirmed' | 'external_merge_confirmed' };
 
 function planLifecycle(task: Task, action: LifecycleAction, { at, reason }: Context): Plan {
   const transition = (state: TaskState, fallback: string): readonly Transition[] =>
@@ -118,6 +118,8 @@ function planLifecycle(task: Task, action: LifecycleAction, { at, reason }: Cont
       const { request, agentKind, idempotencyKey } = action;
       if (request.kind === 'manual_delivery') return {};
       if (request.kind === 'action') return { transitions: transition('ready_to_merge', 'Approved code-host action') };
+      if (request.kind === 'edit_policy') return { transitions: transition('developing', '开发前策略审批通过'),
+        run: queueForSignal(task, 'develop', request.id, agentKind, at) };
       if (request.kind === 'continue' || request.kind === 'functional_review') {
         const verify = request.kind === 'continue';
         return { transitions: verify ? transition('verifying', '策略审批通过，继续验证')
@@ -153,7 +155,8 @@ function planLifecycle(task: Task, action: LifecycleAction, { at, reason }: Cont
           : { ...release, status: 'failed', endedAt: at }) };
     }
     case 'worker_policy_wait':
-      return { transitions: task.state === 'waiting_human' ? undefined : transition('waiting_human', 'Worker policy decision'),
+      return { transitions: action.denied ? transition('blocked', 'Worker policy denied')
+          : task.state === 'waiting_human' ? undefined : transition('waiting_human', 'Worker policy decision'),
         replace: changeRun(action.run, action.acceptedResult
           ? { ...release, status: 'succeeded', endedAt: at, commitSha: action.acceptedResult.sourceSha,
               resultRef: action.acceptedResult.resultRef }
@@ -216,6 +219,12 @@ function planLifecycle(task: Task, action: LifecycleAction, { at, reason }: Cont
     case 'delivery_waiting':
       if (task.state !== 'ready_to_merge') throw new Error('Task is not ready for delivery');
       return { transitions: transition('waiting_human', 'Delivery requires a human decision') };
+    case 'external_merge_confirmed':
+      if (task.state !== 'ready_to_merge') throw new Error('Task is not ready for the external merge observation');
+      return { transitions: [
+        { state: 'merging', reason: 'Code-host merge evidence verified' },
+        { state: 'merged', reason: 'Merge outside the platform confirmed; no release authorized' },
+      ] };
     case 'merge_confirmed':
       if (task.state !== 'ready_to_merge') throw new Error('Task is not ready for the merge receipt');
       return { transitions: [

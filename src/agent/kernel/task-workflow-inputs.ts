@@ -9,7 +9,7 @@ import type { EventLoopStore } from './event-loop.js';
 import type { Task, TaskRecord } from '../task/model.js';
 import { bindingOfRun, runBinding, type Run, type RunBinding } from '../worker/model.js';
 import { decideAgentEvent, decideRunRecovery } from '../task/workflow.js';
-import { decide, policyWarning, shouldWarn } from '../../authorization/policy/evaluate.js';
+import { authorizationFingerprint, decide, editPolicyContext, intakePolicyContext, policyDecisionRecord, policyWarning, shouldWarn } from '../../authorization/policy/evaluate.js';
 import type { ResolvedReview } from '../../authorization/policy/config.js';
 import type { approvalRequest, routeReviewDecision } from '../../interaction/model.js';
 import { answer, approvalDecision, routeReviewDecision as routeReviewDecisionSchema, reopenTaskCommand } from '../../interaction/model.js';
@@ -19,6 +19,9 @@ import type { SourceEvent } from './source-event.js';
 import type { RouteDecision } from '../router/model.js';
 import { recordApproval, type ApprovalStore } from '../../authorization/human-approval.js';
 import { defineInput } from './input-inbox.js';
+
+export const editPolicyCheck = defineMessage('fact', 'edit_policy_check', z.object({ runId: id, binding: runBinding,
+  risk: z.enum(['low', 'medium', 'high', 'unknown']) }));
 
 export interface TaskWorkflowStore extends Pick<EventLoopStore, 'commitRoute' | 'hasBusyRun'>, ApprovalStore, TaskLifecycleStore {
   transaction<T>(action: () => T): T;
@@ -56,7 +59,14 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
   automaticDeliveryConfigured: (repoKey: string) => boolean, functionalVerificationConfigured: (repoKey: string) => boolean,
   investigationApprovalSources: ReadonlySet<string>) {
   const actor = { kind: 'system' as const, id: 'kernel' };
+  const riskRank = { low: 0, medium: 1, high: 2 } as const;
   function finishInvestigationApproval(task: Task, eventId: string, value: z.infer<typeof approvalDecision>): void {
+    if (value.decision === 'approve') {
+      const outcome = decide({ ...intakePolicyContext(task), policyVersion, approvals: store.approvedPolicyEvidence(task.id) }, reviewPolicy);
+      if (outcome) store.saveRecord(policyDecisionRecord(intakePolicyContext(task), outcome, randomUUID(), value.at));
+      if (outcome?.enforced && outcome.decision.effect !== 'allow')
+        throw new Error(`Intake policy requires a current approval: ${outcome.decision.reason}`);
+    }
     applyTaskLifecycle(store, task, { kind: 'investigation_decided', approved: value.decision === 'approve', eventId, agentKind },
       { at: value.at, actor: value.actor });
   }
@@ -140,7 +150,7 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
         const decision = automatic && routed.kind === 'new_task' && automatic.repoKey === routed.repoKey
           ? { ...routed, mandate: automatic } : routed;
         const plan = planRoute(event, decision, owner, owner ? store.hasBusyRun(owner.id, owner.iteration) : false,
-          agentKind, value.at, investigationApprovalSources.has(event.sourceId));
+          agentKind, value.at, investigationApprovalSources.has(event.sourceId), reviewPolicy);
         const approveInvestigation = value.choice === 'new_task' && value.approveInvestigation;
         if (approveInvestigation && !plan.investigationApproval)
           throw new Error('This route does not require investigation approval');
@@ -240,7 +250,7 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
       }
       if (decision === 'question_wait') { this.onQuestionProcessEnded(run.id, signal.observation.sessionId); return; }
       this.reportAgent({ taskId: task.id,
-        event: { kind: 'result', runId: run.id, status: signal.observation.exitCode === 0 ? 'succeeded' : 'failed',
+        event: { kind: 'result', runId: run.id, status: signal.observation.workerStatus ?? (signal.observation.exitCode === 0 ? 'succeeded' : 'failed'),
           exitCode: signal.observation.exitCode, resultRef: signal.observation.resultRef,
           error: signal.observation.error,
           development: signal.observation.development, verification: signal.observation.verification,
@@ -265,6 +275,17 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
       if (!request || store.getTask(request.taskId)?.mandate.policyVersion !== policyVersion)
         throw new Error('Approval policy is stale');
       store.transaction(() => {
+        if (!store.approvalByKey(value.idempotencyKey) && request.kind === 'approval_request') {
+          const pending = request.request as z.infer<typeof approvalRequest>;
+          const currentPolicy = reviewPolicy?.repositories?.[store.getTask(request.taskId)!.repoKey] ?? reviewPolicy;
+          if (value.decision === 'approve' && pending.kind === 'continue' && !pending.policyFacts &&
+              currentPolicy?.config.mode === 'enforce')
+            throw new Error('Legacy continuation approval requires a fresh policy preflight');
+          if (value.decision === 'approve' && 'policy' in pending && pending.policy &&
+              pending.policy.fingerprint !== ((reviewPolicy?.repositories?.[pending.policy.repoKey] ?? reviewPolicy)?.fingerprint
+                ?? authorizationFingerprint(policyVersion)))
+            throw new Error('Approval policy configuration is stale');
+        }
         const approved = recordApproval(store, value);
         if (!approved) return;
         if (request.kind !== 'approval_request') throw new Error('Approval request changed');
@@ -272,6 +293,19 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
         if (approvedRequest.kind === 'investigation') {
           finishInvestigationApproval(approved, approvedRequest.eventId, value);
         } else {
+          if (approvedRequest.kind === 'edit_policy') {
+            const context = editPolicyContext(approved, approvedRequest.risk, policyVersion);
+            const outcome = decide({ ...context, approvals: store.approvedPolicyEvidence(approved.id) }, reviewPolicy);
+            if (outcome) store.saveRecord(policyDecisionRecord(context, outcome, randomUUID(), value.at));
+            if (outcome?.enforced && outcome.decision.effect !== 'allow')
+              throw new Error(`Edit policy approval is stale: ${outcome.decision.reason}`);
+          }
+          if ((approvedRequest.kind === 'continue' || approvedRequest.kind === 'manual_delivery') && approvedRequest.policyFacts) {
+            const outcome = decide({ ...approvedRequest.policyFacts, approvals: store.approvedPolicyEvidence(approved.id) }, reviewPolicy);
+            if (outcome) store.saveRecord(policyDecisionRecord(approvedRequest.policyFacts, outcome, randomUUID(), value.at));
+            if (outcome?.enforced && outcome.decision.effect !== 'allow')
+              throw new Error(`Continuation policy approval is stale: ${outcome.decision.reason}`);
+          }
           applyTaskLifecycle(store, approved, { kind: 'approval_granted', request: approvedRequest,
             idempotencyKey: value.idempotencyKey, agentKind }, { at: value.at, actor: value.actor });
         }
@@ -296,20 +330,24 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
           if (!development) return;
           store.saveRecord({ id: randomUUID(), taskId, runId: run.id, kind: 'development',
             baseSha: development.baseSha, commitSha: development.commitSha, diffRef: development.diffRef,
-            cumulativeDiffRef: development.cumulativeDiffRef,
+            cumulativeDiffRef: development.cumulativeDiffRef, changedPaths: development.changedPaths,
             postCheckVerified: development.postCheckVerified, postCheckError: development.postCheckError, at });
           for (const check of development.checks) store.saveRecord({ id: randomUUID(), taskId,
             runId: run.id, kind: 'check', subjectSha: development.commitSha, ...check, at });
         };
         if (event.kind === 'result' && run.stage === 'develop' && event.status === 'succeeded' &&
-            event.exitCode === 0 && event.development && reviewPolicy &&
+            event.exitCode === 0 && event.development &&
             decideAgentEvent(task, run, event, store.hasPendingInput(task.id), 0,
             verificationConfigured(task.repoKey), developmentChecksRequired(task.repoKey),
             functionalVerificationConfigured(task.repoKey)).state !== 'blocked') {
           const context = { gate: 'develop-complete' as const, repoKey: task.repoKey, taskId: task.id, runId: run.id,
             baseSha: event.development.baseSha, commitSha: event.development.commitSha,
-            paths: event.development.changedPaths ?? [] };
-          const policy = decide(context, reviewPolicy);
+            authorization: { mandate: task.mandate, risk: 'low' as const },
+            paths: event.development.changedPaths ?? [], diff: event.development.diff, iteration: task.iteration, policyVersion,
+            checks: event.development.checks.length ? event.development.checks.map(check => ({
+              result: check.result, exitCode: check.exitCode, terminationConfirmed: check.terminationConfirmed })) : undefined };
+          const policy = decide({ ...context, approvals: store.approvedPolicyEvidence(task.id) }, reviewPolicy);
+          if (policy) store.saveRecord(policyDecisionRecord(context, policy, randomUUID(), new Date().toISOString()));
           if (shouldWarn(policy) && policy) {
             store.saveRecord({ id: randomUUID(), taskId: task.id, runId: run.id,
               at: new Date().toISOString(), kind: 'policy_warning', ...policyWarning(context, policy) });
@@ -319,7 +357,8 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
             const reason = `策略拒绝：${policy.decision.reason}`;
             store.saveRecord({ id: randomUUID(), taskId: task.id, runId: run.id, kind: 'agent_report',
               status: 'failed', summary: reason, at });
-            applyTaskLifecycle(store, task, { kind: 'worker_policy_wait', run }, { at, reason, actor });
+            saveDevelopmentEvidence(at);
+            applyTaskLifecycle(store, task, { kind: 'worker_policy_wait', run, denied: true }, { at, reason, actor });
             return;
           }
           if (policy?.enforced && policy.decision.effect === 'require-approval') {
@@ -332,7 +371,7 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
               id: `policy-${run.id}`, taskId: task.id,
               iteration: task.iteration, sourceSha: event.development.commitSha,
               verificationSkipped: !verificationConfigured(task.repoKey),
-              policyVersion: task.mandate.policyVersion, reason: verificationConfigured(task.repoKey)
+              policyVersion: task.mandate.policyVersion, policy: policy.approval, policyFacts: context, reason: verificationConfigured(task.repoKey)
                 ? policy.decision.reason
                 : `${policy.decision.reason}; verification is not configured, manual delivery only` });
             return;
@@ -394,8 +433,9 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
         if (event.kind === 'result' || decision.state || decision.queueStage)
           applyTaskLifecycle(store, task, { kind: 'worker_advanced', run, event, decision, agentKind }, { at, actor });
         if (event.kind === 'result' && run.stage === 'functional_verify' &&
-            ['blocked', 'failed'].includes(decision.state ?? ''))
-          offerFunctionalReview(run.id, decision.reason ?? event.error ?? 'Functional verification stopped without a valid result');
+            ['blocked', 'failed', 'waiting_human'].includes(decision.state ?? ''))
+          offerFunctionalReview(run.id, event.functionalVerification?.reason ?? decision.reason ?? event.error ??
+            'Functional verification stopped without a valid result');
         if (event.kind === 'result' && run.stage === 'review' && decision.queueStage === 'develop' && event.review)
           store.setRepairBaseRef(task.id, event.review.subjectSha);
         if (event.kind === 'result' && run.stage === 'functional_verify' &&
@@ -497,6 +537,38 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
       checkBinding(runId, binding);
       handlers.onWorkerFailure(runId, reason, disposition, terminationUnconfirmed);
     });
+  const editCheck = defineInput(editPolicyCheck, ({ runId, binding, risk }) => {
+    checkBinding(runId, binding);
+    const run = store.getRun(runId);
+    const task = run && store.getTask(run.taskId);
+    if (!run || run.stage !== 'develop' || run.status !== 'running' || !task || task.iteration !== run.iteration)
+      throw new Error('Edit policy check has no active development Run');
+    const context = editPolicyContext(task, risk, policyVersion);
+    const outcome = decide({ ...context, approvals: store.approvedPolicyEvidence(task.id) }, reviewPolicy);
+    if (outcome) store.saveRecord(policyDecisionRecord({ ...context, runId }, outcome, randomUUID(), new Date().toISOString()));
+    if (shouldWarn(outcome) && outcome)
+      store.saveRecord({ id: randomUUID(), taskId: task.id, runId, kind: 'policy_warning',
+        at: new Date().toISOString(), ...policyWarning(context, outcome) });
+    if (!outcome?.enforced || outcome.decision.effect === 'allow') return true;
+    const at = new Date().toISOString();
+    const reason = outcome.decision.reason;
+    applyTaskLifecycle(store, task, { kind: 'worker_policy_wait', run, denied: outcome.decision.effect === 'deny' }, { at, reason, actor });
+    if (outcome.decision.effect === 'deny' || !task.baseRef || risk === 'unknown') {
+      store.saveRecord({ id: randomUUID(), taskId: task.id, runId, kind: 'agent_report', status: 'failed', summary: reason, at });
+      return false;
+    }
+    if (store.hasOpenHumanRequest(task.id)) return false;
+    const requestId = randomUUID();
+    if (outcome.requirements.some(item => item.approvalKind === 'scope_change')) {
+      store.saveApprovalRequest({ kind: 'scope_change', id: requestId, taskId: task.id,
+        iteration: task.iteration, sourceSha: task.baseRef, policyVersion,
+        proposedMandate: { ...task.mandate, allowedActions: [...new Set(task.mandate.allowedActions).add('edit')],
+          maxAutoRisk: riskRank[risk] > riskRank[task.mandate.maxAutoRisk] ? risk : task.mandate.maxAutoRisk,
+          authority: { kind: 'human_approval', approvalRef: requestId } } });
+    } else store.saveApprovalRequest({ kind: 'edit_policy', id: requestId, taskId: task.id,
+      iteration: task.iteration, sourceSha: task.baseRef, policyVersion, reason, risk, policy: outcome.approval });
+    return false;
+  });
   const functionalRecovery = defineInput(defineMessage('command', 'functional_review_recovery', z.object({ ...bound, binding: runBinding.optional(), reason: id })),
     ({ runId, reason, binding }) => {
       if (binding) checkBinding(runId, binding);
@@ -508,7 +580,7 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
     sourceHandlers: [humanRoute],
     humanHandlers: [humanAnswer, humanApproval],
     taskHandlers: [reopenInput],
-    workerHandlers: [agentInput, recoveryInput, questionEnded, workerFailure, functionalRecovery],
+    workerHandlers: [editCheck, agentInput, recoveryInput, questionEnded, workerFailure, functionalRecovery],
     legacySignal, bindingFor, eventForSignal, humanRoute, questionEnded, workerFailure, functionalRecovery, reopenInput,
   };
 }

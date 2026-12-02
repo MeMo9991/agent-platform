@@ -16,6 +16,4 @@ platform:
           projectRef: example-org/sample-repo
           targetBranch: main
           credentialsRef: unconfigured
-          scheduledApprovalSources: []  # 显式关闭该仓库的定时送审。
-          # scheduledApprovalEventKinds: [bug]  # 可选；不填时不限事件类型。
 schedules: []

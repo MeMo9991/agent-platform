@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
 import { createEventIngress } from '../src/event/ingress.js';
-import { createDefectSource, defectMetadataFields, normalizeDefect, parseDefectDetail, parseDescription } from '../src/event/sources/devops/defects.js';
+import { createDefectSource, defectMetadataFields, normalizeDefect, parseDefectComments, parseDefectDetail, parseDescription } from '../src/event/sources/devops/defects.js';
 import { createDefectApiReaders } from '../src/event/sources/devops/client.js';
 import { createDevopsAttachmentReader } from '../src/event/sources/devops/attachment.js';
 import { pollSource } from '../src/event/poll.js';
@@ -59,14 +59,15 @@ test('two-page scan persists pending events, deduplicates repeats and recovers a
         if (number === 2 && failPageTwo) throw new Error('page two failed');
         return number === 1 ? page(1, [item(1), item(2)]) : page(2, [item(3)]);
       }, async id => ({ ...detail(id), data: { ...detail(id).data,
-        description: description.replace(/f2588fdaaacd4f7d975e615e64ec03d0/g, attachmentToken) } }));
+        description: description.replace(/f2588fdaaacd4f7d975e615e64ec03d0/g, attachmentToken) } }),
+      undefined, async () => ({ code: '200', success: true, data: [] }));
     await assert.rejects(pollSource(source, ingress), /page two failed/);
     assert.equal(store.listPending(10).length, 2);
     failPageTwo = false;
-    assert.equal(await pollSource(source, ingress), 3);
+    assert.deepEqual(await pollSource(source, ingress), { scanned: 3, added: 1, duplicates: 2, conflicts: 0 });
     assert.equal(store.listPending(10).length, 3);
     attachmentToken = 'b'.repeat(32);
-    assert.equal(await pollSource(source, ingress), 3);
+    assert.deepEqual(await pollSource(source, ingress), { scanned: 3, added: 0, duplicates: 3, conflicts: 0 });
     assert.equal(store.listPending(10).length, 3);
     assert.equal(store.db.prepare('SELECT count(*) AS n FROM task').get()?.n, 0);
     store.close();
@@ -198,7 +199,8 @@ test('configured DevOps task starts and reads list and detail through the regist
     const path = String(input).split('/').at(-1)!;
     paths.push(path);
     assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer test-only');
-    return Response.json(path === 'list' ? { code: '200', success: true,
+    return Response.json(new URL(String(input)).pathname.endsWith('/treeList')
+      ? { code: '200', success: true, data: [] } : path === 'list' ? { code: '200', success: true,
       data: { pageNum: 1, pageSize: 10, total: 1, list: [item(11406133)] } } : detail(11406133));
   };
   try {
@@ -206,7 +208,9 @@ test('configured DevOps task starts and reads list and detail through the regist
       database: join(directory, 'events.sqlite3') }, async () => ({ Authorization: 'Bearer test-only' }),
     error => { throw error; }, request);
     await runtime.stop();
-    assert.deepEqual(paths, ['list', 'query']);
+    assert.equal(paths.length, 3);
+    assert.deepEqual(paths.slice(0, 2), ['list', 'query']);
+    assert.ok(paths[2]?.startsWith('treeList?'));
     const reopened = new SqliteStore(join(directory, 'events.sqlite3'), { [config.sourceId]: defectMetadataFields });
     assert.deepEqual(reopened.listPending(10).map(event => [event.externalId, event.repoKey,
       event.metaData.repositorySelection]), [['11406133', 'agent-platform', 'default']]);
@@ -214,26 +218,38 @@ test('configured DevOps task starts and reads list and detail through the regist
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('Open and Reopen feedback keeps DevOps comment threads with the original defect text', async () => {
+test('every supported defect status includes comment threads and fails closed when comments are unavailable', async () => {
   const comment = (id: number, text: string, children: unknown[] | null = null) => ({
     id, itemId: 1, gmtCreated: `2026-11-25T11:34:0${id}.000+00:00`,
     content: JSON.stringify(['root', {}, ['p', {}, ['span', {}, text]]]), children,
   });
-  for (const statusId of [3166017, 3166019]) {
+  for (const statusId of [3166016, 3166017, 3166019]) {
     let refuse = true;
+    let commentText = '可以';
     const source = createDefectSource(config, async () => page(1, [item(1)], 1),
       async () => ({ ...detail(1), data: { ...detail(1).data, statusId } }), undefined, async id => {
         assert.equal(id, 1);
         if (refuse) throw new Error('Comments unavailable');
-        return { code: '200', success: true, data: [comment(3, '可以'), comment(1, '下周五', [comment(2, '测试')])] };
+        return { code: '200', success: true, data: [comment(3, commentText), comment(1, '下周五', [comment(2, '测试')])] };
       });
     await assert.rejects(source.read(), /Comments unavailable/);
     refuse = false;
     const { events: [feedback] } = await source.read();
     assert.equal(feedback?.metaData.statusId, statusId);
     assert.deepEqual(feedback?.association,
-      { scope: String(config.businessProjectId), phase: String(statusId), continueTask: true });
+      { scope: String(config.businessProjectId), phase: String(statusId), continueTask: statusId !== 3166016 });
     assert.match(feedback!.body, /中文详情[\s\S]+- 下周五\n  - 回复：测试\n- 可以$/);
     assert.equal(feedback?.attachments.length, 1);
+    commentText = '评论已补充';
+    const changed = (await source.read()).events[0]!;
+    assert.notEqual(changed.revision, feedback?.revision);
+    assert.match(changed.body, /评论已补充/);
+    assert.equal(changed.metaData.gmtModified, feedback?.metaData.gmtModified);
   }
+});
+
+test('successful DevOps comment responses can have null data for an empty thread', () => {
+  assert.equal(parseDefectComments({ code: '200', success: true, data: null }, 1), '');
+  assert.equal(parseDefectComments({ code: '200', success: true, data: [] }, 1), '');
+  assert.throws(() => parseDefectComments({ code: '500', success: false, data: null }, 1));
 });

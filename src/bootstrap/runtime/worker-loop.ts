@@ -19,14 +19,25 @@ export function startWorkerLoop(worker: { tick(): Promise<unknown>; poll?(): Pro
 export function startWorkerExecutionLoops(worker: {
   tick(): Promise<unknown>; poll(): Promise<unknown>; processStop(): Promise<void>;
 }, processInputs: () => void, intervalMs: number, onError: (error: unknown) => void) {
-  const interrupts = startWorkerLoop({ async tick() {
-    processInputs();
-    await worker.processStop();
-    processInputs();
-  } }, intervalMs, onError);
-  const runs = startWorkerLoop(worker, intervalMs, onError);
+  let stopping = false;
+  let interrupt: Promise<void> | undefined;
+  const control = () => {
+    if (stopping) return;
+    try {
+      processInputs();
+      if (!interrupt) interrupt = worker.processStop().then(processInputs)
+        .catch(onError).finally(() => { interrupt = undefined; });
+    } catch (error) { onError(error); }
+  };
+  const timer = setInterval(control, intervalMs);
+  const starts = startWorkerLoop({ tick: () => worker.tick() }, intervalMs, onError);
+  const observations = startWorkerLoop({ tick: () => worker.poll() }, intervalMs, onError);
   return {
-    runOnce() { interrupts.runOnce(); runs.runOnce(); },
-    async stop() { await Promise.all([interrupts.stop(), runs.stop()]); },
+    runOnce() { control(); starts.runOnce(); observations.runOnce(); },
+    async stop() {
+      stopping = true;
+      clearInterval(timer);
+      await Promise.all([interrupt, starts.stop(), observations.stop()]);
+    },
   };
 }
