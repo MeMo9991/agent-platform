@@ -14,10 +14,11 @@
     "test": "node --import tsx --test tests/*.test.ts",
     "build": "tsc && npm --workspace web run build",
     "start": "node dist/bootstrap/main.js",
-    "config:migrate": "node --import tsx src/bootstrap/main.ts --migrate-preview",
     "selfcheck": "node dist/bootstrap/selfcheck.js",
     "prune-workspaces": "node --import tsx scripts/prune-workspaces.ts",
-    "repair-missing-development": "node --import tsx scripts/repair-missing-development.ts"
+    "repair-missing-development": "node --import tsx scripts/repair-missing-development.ts",
+    "test:isolated": "node --import tsx --test-skip-pattern=\"development Git proof checks|macOS sandbox limits|trusted check reuses|sandboxed process leaves|trusted npm ci prepares|formal entry rejects a second process|write attestation binds\" --test tests",
+    "verify": "npm run typecheck && npm run test:isolated"
   },
   "dependencies": {
     "yaml": "^2.9.1",

@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpath
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createGitWorkspaceManager } from '../src/agent/worker/workspace.js';
+import { gitDelivery } from '../src/repository-ci/providers/git-delivery.js';
 import { createMacQoderRuntime } from '../src/agent/worker/mac-sandbox.js';
 
 test('verify and review clone the unpushed development commit at a fixed SHA', async () => {
@@ -21,7 +22,7 @@ test('verify and review clone the unpushed development commit at a fixed SHA', a
     git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'base');
     const runtime = join(directory, 'runtime');
     const manager = createGitWorkspaceManager({ repo: { path: repo,
-      remote: 'https://example.test/team/repo.git' } }, runtime, () => 'repo',
+      remote: 'https://example.test/team/repo.git', fetchTarget: async cwd => git(cwd, 'rev-parse', 'HEAD') } }, runtime, () => 'repo',
     () => join(runtime, 'clones', 'develop'));
     const at = new Date().toISOString();
     const development = await manager.prepare({ id: 'develop', taskId: 'task', iteration: 1,
@@ -64,7 +65,7 @@ test('one task clone is copied into independent stage workspaces', async () => {
     let investigatePath = '';
     let developPath = '';
     const manager = createGitWorkspaceManager({ repo: { path: repo,
-      remote: 'https://example.test/team/repo.git' } }, runtime, () => 'repo',
+      remote: 'https://example.test/team/repo.git', fetchTarget: async cwd => git(cwd, 'rev-parse', 'HEAD') } }, runtime, () => 'repo',
     run => run.stage === 'verify' || run.stage === 'review' ||
       (run.stage === 'develop' && Boolean(run.commitSha)) ? developPath : undefined,
     run => run.stage === 'develop' && !run.commitSha ? investigatePath : undefined,
@@ -122,7 +123,7 @@ test('check workspace copy is writable and leaves the pinned source clone untouc
     git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'base');
     const runtime = join(directory, 'runtime');
     const manager = createGitWorkspaceManager({ repo: { path: repo,
-      remote: 'https://example.test/team/repo.git' } }, runtime, () => 'repo',
+      remote: 'https://example.test/team/repo.git', fetchTarget: async cwd => git(cwd, 'rev-parse', 'HEAD') } }, runtime, () => 'repo',
     () => join(runtime, 'clones', 'develop'));
     const at = new Date().toISOString();
     const development = await manager.prepare({ id: 'develop', taskId: 'task', iteration: 1,
@@ -180,7 +181,9 @@ test('trusted npm ci prepares dependencies outside the read-only Run clone',
       assert.ok(proof);
       const launched = runtime.launcher.launch('qoderclicn', ['--version'], clone, proof);
       await new Promise<void>(resolve => launched.process.once('close', resolve));
-      const prepared = await runtime.boundary.prepareDependencies!({ proof, cwd: clone });
+      assert.equal(await runtime.boundary.prepareDependencies!({ proof, cwd: clone, commands: ['mvn'] }), undefined);
+      const prepared = await runtime.boundary.prepareDependencies!({ proof, cwd: clone, commands: ['npm'] });
+      assert.ok(prepared);
       assert.equal(prepared.result, 'passed');
       assert.equal(prepared.terminationConfirmed, true);
       assert.match(realpathSync(join(clone, 'node_modules')), /dependency-install\/node_modules$/);
@@ -192,3 +195,87 @@ test('trusted npm ci prepares dependencies outside the read-only Run clone',
       await runtime.boundary.release!(proof);
     } finally { process.env.HOME = previousHome; rmSync(root, { recursive: true, force: true }); }
   });
+
+test('new investigation starts at the fetched remote target and excludes local-only commits', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-remote-base-'));
+  const remote = join(root, 'remote.git');
+  const repo = join(root, 'repo');
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args,
+    { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  try {
+    git(root, 'init', '--bare', '-q', remote);
+    git(root, 'clone', '-q', remote, repo);
+    git(repo, 'checkout', '-b', 'dev');
+    git(repo, 'config', 'user.email', 'test@example.test'); git(repo, 'config', 'user.name', 'Test');
+    writeFileSync(join(repo, 'file.txt'), 'base\n');
+    git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'base');
+    git(repo, 'push', 'origin', 'dev');
+    const target = git(repo, 'rev-parse', 'HEAD');
+    writeFileSync(join(repo, 'unrelated.txt'), 'another task\n');
+    git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'local-only work');
+    const localHead = git(repo, 'rev-parse', 'HEAD');
+    let fetched = 0;
+    let unavailable = false;
+    const manager = createGitWorkspaceManager({ repo: { path: repo, remote,
+      async fetchTarget(cwd: string) {
+        fetched++;
+        if (unavailable) throw new Error('Remote target unavailable');
+        git(cwd, 'fetch', '--no-tags', 'origin', 'refs/heads/dev');
+        return git(cwd, 'rev-parse', 'FETCH_HEAD');
+      } } }, join(root, 'runtime'), () => 'repo');
+    const workspace = await manager.prepare({ id: 'investigate', taskId: 'task', iteration: 1,
+      stage: 'investigate', status: 'running', priority: 0, attempt: 0, createdAt: new Date().toISOString() });
+    assert.equal(workspace.baseSha, target);
+    assert.equal(fetched, 1);
+    assert.equal(existsSync(join(workspace.path, 'unrelated.txt')), false);
+    assert.equal(git(workspace.path, 'rev-parse', 'HEAD'), target);
+    assert.equal(git(repo, 'rev-parse', 'HEAD'), localHead);
+    unavailable = true;
+    await assert.rejects(manager.prepare({ id: 'failed-fetch', taskId: 'other-task', iteration: 1,
+      stage: 'investigate', status: 'running', priority: 0, attempt: 0, createdAt: new Date().toISOString() }),
+    /Remote target unavailable/);
+    assert.equal(existsSync(join(root, 'runtime', 'clones', 'failed-fetch')), false);
+    assert.equal(git(repo, 'rev-parse', 'HEAD'), localHead);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('delivery rejects hidden baseline commits and accepts an independently advanced target', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-delivery-base-'));
+  const git = (...args: string[]) => execFileSync('git', args,
+    { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  try {
+    git('init', '-q');
+    git('config', 'user.email', 'test@example.test'); git('config', 'user.name', 'Test');
+    writeFileSync(join(root, 'file.txt'), 'base\n');
+    git('add', '.'); git('commit', '-qm', 'base');
+    const target = git('rev-parse', 'HEAD');
+    writeFileSync(join(root, 'unrelated.txt'), 'another task\n');
+    git('add', '.'); git('commit', '-qm', 'unrelated local task');
+    const contaminatedBase = git('rev-parse', 'HEAD');
+    writeFileSync(join(root, 'file.txt'), 'fixed\n');
+    git('add', '.'); git('commit', '-qm', 'fix');
+    const contaminatedSource = git('rev-parse', 'HEAD');
+    const repo = { repoKey: 'repo', provider: 'github', hostUrl: 'https://example.test', projectRef: 'team/repo',
+      targetBranch: 'dev', credentialsRef: 'fixture', localChecks: [] };
+    let fetchedTarget = target;
+    const delivery = { ...gitDelivery, async fetchTarget() { return fetchedTarget; } };
+    await assert.rejects(delivery.verifyTargetDiff(repo, root, contaminatedBase, contaminatedSource, target),
+      /merge base differs from the reviewed base/);
+    git('checkout', '--detach', target);
+    writeFileSync(join(root, 'file.txt'), 'fixed\n');
+    git('add', '.'); git('commit', '-qm', 'isolated fix');
+    const cleanSource = git('rev-parse', 'HEAD');
+    git('checkout', '--detach', target);
+    writeFileSync(join(root, 'target-only.txt'), 'remote update\n');
+    git('add', '.'); git('commit', '-qm', 'target advanced');
+    const advancedTarget = git('rev-parse', 'HEAD');
+    await assert.rejects(delivery.verifyTargetDiff(repo, root, target, cleanSource, advancedTarget),
+      /Target branch changed/);
+    fetchedTarget = advancedTarget;
+    await delivery.verifyTargetDiff(repo, root, target, cleanSource, advancedTarget);
+    const approved = await delivery.readDiff(root, target, cleanSource);
+    const mrBase = git('merge-base', cleanSource, advancedTarget);
+    assert.deepEqual(await delivery.readDiff(root, mrBase, cleanSource), approved);
+    assert.deepEqual(approved.changed, ['file.txt']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

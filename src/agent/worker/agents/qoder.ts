@@ -58,6 +58,7 @@ export function createQoderRunner(launcher: IsolatedProcessLauncher, logDirector
     exitCode?: number; stdout: string; stderr: string;
     resultRef?: string; error?: string }>();
   return {
+    outputProtocol: 1,
     capabilities() { return { start: launcher.verified ? 'supported' : 'unverified',
       resume: 'unsupported', send: 'unsupported', cancel: launcher.verified ? 'supported' : 'unverified',
       attachments: launcher.verified ? 'supported' : 'unverified', usage: 'unverified' }; },
@@ -85,7 +86,9 @@ export function createQoderRunner(launcher: IsolatedProcessLauncher, logDirector
         '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
         '--setting-sources', 'user', ...(model === undefined ? [] : ['--model', model]),
         '--append-system-prompt', buildQoderSystemPrompt(request),
-        ...(['investigate', 'verify', 'review'].includes(request.stage) ? ['--tools', 'Read', 'Grep', 'Glob', 'Skill',
+        ...(request.stage === 'investigate' ? ['--tools', 'Read', 'Grep', 'Glob',
+          '--allowed-tools', 'Read,Grep,Glob'] : []),
+        ...(['verify', 'review'].includes(request.stage) ? ['--tools', 'Read', 'Grep', 'Glob', 'Skill',
           '--allowed-tools', 'Read,Grep,Glob,Skill'] : []),
         ...(request.stage === 'functional_verify' ? ['--tools', 'Read', 'Grep', 'Glob', 'Bash', 'Skill',
           '--allowed-tools', 'Read,Grep,Glob,Bash,Skill'] : []),
@@ -236,8 +239,8 @@ export function createQoderRunner(launcher: IsolatedProcessLauncher, logDirector
       if (!log || log.path !== resolve(resultRef) || log.exitCode !== 0)
         throw new Error('Previous Qoder result is unavailable or mismatched');
       const result = finalText(log.stdout, sessionId);
-      if (!result || Buffer.byteLength(result, 'utf8') > 8192)
-        throw new Error('Previous Qoder conclusion is missing or exceeds 8 KiB');
+      if (!result || Buffer.byteLength(result, 'utf8') > 65_536)
+        throw new Error('Previous Qoder conclusion is missing or exceeds 64 KiB');
       return result;
     },
     async cancel(sessionId) {

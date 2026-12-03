@@ -1,17 +1,19 @@
+import { stringify } from 'yaml';
+import { createConfigFixture } from './config-fixture.js';
+import { readConfigDocuments } from '../src/configuration/documents.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
 import { createEventIngress } from '../src/event/ingress.js';
-import { createDefectSource, defectMetadataFields, normalizeDefect, parseDefectDetail, parseDescription } from '../src/event/sources/devops/defects.js';
+import { createDefectSource, defectMetadataFields, normalizeDefect, parseDefectComments, parseDefectDetail, parseDescription } from '../src/event/sources/devops/defects.js';
 import { createDefectApiReaders } from '../src/event/sources/devops/client.js';
 import { createDevopsAttachmentReader } from '../src/event/sources/devops/attachment.js';
 import { pollSource } from '../src/event/poll.js';
-import { startConfiguredSchedules } from '../src/bootstrap/schedules/start-schedules.js';
-import { loadScheduleConfig } from '../src/bootstrap/schedules/scheduler.js';
+import { createScheduledRuntime } from '../src/bootstrap/schedules/start-schedules.js';
 
 const config = { sourceId: 'devops-assigned', businessProjectId: 4655971863, pageSize: 2 };
 const item = (id: number) => ({ id, subject: `缺陷 ${id}`, businessProjectId: config.businessProjectId,
@@ -59,14 +61,15 @@ test('two-page scan persists pending events, deduplicates repeats and recovers a
         if (number === 2 && failPageTwo) throw new Error('page two failed');
         return number === 1 ? page(1, [item(1), item(2)]) : page(2, [item(3)]);
       }, async id => ({ ...detail(id), data: { ...detail(id).data,
-        description: description.replace(/f2588fdaaacd4f7d975e615e64ec03d0/g, attachmentToken) } }));
+        description: description.replace(/f2588fdaaacd4f7d975e615e64ec03d0/g, attachmentToken) } }),
+      undefined, async () => ({ code: '200', success: true, data: [] }));
     await assert.rejects(pollSource(source, ingress), /page two failed/);
     assert.equal(store.listPending(10).length, 2);
     failPageTwo = false;
-    assert.equal(await pollSource(source, ingress), 3);
+    assert.deepEqual(await pollSource(source, ingress), { scanned: 3, added: 1, duplicates: 2, conflicts: 0 });
     assert.equal(store.listPending(10).length, 3);
     attachmentToken = 'b'.repeat(32);
-    assert.equal(await pollSource(source, ingress), 3);
+    assert.deepEqual(await pollSource(source, ingress), { scanned: 3, added: 0, duplicates: 3, conflicts: 0 });
     assert.equal(store.listPending(10).length, 3);
     assert.equal(store.db.prepare('SELECT count(*) AS n FROM task').get()?.n, 0);
     store.close();
@@ -88,19 +91,19 @@ test('version five DevOps duplicates are archived without recreating the routed 
     store.registerSource(config.sourceId, 'devops-defect', 'fixture', true);
     const parsed = parseDefectDetail(detail(1), 1, config.businessProjectId);
     const event = normalizeDefect(parsed.item, config, parsed.description);
-    const { association, ...historicalMeta } = event.metaData;
-    const historical = { ...event, metaData: historicalMeta,
+    const { association, ...historicalEvent } = event;
+    const historical = { ...historicalEvent,
       attachments: event.attachments.map(({ stableKey, ...ref }) => ref) };
     const first = store.accept({ ...historical, revision: 'old-revision-1' }).eventId;
     const second = store.accept({ ...historical, revision: 'old-revision-2' }).eventId;
     store.db.prepare("UPDATE source_event SET status='done' WHERE id=?").run(first);
     store.db.prepare("UPDATE source_event SET status='needs_human' WHERE id=?").run(second);
-    store.db.exec('PRAGMA user_version=5');
+    store.db.exec('DROP TABLE kernel_inbox; DROP TABLE task_stop_work; DROP TABLE delivery_dispatch; DROP TABLE delivery_work; PRAGMA user_version=5');
     store.close();
 
     const upgraded = new SqliteStore(path, metadata);
     try {
-      assert.deepEqual(upgraded.get(first)?.metaData.association, association);
+      assert.deepEqual(upgraded.get(first)?.association, association);
       assert.equal(upgraded.get(first)?.attachments[0]?.stableKey, event.attachments[0]?.stableKey);
       assert.deepEqual(upgraded.accept(event), { eventId: first, duplicate: true });
       assert.equal(upgraded.get(second)?.status, 'done');
@@ -177,36 +180,38 @@ test('DevOps image redirects only to its attachment host without forwarding cred
 });
 
 test('configured DevOps task starts and reads list and detail through the registered handler', async () => {
-  const scheduled = { ...loadScheduleConfig('config/schedules.json').tasks[0]!, enabled: true, runOnStart: true };
+  const scheduled = { ...createConfigFixture().schedules[0]!, businessProjectId: config.businessProjectId, enabled: true, runOnStart: true };
   assert.equal(scheduled.intervalSeconds, 300);
   const directory = mkdtempSync(join(tmpdir(), 'agent-platform-runtime-'));
   const repoPath = join(directory, 'repo');
   mkdirSync(repoPath);
   execFileSync('git', ['init', '-q', repoPath]);
   execFileSync('git', ['-C', repoPath, 'remote', 'add', 'origin', 'https://github.com/MeMo9991/agent-platform.git']);
-  const platform = JSON.parse(readFileSync('config/platform.json', 'utf8'));
+  const platform = createConfigFixture().platform;
   const repo = platform.projectGroups[0].repositories.pop();
   repo.localPath = repoPath;
   platform.projectGroups[1] = { projectKey: 'devops-project-cloudbom', repositories: [repo],
     defaultRepoKey: 'agent-platform', searchRoot: directory };
-  const platformPath = join(directory, 'platform.json');
-  writeFileSync(platformPath, JSON.stringify(platform));
-  const schedulePath = join(directory, 'schedules.json');
-  writeFileSync(schedulePath, JSON.stringify({ tasks: [scheduled] }));
+  const local = join(directory, 'local.yaml');
+  writeFileSync(local, stringify({ platform, schedules: [scheduled] }));
   const paths: string[] = [];
   const request: typeof fetch = async (input, init) => {
     const path = String(input).split('/').at(-1)!;
     paths.push(path);
     assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer test-only');
-    return Response.json(path === 'list' ? { code: '200', success: true,
+    return Response.json(new URL(String(input)).pathname.endsWith('/treeList')
+      ? { code: '200', success: true, data: [] } : path === 'list' ? { code: '200', success: true,
       data: { pageNum: 1, pageSize: 10, total: 1, list: [item(11406133)] } } : detail(11406133));
   };
   try {
-    const runtime = startConfiguredSchedules({ platform: platformPath, schedules: schedulePath,
-      database: join(directory, 'events.sqlite3') }, async () => ({ Authorization: 'Bearer test-only' }),
-    error => { throw error; }, request);
+    const configured = readConfigDocuments({ local });
+    const runtime = createScheduledRuntime(join(directory, 'events.sqlite3'), configured.platform, configured.schedules,
+      async () => ({ Authorization: 'Bearer test-only' }), error => { throw error; }, request);
+    runtime.start();
     await runtime.stop();
-    assert.deepEqual(paths, ['list', 'query']);
+    assert.equal(paths.length, 3);
+    assert.deepEqual(paths.slice(0, 2), ['list', 'query']);
+    assert.ok(paths[2]?.startsWith('treeList?'));
     const reopened = new SqliteStore(join(directory, 'events.sqlite3'), { [config.sourceId]: defectMetadataFields });
     assert.deepEqual(reopened.listPending(10).map(event => [event.externalId, event.repoKey,
       event.metaData.repositorySelection]), [['11406133', 'agent-platform', 'default']]);
@@ -214,26 +219,38 @@ test('configured DevOps task starts and reads list and detail through the regist
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('Open and Reopen feedback keeps DevOps comment threads with the original defect text', async () => {
+test('every supported defect status includes comment threads and fails closed when comments are unavailable', async () => {
   const comment = (id: number, text: string, children: unknown[] | null = null) => ({
     id, itemId: 1, gmtCreated: `2026-11-25T11:34:0${id}.000+00:00`,
     content: JSON.stringify(['root', {}, ['p', {}, ['span', {}, text]]]), children,
   });
-  for (const statusId of [3166017, 3166019]) {
+  for (const statusId of [3166016, 3166017, 3166019]) {
     let refuse = true;
+    let commentText = '可以';
     const source = createDefectSource(config, async () => page(1, [item(1)], 1),
       async () => ({ ...detail(1), data: { ...detail(1).data, statusId } }), undefined, async id => {
         assert.equal(id, 1);
         if (refuse) throw new Error('Comments unavailable');
-        return { code: '200', success: true, data: [comment(3, '可以'), comment(1, '下周五', [comment(2, '测试')])] };
+        return { code: '200', success: true, data: [comment(3, commentText), comment(1, '下周五', [comment(2, '测试')])] };
       });
     await assert.rejects(source.read(), /Comments unavailable/);
     refuse = false;
     const { events: [feedback] } = await source.read();
     assert.equal(feedback?.metaData.statusId, statusId);
-    assert.deepEqual(feedback?.metaData.association,
-      { scope: String(config.businessProjectId), phase: String(statusId), continueTask: true });
+    assert.deepEqual(feedback?.association,
+      { scope: String(config.businessProjectId), phase: String(statusId), continueTask: statusId !== 3166016 });
     assert.match(feedback!.body, /中文详情[\s\S]+- 下周五\n  - 回复：测试\n- 可以$/);
     assert.equal(feedback?.attachments.length, 1);
+    commentText = '评论已补充';
+    const changed = (await source.read()).events[0]!;
+    assert.notEqual(changed.revision, feedback?.revision);
+    assert.match(changed.body, /评论已补充/);
+    assert.equal(changed.metaData.gmtModified, feedback?.metaData.gmtModified);
   }
+});
+
+test('successful DevOps comment responses can have null data for an empty thread', () => {
+  assert.equal(parseDefectComments({ code: '200', success: true, data: null }, 1), '');
+  assert.equal(parseDefectComments({ code: '200', success: true, data: [] }, 1), '');
+  assert.throws(() => parseDefectComments({ code: '500', success: false, data: null }, 1));
 });

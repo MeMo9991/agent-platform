@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { SourceEvent } from '../../../event/model.js';
+import type { SourceEvent } from '../../../agent/kernel/source-event.js';
 import { defectAssociation, defectAttachmentKey } from '../../../event/sources/devops/defects.js';
 
 export function migrateEventAssociations(db: DatabaseSync, readEvent: (id: string) => SourceEvent | undefined): void {

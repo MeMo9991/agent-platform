@@ -4,7 +4,7 @@ import { evaluateStage5Action } from '../src/authorization/stage5-policy.js';
 
 test('stage five risk cannot be reduced by model or stale approval', () => {
   const repository = { repoKey: 'repo', provider: 'github' as const, hostUrl: 'https://github.com',
-    projectRef: 'team/repo', targetBranch: 'main', requiredChecks: [], credentialsRef: 'env:TOKEN', localChecks: [] };
+    projectRef: 'team/repo', targetBranch: 'main', credentialsRef: 'env:TOKEN', localChecks: [] };
   const mandate = { sourceEventId: 'event', repoKey: 'repo', goal: 'Task',
     allowedActions: ['investigate', 'edit', 'open_pr', 'merge'] as ('investigate' | 'edit' | 'open_pr' | 'merge')[],
     maxAutoRisk: 'high' as const, policyVersion: 'v1',
@@ -15,7 +15,8 @@ test('stage five risk cannot be reduced by model or stale approval', () => {
   assert.equal(evaluateStage5Action(input).kind, 'needs_approval');
   assert.equal(evaluateStage5Action({ ...input, approvalValid: true }).kind, 'allow');
   assert.equal(evaluateStage5Action({ ...input, targetBranch: 'other', approvalValid: true }).kind, 'deny');
-  assert.equal(evaluateStage5Action({ ...input, changedPaths: ['.github/workflows/ci.yml'],
+  assert.equal(evaluateStage5Action({ ...input, repository: { ...input.repository, sensitivePaths: ['.github/workflows/'] },
+    changedPaths: ['.github/workflows/ci.yml'],
     modelRisk: 'low', approvalValid: true }).risk, 'high');
   assert.equal(evaluateStage5Action({ ...input, modelRisk: 'unknown', approvalValid: true }).kind, 'deny');
   assert.equal(evaluateStage5Action({ ...input, mandate: { ...mandate, maxAutoRisk: 'low' },

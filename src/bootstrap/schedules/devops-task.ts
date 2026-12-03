@@ -2,9 +2,9 @@ import type { EventIngress } from '../../event/model.js';
 import { pollSource } from '../../event/poll.js';
 import { createDefectApiReaders } from '../../event/sources/devops/client.js';
 import { createDefectSource } from '../../event/sources/devops/defects.js';
-import type { TaskHandler } from './scheduler.js';
-import type { PlatformConfig } from '../config/config.js';
-import { createRepositorySelector } from '../config/repository-selection.js';
+import type { TaskHandler } from '../../configuration/schedules.js';
+import type { PlatformConfig } from '../../configuration/config.js';
+import { createRepositorySelector } from '../../configuration/repository-selection.js';
 
 export function createDevopsDefectTask(platform: PlatformConfig, ingress: EventIngress,
   authorizationHeaders: () => Promise<HeadersInit>,
@@ -15,6 +15,7 @@ export function createDevopsDefectTask(platform: PlatformConfig, ingress: EventI
     if (task.kind !== 'devops-defect-poll') throw new Error('Expected DevOps defect scan');
     const config = { sourceId: task.id, businessProjectId: task.businessProjectId, pageSize: task.pageSize };
     const readers = createDefectApiReaders(config, authorizationHeaders, request);
-    await pollSource(createDefectSource(config, readers.readPage, readers.readDetail, selectors[task.projectKey], readers.readComments), ingress);
+    const counts = await pollSource(createDefectSource(config, readers.readPage, readers.readDetail, selectors[task.projectKey], readers.readComments), ingress);
+    console.info('Source scan', { sourceId: task.id, ...counts });
   };
 }

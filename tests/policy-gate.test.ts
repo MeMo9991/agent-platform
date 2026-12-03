@@ -2,10 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
 import { createKernelCoordinator } from '../src/agent/kernel/coordinator.js';
+import { submitWorkerReport } from './kernel-fixture.js';
 import { resolveReview } from '../src/authorization/policy/config.js';
-import { setPolicyAuditSink } from '../src/authorization/policy/evaluate.js';
 
-setPolicyAuditSink(() => {});
 
 const base = 'a'.repeat(40);
 const commit = 'b'.repeat(40);
@@ -30,7 +29,7 @@ function fixture(review: Record<string, unknown>, verificationConfigured = true,
 test('missing verification waits for manual delivery approval without queuing verify', async () => {
   const { store, coordinator } = fixture({ mode: 'warn' }, false);
   try {
-    await coordinator.onSignal({ kind: 'agent_event', taskId: 'task',
+    await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId: 'task',
       event: { kind: 'result', runId: 'run', status: 'succeeded', exitCode: 0, resultRef: 'ref',
         development: { ...development(['src/a.ts']), checks: [] } } });
     assert.equal(store.getTask('task')?.state, 'waiting_human');
@@ -51,7 +50,7 @@ test('missing verification waits for manual delivery approval without queuing ve
 test('group verification may follow development without per-repository checks', async () => {
   const { store, coordinator } = fixture({ mode: 'warn' }, true, false);
   try {
-    await coordinator.onSignal({ kind: 'agent_event', taskId: 'task',
+    await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId: 'task',
       event: { kind: 'result', runId: 'run', status: 'succeeded', exitCode: 0, resultRef: 'ref',
         development: { ...development(['src/a.ts']), checks: [] } } });
     assert.equal(store.getTask('task')?.state, 'verifying');
@@ -74,7 +73,7 @@ test('verified review waits for manual delivery approval when external delivery 
       priority: 0, attempt: 1, commitSha: commit, createdAt: at });
     const coordinator = createKernelCoordinator(store, {}, 'p1', 'rule', 'qoder', ['repo'], finder,
       undefined, {}, resolveReview({ mode: 'warn' }, 'p1'), () => true, () => false, () => false);
-    await coordinator.onSignal({ kind: 'agent_event', taskId: 'task',
+    await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId: 'task',
       event: { kind: 'result', runId: 'review', status: 'succeeded', exitCode: 0, resultRef: 'ref',
         review: { subjectSha: commit, verdict: 'pass', findings: [] } } });
     assert.equal(store.getTask('task')?.state, 'waiting_human');
@@ -103,7 +102,7 @@ test('policy approval cannot bypass failed development evidence', async () => {
   const { store, coordinator } = fixture({ mode: 'enforce', limits: { maxFiles: 2,
     maxChangedLines: 2000 } }, false);
   try {
-    await coordinator.onSignal({ kind: 'agent_event', taskId: 'task',
+    await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId: 'task',
       event: { kind: 'result', runId: 'run', status: 'succeeded', exitCode: 0, resultRef: 'ref',
         development: { ...development(['src/a.ts', 'src/b.ts', 'src/c.ts']),
           postCheckVerified: false, checks: [] } } });
@@ -120,10 +119,9 @@ function development(paths: string[]) {
 }
 
 test('develop-complete 在 enforce 下拦截超限变更，任务转 waiting_human', async () => {
-  setPolicyAuditSink(() => {});
   const { store, coordinator } = fixture({ mode: 'enforce', limits: { maxFiles: 2, maxChangedLines: 2000 } });
   try {
-    await coordinator.onSignal({ kind: 'agent_event', taskId: 'task',
+    await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId: 'task',
       event: { kind: 'result', runId: 'run', status: 'succeeded', exitCode: 0, resultRef: 'ref',
         development: development(['src/a.ts', 'src/b.ts', 'src/c.ts']) } });
     assert.equal(store.getTask('task')?.state, 'waiting_human');
@@ -131,14 +129,13 @@ test('develop-complete 在 enforce 下拦截超限变更，任务转 waiting_hum
     const request = store.db.prepare("SELECT payload_json FROM task_record WHERE kind='approval_request' AND status='open'").get();
     assert.ok(request);
     assert.equal(JSON.parse(String(request?.payload_json)).request.kind, 'continue');
-  } finally { setPolicyAuditSink(() => {}); store.close(); }
+  } finally { store.close(); }
 });
 
 test('策略审批通过后继续验证并排队 verify', async () => {
-  setPolicyAuditSink(() => {});
   const { store, coordinator } = fixture({ mode: 'enforce', limits: { maxFiles: 2, maxChangedLines: 2000 } });
   try {
-    await coordinator.onSignal({ kind: 'agent_event', taskId: 'task',
+    await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId: 'task',
       event: { kind: 'result', runId: 'run', status: 'succeeded', exitCode: 0, resultRef: 'ref',
         development: development(['src/a.ts', 'src/b.ts', 'src/c.ts']) } });
     const request = JSON.parse(String(store.db.prepare(
@@ -156,31 +153,29 @@ test('策略审批通过后继续验证并排队 verify', async () => {
     const verify = store.db.prepare("SELECT status, commit_sha FROM run WHERE stage='verify'").get();
     assert.equal(verify?.status, 'queued');
     assert.equal(verify?.commit_sha, commit);
-  } finally { setPolicyAuditSink(() => {}); store.close(); }
+  } finally { store.close(); }
 });
 
 test('develop-complete 在 warn 下记录警告但不拦截', async () => {
-  setPolicyAuditSink(() => {});
   const { store, coordinator } = fixture({ mode: 'warn', limits: { maxFiles: 2, maxChangedLines: 2000 } });
   try {
-    await coordinator.onSignal({ kind: 'agent_event', taskId: 'task',
+    await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId: 'task',
       event: { kind: 'result', runId: 'run', status: 'succeeded', exitCode: 0, resultRef: 'ref',
         development: development(['src/a.ts', 'src/b.ts', 'src/c.ts']) } });
     assert.notEqual(store.getTask('task')?.state, 'waiting_human');
     const warning = store.db.prepare("SELECT payload_json FROM task_record WHERE kind='policy_warning'").get();
     assert.ok(warning);
     assert.equal(JSON.parse(String(warning?.payload_json)).gate, 'develop-complete');
-  } finally { setPolicyAuditSink(() => {}); store.close(); }
+  } finally { store.close(); }
 });
 
 test('develop-complete 在 shadow 下不拦截，任务继续进入验证', async () => {
-  setPolicyAuditSink(() => {});
   const { store, coordinator } = fixture({ mode: 'shadow', limits: { maxFiles: 2, maxChangedLines: 2000 } });
   try {
-    await coordinator.onSignal({ kind: 'agent_event', taskId: 'task',
+    await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId: 'task',
       event: { kind: 'result', runId: 'run', status: 'succeeded', exitCode: 0, resultRef: 'ref',
         development: development(['src/a.ts', 'src/b.ts', 'src/c.ts']) } });
     assert.notEqual(store.getTask('task')?.state, 'waiting_human');
     assert.equal(store.getRun('run')?.status, 'succeeded');
-  } finally { setPolicyAuditSink(() => {}); store.close(); }
+  } finally { store.close(); }
 });

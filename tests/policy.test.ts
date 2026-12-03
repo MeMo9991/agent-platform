@@ -1,12 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { resolveReview } from '../src/authorization/policy/config.js';
-import { decide, setPolicyAuditSink } from '../src/authorization/policy/evaluate.js';
+import { decide } from '../src/authorization/policy/evaluate.js';
 
 import type { PolicyContext, PolicyHook } from '../src/authorization/policy/model.js';
 
 // 测试不写真实审计日志
-setPolicyAuditSink(() => {});
 
 const sha = 'a'.repeat(40);
 const clean: PolicyContext = { gate: 'openPr', repoKey: 'repo', paths: ['src/a.ts'],
@@ -96,9 +95,8 @@ test('规则变化会改变指纹，审计会记录命中规则', () => {
   const second = withReview({ bundle: 'v2' });
   assert.notEqual(first?.fingerprint, second?.fingerprint);
   const entries: Record<string, unknown>[] = [];
-  setPolicyAuditSink(entry => entries.push(entry));
-  try { decide(clean, withReview({ mode: 'enforce' })); }
-  finally { setPolicyAuditSink(() => {}); }
+  decide(clean, resolveReview({ mode: 'enforce' }, 'p1', entry => entries.push(entry)));
+  decide(clean, withReview({ mode: 'enforce' }));
   assert.equal(entries.length, 1);
   assert.equal(entries[0]?.gate, 'openPr');
   assert.deepEqual(entries[0]?.matches, ['gate:openPr']);

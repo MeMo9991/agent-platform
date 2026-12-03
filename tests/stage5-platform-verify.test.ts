@@ -196,7 +196,9 @@ test('platform verify blocks when a check fails and does not queue review', asyn
   }
 });
 
-test('group verify executes configured command and records pinned repository inputs', async () => {
+for (const [buildFile, selector] of [['pom.xml', 'service/domain'], ['Build/pom.xml', '../service/domain'],
+  ['nested/build/pom.xml', '../../service/domain']] as const)
+  test(`Maven group verify runs normal tests from ${buildFile} and records pinned inputs`, async () => {
   const directory = mkdtempSync(join(tmpdir(), 'agent-platform-group-run-'));
   const store = new SqliteStore(':memory:');
   try {
@@ -205,21 +207,19 @@ test('group verify executes configured command and records pinned repository inp
     const source = join(directory, 'source');
     const copy = join(directory, 'check');
     mkdirSync(source);
-    const manifest = { projectKey: 'group', buildFile: 'Build/pom.xml',
+    const manifest = { projectKey: 'group', buildFile,
       buildFileSha256: 'd'.repeat(64), buildFileRef: join(directory, 'build.pom'), inputs: [
         { repoKey: 'agent-platform', directory: 'service', sha },
         { repoKey: 'peer', directory: 'peer', sha: 'e'.repeat(40) }],
-      changedModules: ['service/domain'], changedTests: ['FocusedTest'] };
+      changedModules: ['service/domain'] };
     const task = createTask(at, sha);
     store.saveTask(task);
     store.saveRun({ id: 'group-run', taskId: task.id, iteration: 1, stage: 'verify',
       status: 'queued', priority: 0, attempt: 0, agentKind: 'qoder', commitSha: sha, createdAt: at });
     const coordinator = createKernelCoordinator(store, {}, 'p1', 'test', 'qoder', ['agent-platform']);
-    const verifier = mavenVerifier({ type: 'maven', scope: 'group', buildFile: manifest.buildFile,
-      testJvmArgs: ['-javaagent:${CACHE}/fixture-agent.jar'] }, {});
+    const verifier = mavenVerifier({ type: 'maven', buildFile: manifest.buildFile }, {}, true);
     const commands: string[] = [];
     let checkedInputs = false;
-    let selectedTests = ['FocusedTest'];
     const manager = createWorkerManager({ store, coordinator, enabledAgents: ['qoder'],
       runners: { qoder: { capabilities: () => ({ start: 'supported' }),
         async start() { throw new Error('Group verify must not start an Agent'); },
@@ -229,11 +229,11 @@ test('group verify executes configured command and records pinned repository inp
         async cancel() { return { kind: 'accepted' as const }; } } }, workspace: {
         async prepare() { return { repoKey: task.repoKey, path: source, baseSha: sha }; },
         async prepareCheckCopy() { mkdirSync(copy); return { path: copy, baseSha: sha,
-          groupManifest: { ...manifest, changedTests: selectedTests } }; },
+          groupManifest: manifest }; },
         async cleanupCheckCopy() { rmSync(copy, { recursive: true, force: true }); },
         async verifyAfterChecks() { /* fixed subject SHA checked by the real workspace manager */ },
         async verifyGroupCheckCopy(run) { assert.deepEqual(run.groupManifest,
-          { ...manifest, changedTests: selectedTests }); checkedInputs = true; },
+          manifest); checkedInputs = true; },
       }, skills: { async load(ref) { return { ref, content: 'verify' }; } },
       boundary: {
         async attest(value) { return { verified: true as const, runId: value.runId, repoKey: value.repoKey,
@@ -258,12 +258,10 @@ test('group verify executes configured command and records pinned repository inp
     assert.deepEqual(store.getRun('group-run')?.groupManifest, manifest);
     assert.equal(await manager.poll(), 1);
     assert.deepEqual(commands, [
-      'mvn -B -ntp -f Build/pom.xml -pl ../service/domain -am -DskipTests install',
-      `mvn -B -ntp -f Build/pom.xml -pl ../service/domain -Dtest=FocusedTest -Dsurefire.failIfNoSpecifiedTests=false -DargLine=-javaagent:${join(copy, '.agent-cache')}/fixture-agent.jar verify`]);
+      `mvn -B -ntp -f ${buildFile} -pl ${selector} -am verify`]);
     assert.equal(checkedInputs, true);
     assert.equal(store.getTask(task.id)?.state, 'reviewing');
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_record WHERE kind='group_verification'").get()?.n, 1);
-    selectedTests = [];
     store.saveTask({ ...task, id: 'task-without-tests' });
     store.saveRun({ id: 'group-run-without-tests', taskId: 'task-without-tests', iteration: 1,
       stage: 'verify', status: 'queued', priority: 0, attempt: 0, agentKind: 'qoder',
@@ -271,7 +269,7 @@ test('group verify executes configured command and records pinned repository inp
     assert.equal(await manager.tick(), true);
     assert.equal(await manager.poll(), 1);
     assert.equal(store.getRun('group-run-without-tests')?.status, 'succeeded');
-    assert.deepEqual(commands.slice(2), [
-      'mvn -B -ntp -f Build/pom.xml -pl ../service/domain -am -DskipTests install']);
+    assert.deepEqual(commands.slice(1), [
+      `mvn -B -ntp -f ${buildFile} -pl ${selector} -am verify`]);
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });

@@ -30,8 +30,25 @@ test('investigate prompt is read-only, avoids repeated searches and owns the que
     workspace: { baseSha: 'a'.repeat(40) } } as Parameters<typeof buildQoderSystemPrompt>[0]);
   assert.match(prompt, /strictly read-only/);
   assert.match(prompt, /Do not repeat the same tool call/);
-  assert.match(prompt, /"kind":"question"/);
+  assert.match(prompt, /"kind":"needs_input"/);
   assert.match(prompt, /normal investigation conclusion/);
+  assert.match(prompt, /do not invoke external skills/);
+  assert.match(prompt, /frontier/);
+  assert.match(prompt, /A question that depends on an unanswered question belongs to a later round/);
+  assert.match(prompt, /actual human answers/);
+  assert.doesNotMatch(prompt, /First tool call|Invoke the `Skill` tool/);
+});
+
+test('protocol v1 output contract is appended for every Qoder stage', () => {
+  for (const stage of ['investigate', 'develop', 'verify', 'functional_verify', 'review', 'release_prepare'] as const) {
+    const prompt = buildQoderSystemPrompt({ stage, outputProtocol: 1, mandate: { goal: 'Check' },
+      workspace: { baseSha: 'a'.repeat(40) } } as Parameters<typeof buildQoderSystemPrompt>[0]);
+    assert.match(prompt, /Worker output protocol v1 is required/);
+    assert.match(prompt, /"version":1,"kind":"needs_input"/);
+    assert.match(prompt, /"version":1,"kind":"completed"/);
+    assert.match(prompt, /"version":1,"kind":"failed"/);
+    assert.match(prompt, /platform binds the Run and Session identity/);
+  }
 });
 
 test('develop prompt owns the question contract without a separate question.md', () => {
@@ -48,7 +65,7 @@ test('develop prompt owns the question contract without a separate question.md',
 
   const prompt = buildQoderSystemPrompt({ stage: 'develop', mandate: { goal: 'Develop' },
     workspace: { baseSha: 'a'.repeat(40) } } as Parameters<typeof buildQoderSystemPrompt>[0]);
-  assert.match(prompt, /"kind":"question"/);
+  assert.match(prompt, /"kind":"needs_input"/);
   assert.match(prompt, /normal development result/);
 });
 
@@ -72,7 +89,7 @@ test('develop grants only the built-in tools needed to edit and commit in its sa
     assert.equal(args[args.indexOf('--permission-mode') + 1], 'bypass_permissions');
     assert.match(args[args.indexOf('--append-system-prompt') + 1]!, /Commit authorized changes.*Git worktree clean/);
     assert.match(args[args.indexOf('--append-system-prompt') + 1]!, /previousResults are historical, unverified reports/);
-    assert.match(args[args.indexOf('--append-system-prompt') + 1]!, /"kind":"question"/);
+    assert.match(args[args.indexOf('--append-system-prompt') + 1]!, /"kind":"needs_input"/);
     assert.equal(args[args.indexOf('--setting-sources') + 1], 'user');
     assert.deepEqual(args.slice(args.indexOf('--tools'), args.indexOf('--tools') + 10),
       ['--tools', 'Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash', 'Skill',
@@ -181,8 +198,8 @@ test('Qoder confirms input only after assistant output and keeps an early exit p
     assert.equal(args.includes('--model'), false);
     assert.equal(args[args.indexOf('--permission-mode') + 1], 'dont_ask');
     assert.equal(args[args.indexOf('--setting-sources') + 1], 'user');
-    assert.deepEqual(args.slice(args.indexOf('--tools'), args.indexOf('--tools') + 7),
-      ['--tools', 'Read', 'Grep', 'Glob', 'Skill', '--allowed-tools', 'Read,Grep,Glob,Skill']);
+    assert.deepEqual(args.slice(args.indexOf('--tools'), args.indexOf('--tools') + 6),
+      ['--tools', 'Read', 'Grep', 'Glob', '--allowed-tools', 'Read,Grep,Glob']);
     assert.equal(args[args.indexOf('--attachment') + 1], realpathSync(imagePath));
     return { process: child, terminate: () => true, isTerminated: () => true };
   } }, directory);

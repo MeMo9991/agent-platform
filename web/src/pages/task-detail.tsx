@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { Diff, Hunk, parseDiff } from 'react-diff-view';
 import 'react-diff-view/style/index.css';
-import { RiCheckLine, RiCloseLine, RiEditLine, RiFileCopyLine, RiPauseLine, RiPlayLine, RiRefreshLine, RiRestartLine } from '@remixicon/react';
+import { RiCheckLine, RiCloseLine, RiEditLine, RiFileCopyLine, RiPauseLine, RiPlayLine, RiQuestionLine, RiRefreshLine, RiRestartLine, RiUserSmileLine } from '@remixicon/react';
 import { api } from '../app/api';
 import { Badge, Button, Card } from '../components/ui';
+import { Input } from '@/components/base/input/input';
 import { Chip } from '@/components/base/badges/chip';
 import { Tab, TabList, TabPanel, Tabs } from '@/components/base/tabs/tabs';
 import type { Detail, RecordItem, ReviewFinding, Run } from '../shared/types';
@@ -119,6 +120,30 @@ function PublishedFinding({ finding }: { finding: RecordItem }) {
   </dl>;
 }
 
+function WorkerConclusion({ taskId, runId }: { taskId: string; runId: string }) {
+  const id = useId();
+  const [open, setOpen] = useState(false);
+  const [content, setContent] = useState<string>();
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  async function load() {
+    setLoading(true); setError('');
+    try {
+      const result = await api<{ content: string }>(
+        `/api/tasks/${encodeURIComponent(taskId)}/runs/${encodeURIComponent(runId)}/conclusion`);
+      setContent(result.content);
+    } catch (cause) { setError(String(cause)); }
+    finally { setLoading(false); }
+  }
+  return <><button type="button" className="task-development-toggle" aria-expanded={open} aria-controls={id}
+    onClick={() => { setOpen(!open); if (!open && content === undefined && !loading) void load(); }}>输出结论</button>
+    <div id={id} hidden={!open}>
+      {loading && <p className="muted">读取中…</p>}
+      {error && <p role="alert" className="error">{error}</p>}
+      {content && <p className="task-worker-conclusion">{content}</p>}
+    </div></>;
+}
+
 function DevelopmentDiff({ record }: { record: RecordItem }) {
   const [open, setOpen] = useState(false);
   const [preview, setPreview] = useState<{ content: string; baseSha: string; commitSha: string }>();
@@ -199,6 +224,7 @@ function ReviewStageDetails({ review, records, nextRun, canInspect }: { review: 
 function HumanAction({ taskId, version, record, onDone }: { taskId: string; version: number;
   record: RecordItem; onDone: () => void }) {
   const [content, setContent] = useState('');
+  const [changeTitle, setChangeTitle] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [decisionKey, setDecisionKey] = useState(() => crypto.randomUUID());
@@ -209,7 +235,9 @@ function HumanAction({ taskId, version, record, onDone }: { taskId: string; vers
       await api(`/api/tasks/${encodeURIComponent(taskId)}/${isQuestion ? 'answers' : 'approvals'}`,
         { method: 'POST', body: { expectedVersion: version, value: isQuestion
           ? { questionId: record.id, content, idempotencyKey: decisionKey }
-          : { requestId: record.request?.id ?? record.id, decision: approval, idempotencyKey: decisionKey } } });
+          : { requestId: record.request?.id ?? record.id, decision: approval, idempotencyKey: decisionKey,
+              ...(approval === 'approve' && record.request?.kind === 'action' && record.request.action === 'open_pr' && changeTitle.trim()
+                ? { changeTitle: changeTitle.trim() } : {}) } } });
       onDone();
     } catch (cause) { setError(String(cause)); }
     finally { setBusy(false); }
@@ -218,6 +246,7 @@ function HumanAction({ taskId, version, record, onDone }: { taskId: string; vers
     release: '发布', rollback: '回滚' };
   const action = record.request?.action;
   const actionText = action ? actionLabels[action] ?? action
+    : record.request?.kind === 'edit_policy' ? '开始开发'
     : record.request?.kind === 'investigation' ? '开始调查'
       : record.request?.kind === 'functional_review' ? '跳过本次功能验收，进入 review'
       : record.request?.proposedMandate?.allowedActions.join('、');
@@ -227,11 +256,12 @@ function HumanAction({ taskId, version, record, onDone }: { taskId: string; vers
       <Chip color="gray" variant="caption">{isQuestion ? 'Agent 提问'
         : record.request?.kind === 'action' ? '动作审批'
           : record.request?.kind === 'investigation' ? '开始调查审批'
+          : record.request?.kind === 'edit_policy' ? '开发前策略审批'
           : record.request?.kind === 'continue' ? '继续验证审批'
             : record.request?.kind === 'functional_review' ? '功能验证异常审批'
             : record.request?.kind === 'manual_delivery' ? (record.request.verificationSkipped
               ? '未验证人工移交审批' : '人工交付审批') : '范围变更'}</Chip></div>
-    {(record.request?.kind === 'continue' || record.request?.kind === 'manual_delivery' ||
+    {(record.request?.kind === 'edit_policy' || record.request?.kind === 'continue' || record.request?.kind === 'manual_delivery' ||
       record.request?.kind === 'functional_review' || record.request?.kind === 'investigation') && record.request.reason &&
       <p className="task-review-summary">{record.request.reason}</p>}
     {record.prompt && <p className="task-review-summary">{record.prompt}</p>}
@@ -245,6 +275,12 @@ function HumanAction({ taskId, version, record, onDone }: { taskId: string; vers
       {record.request.proposedMandate?.maxAutoRisk && <div><dt>风险上限</dt><dd>{record.request.proposedMandate.maxAutoRisk}</dd></div>}
       {record.request.policyVersion && <div><dt>策略版本</dt><dd>{record.request.policyVersion}</dd></div>}
     </dl>}
+    {record.request?.kind === 'action' && action === 'open_pr' && <Input className="task-pr-title" label="PR/MR 标题（可选）" type="text" tooltip
+      size="small"
+      placeholder="输入 PR/MR 标题" errorMessage="请输入不超过 200 字的标题。"
+      leadingIcon={RiUserSmileLine} trailingIcon={RiQuestionLine}
+      value={changeTitle} maxLength={200} isDisabled={busy}
+      onChange={value => { setChangeTitle(value); setDecisionKey(crypto.randomUUID()); }} />}
     {isQuestion && !record.prompt && <QuestionReview taskId={taskId} version={version} targetId={record.id} onDone={onDone} />}
     {isQuestion ? record.prompt && <form onSubmit={submit} className="task-decision-form">
       <label>回答<textarea value={content} onChange={event => { setContent(event.target.value); setDecisionKey(crypto.randomUUID()); }} required /></label>
@@ -270,11 +306,12 @@ function Commands({ detail, actorId, onDone }: { detail: Detail; actorId: string
     setError(''); setReceipt(''); setBusy(true);
     try {
       const key = commandKeys.current[kind] ??= crypto.randomUUID();
-      const result = await api<{ version: number }>(`/api/tasks/${encodeURIComponent(detail.task.id)}/commands`,
+      const result = await api<{ version?: number }>(`/api/tasks/${encodeURIComponent(detail.task.id)}/commands`,
         { method: 'POST', body: { kind, expectedVersion: detail.task.version, idempotencyKey: key,
           ...(reason ? { reason } : {}) } });
       delete commandKeys.current[kind];
-      setReceipt(`命令已记录，任务版本 ${result.version}`); onDone();
+      if (result.version !== undefined) setReceipt(`命令已记录，任务版本 ${result.version}`);
+      onDone();
     } catch (cause) { setError(String(cause)); }
     finally { setBusy(false); }
   }
@@ -293,6 +330,14 @@ function Commands({ detail, actorId, onDone }: { detail: Detail; actorId: string
     finally { setBusy(false); }
   }
   const canInterrupt = canInterruptTask(detail);
+  const stop = detail.stopCommand;
+  const stopPending = Boolean(stop && !['done', 'rejected', 'uncertain'].includes(stop.status));
+  const stopLabel = stop && { pause: '暂停', cancel: '取消', complete: '标记完成', takeover: '接管' }[stop.kind];
+  const stopStatus = !stop || stop.status === 'done' ? ''
+    : stop.status === 'rejected' ? `${stopLabel}请求未执行：${stop.reason?.includes('version') ? '任务已更新，请刷新后重新决定' : stop.reason ?? '当前状态不允许执行此请求'}`
+    : stop.status === 'uncertain' ? `${stopLabel}结果待核对`
+    : `${stopLabel}请求已接收，正在处理`;
+  const commandStatus = (expanded && receipt) || stopStatus;
   return <div className="task-command-menu"><Button variant="secondary" size="xs" iconOnly leadingIcon={expanded ? RiCloseLine : RiEditLine}
     aria-label={expanded ? '收起任务操作' : '展开任务操作'} title={expanded ? '收起任务操作' : '展开任务操作'} aria-expanded={expanded}
     onClick={() => { setExpanded(value => !value); setError(''); setReceipt(''); }} />
@@ -305,10 +350,10 @@ function Commands({ detail, actorId, onDone }: { detail: Detail; actorId: string
     ] as const).map(({ kind, label, icon }) =>
       <Button key={kind} variant="secondary" size="xs" leadingIcon={icon}
         title={kind === 'pause' && !canInterrupt ? '当前状态或待处理请求不允许中断任务' : undefined}
-        disabled={busy || !!detail.task.owner || (kind === 'pause' && !canInterrupt)}
+        disabled={busy || stopPending || !!detail.task.owner || (kind === 'pause' && !canInterrupt)}
         onClick={() => void command(kind)}>{label}</Button>)}
       {detail.runs.some(run => run.status === 'paused' && run.processTerminationUnconfirmed) &&
-        <Button variant="secondary" size="xs" disabled={busy || !!detail.task.owner}
+        <Button variant="secondary" size="xs" disabled={busy || stopPending || !!detail.task.owner}
           onClick={() => void command('confirm_termination')}>确认进程终止</Button>}
       </div>}
     {expanded && detail.task.state === 'paused' && detail.task.owner === actorId && <form onSubmit={finishTakeover} className="stack task-takeover-inline">
@@ -326,13 +371,13 @@ function Commands({ detail, actorId, onDone }: { detail: Detail; actorId: string
       <Button type="submit" disabled={busy}>记录结果</Button></form>}
     {expanded && detail.task.owner && detail.task.owner !== actorId && <p className="muted">由 {detail.task.owner} 接管中</p>}
     {expanded && error && <p role="alert" className="error">{error.includes('version') ? '任务已更新，请刷新后重新决定' : error}</p>}
-    {expanded && receipt && <p role="status">{receipt}</p>}
+    {commandStatus && <p role="status">{commandStatus}</p>}
   </div>;
 }
 
-export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manualCloneRoot = '.runtime/clones',
+export function TaskDetailPage({ id, actorId, roles, writableRepoKeys, manualCloneRoot = '.runtime/clones',
   initialTab = 'overview' }: {
-  id: string; actorId: string; roles: string[]; stage5WritesEnabled: boolean; manualCloneRoot?: string;
+  id: string; actorId: string; roles: string[]; writableRepoKeys: string[]; manualCloneRoot?: string;
   initialTab?: 'overview' | 'actions';
 }) {
   const [detail, setDetail] = useState<Detail>();
@@ -348,54 +393,30 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
   async function openChange(create: boolean) {
     if (!detail) return;
     setHostBusy(true); setHostResult('');
-    const path = `/api/tasks/${encodeURIComponent(id)}/open-change`;
+    const path = `/api/tasks/${encodeURIComponent(id)}/open-change/${create ? 'execute' : 'prepare'}`;
     const request = { method: 'POST', body: { expectedVersion: detail.task.version } };
     try {
-      const result = await api<{ kind: 'scope_request' | 'action_request' | 'ready' }>(`${path}/prepare`, request);
-      if (result.kind === 'ready' && create) {
-        const opened = await api<{ kind: 'opened' | 'uncertain'; changeId?: string }>(`${path}/execute`, request);
-        setHostResult(opened.kind === 'opened' ? `已创建 PR/MR ${opened.changeId ?? ''}` : '创建结果待核实，可以再次尝试确认。');
-      } else {
-        setHostResult(result.kind === 'scope_request' ? '已发起创建 PR/MR 的范围审批，请在「待处理」中审批。'
-          : result.kind === 'action_request' ? '已发起创建 PR/MR 审批，请在「待处理」中审批。' : '预检通过，可以创建 PR/MR。');
-      }
+      await api<{ kind: 'queued'; requestId: string }>(path, request);
       setRevision(value => value + 1);
     } catch (cause) { setHostResult(String(cause)); }
     finally { setHostBusy(false); }
   }
   async function refreshCodeHost() {
+    if (!detail) return;
     setHostBusy(true); setHostResult('');
     try {
-      const result = await api<{ ready: boolean; state: string; targetSha: string }>(
-        `/api/tasks/${encodeURIComponent(id)}/code-host/status`);
-      setHostResult(`平台状态：${result.state} · 目标 SHA ${result.targetSha} · 门禁${result.ready ? '通过' : '未通过'}`);
+      await api<{ kind: 'queued'; requestId: string }>(`/api/tasks/${encodeURIComponent(id)}/code-host/refresh`,
+        { method: 'POST', body: { expectedVersion: detail.task.version } });
       setRevision(value => value + 1);
     } catch (cause) { setHostResult(String(cause)); }
     finally { setHostBusy(false); }
   }
-  async function prepareMerge() {
+  async function submitMerge(operation: 'prepare' | 'observe') {
     if (!detail) return;
     setHostBusy(true); setHostResult('');
     try {
-      const result = await api<{ kind: 'scope_request' | 'action_request' | 'manual_ready';
-        targetSha: string; changeId: string }>(`/api/tasks/${encodeURIComponent(id)}/merge/prepare`,
+      await api<{ kind: 'queued'; requestId: string }>(`/api/tasks/${encodeURIComponent(id)}/merge/${operation}`,
         { method: 'POST', body: { expectedVersion: detail.task.version } });
-      setHostResult(result.kind === 'scope_request' ? `已请求合并范围审批，变更请求 ${result.changeId}`
-        : result.kind === 'action_request' ? `已请求合并动作审批，目标 SHA ${result.targetSha}`
-          : `合并审批与检查通过；请在平台人工合并变更请求 ${result.changeId}，并确认目标 SHA ${result.targetSha}`);
-      setRevision(value => value + 1);
-    } catch (cause) { setHostResult(String(cause)); }
-    finally { setHostBusy(false); }
-  }
-  async function observeMerge() {
-    if (!detail) return;
-    setHostBusy(true); setHostResult('');
-    try {
-      const result = await api<{ state: 'pending' | 'merged' }>(
-        `/api/tasks/${encodeURIComponent(id)}/merge/observe`,
-        { method: 'POST', body: { expectedVersion: detail.task.version } });
-      setHostResult(result.state === 'merged' ? '平台合并回执已核实，等待发布'
-        : '平台尚未确认合并');
       setRevision(value => value + 1);
     } catch (cause) { setHostResult(String(cause)); }
     finally { setHostBusy(false); }
@@ -418,10 +439,14 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
   const manualClone = manualSourceRun && `${manualCloneRoot}/${manualSourceRun.id}`;
   const quotedManualClone = manualClone && "'" + manualClone.replaceAll("'", "'\\''") + "'";
   const latestReview = detail?.records.filter(item => item.kind === 'review').at(-1);
-  const reviewedCi = detail?.records.filter(item => item.kind === 'ci' &&
-    item.subjectSha === latestReview?.subjectSha).at(-1);
+  const reviewedCi = detail?.ciStatus;
+  const ciWork = detail?.ciWork;
+  const ciActive = ciWork?.status === 'queued' || ciWork?.status === 'running';
+  const ciRefreshStatus = ciActive ? '平台检查刷新已受理'
+    : ciWork?.status === 'failed' ? '平台检查刷新失败' : '';
   const mergedSha = detail?.records.filter(item => item.kind === 'effect' && item.action === 'merge' &&
-    item.receipt?.merged && item.receipt.observedSourceSha === latestReview?.subjectSha).at(-1)?.receipt?.mergedSha;
+    item.receipt?.merged && item.receipt.observedSourceSha === latestReview?.subjectSha).at(-1)?.receipt?.mergedSha ??
+    (reviewedCi?.mergeVerified ? reviewedCi.mergedSha : undefined);
   const pendingReview = detail?.task.state === 'waiting_human' && latestReview?.verdict === 'block'
     ? latestReview : undefined;
   const pendingFindings = Array.from({ length: pendingReview?.findingCount ?? 0 }, (_, index) => index)
@@ -432,20 +457,29 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
     item.request?.action === 'open_pr' && item.request.reviewRecordId === latestReview.id).at(-1);
   const prEffect = latestReview && detail?.records.filter(item => item.kind === 'effect' &&
     item.action === 'open_pr' && item.subjectSha === latestReview.subjectSha).at(-1);
+  const approvedPrTitle = detail?.records.find(item => item.kind === 'approval' &&
+    item.requestId === prApproval?.id && item.decision === 'approve')?.changeTitle;
   const prScopeApproval = latestReview && openDecisions.find(item => item.request?.kind === 'scope_change' &&
     item.request.sourceSha === latestReview.subjectSha && item.request.proposedMandate?.allowedActions.includes('open_pr'));
   const manualPrReady = Boolean(detail && latestReview?.verdict === 'pass' && detail.task.state === 'ready_to_merge' &&
     detail.task.mandate.authority.kind !== 'auto_pr');
-  const canOpenChange = manualPrReady && roles.includes('command') && stage5WritesEnabled &&
-    !prEffect?.receipt?.changeId && prEffect?.status !== 'done' && prEffect?.status !== 'pending' &&
-    prApproval?.status !== 'open';
+  const retryOpen = Boolean(detail?.task.state === 'ready_to_merge' && prEffect &&
+    !prEffect.dispatchStatus && ['pending', 'uncertain'].includes(prEffect.status ?? ''));
+  const canOpenChange = (manualPrReady || retryOpen) && roles.includes('command') && writableRepoKeys.includes(detail?.task.repoKey ?? '') &&
+    !prEffect?.receipt?.changeId && prEffect?.status !== 'done' && prApproval?.status !== 'open';
   const showPrApprovalStage = latestReview?.verdict === 'pass' &&
     (manualPrReady || prScopeApproval || detail?.task.mandate.authority.kind === 'auto_pr' || prApproval || prEffect || reviewedCi);
   const showPrDelivery = prApproval?.status === 'approved' || prEffect?.status === 'done';
+  const preflight = detail?.deliveryWork;
+  const preflightActive = preflight?.status === 'queued' || preflight?.status === 'running';
   const prStageStatus = prEffect?.status === 'done' ? 'PR 已提交'
+    : prEffect?.dispatchStatus === 'queued' ? '等待提交 PR'
+    : prEffect?.dispatchStatus === 'running' ? '正在提交 PR'
+    : preflightActive ? '交付预检已受理'
+    : preflight?.status === 'failed' && !prScopeApproval && prApproval?.status !== 'open' ? '交付预检失败'
     : prEffect?.status === 'uncertain' ? '提交结果待核实'
     : prEffect?.status === 'failed' ? '提交失败'
-    : prEffect?.status === 'pending' ? '正在提交 PR'
+    : prEffect?.status === 'pending' ? '提交结果待核实'
     : prScopeApproval ? '等待范围审批'
     : prApproval?.status === 'approved' ? '已批准，等待提交'
     : prApproval?.status === 'rejected' ? '已驳回'
@@ -455,11 +489,20 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
     : detail?.task.state === 'waiting_human' ? '需要人工处理' : '准备审批中';
   const pendingMergeReceipt = detail?.records.some(item => item.kind === 'effect' && item.action === 'merge' &&
     ['pending', 'uncertain'].includes(item.status ?? ''));
+  const mergeWork = detail?.mergeWork;
+  const mergeActive = mergeWork?.status === 'queued' || mergeWork?.status === 'running';
+  const mergeStatus = detail?.task.state === 'release_pending' ? '平台合并回执已核实，等待发布'
+    : mergeActive ? '合并检查已受理'
+    : mergeWork?.status === 'failed' ? '合并检查未通过'
+    : mergeWork?.result === 'scope_request' ? '已请求合并范围审批'
+    : mergeWork?.result === 'action_request' ? '已请求合并动作审批'
+    : mergeWork?.result === 'manual_ready' ? `请在平台人工合并变更请求 ${mergeWork.changeId ?? ''}，并确认目标 SHA ${mergeWork.targetSha ?? ''}`
+    : mergeWork?.result === 'pending' ? '平台尚未确认合并' : '';
   return <div className="stack detail-page"><div className="task-back-actions"><a className="back-link" href={initialTab === 'actions' ? '#/' : '#/tasks'}>
       {initialTab === 'actions' ? '← 返回待办总览' : '← 返回任务列表'}</a>
     {detail && roles.includes('command') && <Commands detail={detail} actorId={actorId} onDone={() => setRevision(value => value + 1)} />}</div>
     {error && <p role="alert" className="error">{error}</p>}
-    {hostResult && <p role="status">{hostResult}</p>}
+    {(hostResult || ciRefreshStatus) && <div role="status">{hostResult || ciRefreshStatus}</div>}
     {!detail && !error && <p>正在加载…</p>}
     {detail && <><header className="detail-heading"><span className="eyebrow">任务 / {detail.task.id}</span>
       <h1 ref={heading} tabIndex={-1} title={detail.task.title}>{detail.task.title}</h1><div className="detail-meta"><Badge>{detail.task.state}</Badge>
@@ -471,9 +514,9 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
           <Tab id="execution">执行</Tab>
           <Tab id="timeline">时间线</Tab>
         </TabList></div>
-        <TabPanel id="overview" shouldForceMount className="stack task-tab-panel">
-      <Card className="task-summary"><div className="card-heading"><div><span className="eyebrow">任务边界</span><h2>当前范围与授权</h2></div></div>
-        <div className="detail-grid"><div><small>任务范围</small><p>{detail.task.scope}</p></div><div><small>目标</small><p>{detail.task.mandate.goal}</p></div></div>
+        <TabPanel id="overview" shouldForceMount className="stack task-tab-panel task-overview-panel">
+      <Card className="task-summary"><h2>当前范围与授权</h2>
+        <p className="source-text">{detail.task.scope}</p>
         <div className="detail-foot">许可动作：{detail.task.mandate.allowedActions.join('、')} <span>策略：{detail.task.mandate.policyVersion}</span></div></Card>
       <Card><h2>来源</h2>{detail.events.length ? detail.events.map(event => <div key={event.id}>
         <p><a href={`#/events/${encodeURIComponent(event.id)}`}>{event.title}</a> <Badge>{event.status}</Badge></p>
@@ -492,7 +535,8 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
           <div className="task-run-heading"><strong>{item.request?.kind === 'functional_review'
             ? '功能验证异常：是否进入 review'
             : item.request?.kind === 'investigation' ? '开始调查审批' : item.request?.kind ?? '审批请求'}</strong>
-            <Badge>{item.status === 'approved' ? '已批准' : item.status === 'rejected' ? '已驳回' : '已失效'}</Badge></div>
+            <Chip color={item.status === 'approved' ? 'lime' : item.status === 'rejected' ? 'rose' : 'yellow'} variant="caption">
+              {item.status === 'approved' ? '已批准' : item.status === 'rejected' ? '已驳回' : '已失效'}</Chip></div>
           {item.request?.reason && <p className="task-review-summary">{item.request.reason}</p>}
           {item.request?.sourceSha && <p className="muted">固定 SHA：<code>{item.request.sourceSha}</code></p>}
         </div>)}</Card>}
@@ -526,12 +570,12 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
                 : <p className="muted">意见内容待人工核对发布</p>}
           </div>;
         })}</Card>}
-      {roles.includes('command') && (reviewedCi?.ready && detail.task.state === 'ready_to_merge' || pendingMergeReceipt) &&
+      {roles.includes('command') && (reviewedCi?.ready && detail.task.state === 'ready_to_merge' || pendingMergeReceipt || mergeWork) &&
         <Card><h2>人工合并</h2><div className="actions task-host-actions">
           {reviewedCi?.ready && detail.task.state === 'ready_to_merge' &&
-            <Button disabled={hostBusy} onClick={() => void prepareMerge()}>发起合并审批</Button>}
-          {pendingMergeReceipt && <Button disabled={hostBusy} onClick={() => void observeMerge()}>核验人工合并回执</Button>}
-        </div></Card>}
+            <Button disabled={hostBusy || mergeActive} onClick={() => void submitMerge('prepare')}>发起合并审批</Button>}
+          {pendingMergeReceipt && <Button disabled={hostBusy || mergeActive} onClick={() => void submitMerge('observe')}>核验人工合并回执</Button>}
+        </div><p role="status">{mergeStatus}</p></Card>}
         </TabPanel>
         <TabPanel id="execution" shouldForceMount className="stack task-tab-panel">
       <Card><h2>运行与会话</h2>{detail.runs.length ? detail.runs.map((run, index) => {
@@ -549,23 +593,26 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
           {run.commitSha && <div><dt>提交 SHA</dt><dd><code>{run.commitSha}</code></dd></div>}
           {failureReason && <div className="task-run-reason"><dt>原因</dt><dd title={failureReason}><code>{failureReason}</code></dd></div>}
         </dl>}
+        <div className="task-run-outputs">
+        {run.hasConclusion && ['investigate', 'develop'].includes(run.stage) && <WorkerConclusion taskId={id} runId={run.id} />}
         {development?.diff?.available && !development.diff.truncated &&
           (roles.includes('command') || roles.includes('approve')) && <DevelopmentDiff record={development} />}
+        </div>
         {review && <ReviewStageDetails review={review} records={detail.records} nextRun={detail.runs[index + 1]}
           canInspect={roles.includes('command') || roles.includes('approve')} />}
       </div>; }) : <p className="muted">尚无运行</p>}
         {showPrApprovalStage && <div className="run-row task-run"><div className="task-run-heading task-pr-heading">
-          <strong>提交 PR 审批</strong><Chip color={prEffect?.status === 'done' ? 'lime'
+          <strong>提交 PR 审批</strong><span role="status"><Chip color={prEffect?.status === 'done' ? 'lime'
             : prApproval?.status === 'rejected' || prEffect?.status === 'failed' ? 'rose' : 'yellow'}
-            variant="caption">{prStageStatus}</Chip>
-          {canOpenChange && <Button disabled={hostBusy}
-            onClick={() => void openChange(prApproval?.status === 'approved')}>
-            {prApproval?.status === 'approved' ? '创建 PR/MR' : '发起 PR/MR 审批'}
+            variant="caption">{prStageStatus}</Chip></span>
+          {canOpenChange && <Button disabled={hostBusy || preflightActive || !!prEffect?.dispatchStatus}
+            onClick={() => void openChange(retryOpen || prApproval?.status === 'approved')}>
+            {retryOpen ? '核对并继续交付' : prApproval?.status === 'approved' ? '创建 PR/MR' : '发起 PR/MR 审批'}
           </Button>}
           {showPrDelivery && roles.includes('command') && prEffect?.status === 'done' &&
             <Button variant="secondary" size="xs" iconOnly leadingIcon={RiRefreshLine} className="task-quiet-icon-button"
-              aria-label={hostBusy ? '正在刷新平台检查' : '刷新平台检查'} title="刷新平台检查"
-              disabled={hostBusy} onClick={() => void refreshCodeHost()} />}</div>
+              aria-label="刷新平台检查" title="刷新平台检查"
+              disabled={hostBusy || ciActive} onClick={() => void refreshCodeHost()} />}</div>
           <details className="task-stage-details">
             <summary>审批与提交详情 <span className="task-approval-status"><Chip color={prApproval?.status === 'approved' ? 'lime'
               : prApproval?.status === 'rejected' ? 'rose' : 'yellow'} variant="caption">
@@ -575,6 +622,7 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
           <p className="muted">审查通过后发起审批；批准后创建 PR，合并由人工操作。</p>
           <dl className="task-run-meta"><div><dt>源 SHA</dt><dd><code>{latestReview?.subjectSha}</code></dd></div>
             {prApproval && <div><dt>审批请求</dt><dd><code>{prApproval.id}</code></dd></div>}
+            {prApproval?.status === 'approved' && <div><dt>PR/MR 标题</dt><dd>{approvedPrTitle ?? detail.task.title}</dd></div>}
             {prApproval?.request?.targetBranch && <div><dt>目标分支</dt><dd><code>{prApproval.request.targetBranch}</code></dd></div>}
             {prApproval?.request?.targetSha && <div><dt>目标 SHA</dt><dd><code>{prApproval.request.targetSha}</code></dd></div>}
             {prEffect?.receipt?.changeId && <div><dt>PR/MR</dt><dd><code>{prEffect.receipt.changeId}</code></dd></div>}
@@ -582,18 +630,18 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
           {(prScopeApproval || prApproval?.status === 'open') && <p className="muted">请在「待处理」中决定。</p>}
           {prApproval?.status === 'rejected' && <p className="muted">审批已驳回，任务等待人工处理，不会自动返回 develop。</p>}
           </details>
-          {showPrDelivery && <details className="task-stage-details task-pr-delivery"><summary>CI 与合并</summary>
+          {showPrDelivery && <details className="task-stage-details task-pr-delivery"><summary>变更状态与合并</summary>
             {reviewedCi ? <div className="run-row task-review"><div className="task-run-heading">
               <strong>变更请求 {reviewedCi.changeId}</strong><Badge>{reviewedCi.state}</Badge>
-              <Chip color={reviewedCi.ready ? 'lime' : 'yellow'} variant="caption">门禁{reviewedCi.ready ? '通过' : '未通过'}</Chip></div>
+              <Chip color={reviewedCi.ready || reviewedCi.mergeVerified ? 'lime' : 'yellow'} variant="caption">
+                {reviewedCi.state === 'merged' ? reviewedCi.mergeVerified ? '已合并' : '已合并，待核实'
+                  : reviewedCi.state === 'closed' ? '已关闭' : `门禁${reviewedCi.ready ? '通过' : '未通过'}`}</Chip></div>
               <dl className="task-run-meta"><div><dt>源 SHA</dt><dd><code>{reviewedCi.subjectSha}</code></dd></div>
                 <div><dt>目标 SHA</dt><dd><code>{reviewedCi.targetSha}</code></dd></div>
                 <div><dt>平台状态</dt><dd>{reviewedCi.gate}</dd></div>
-                <div><dt>必需检查</dt><dd>{reviewedCi.requiredChecks?.join('、') || '未配置（跳过）'}</dd></div></dl>
-              {reviewedCi.checks?.length ? <div className="task-review-checks">{reviewedCi.checks.map((check, index) =>
-                <div key={index}><strong>{check.name}</strong><Badge>{check.status}</Badge><span>{check.conclusion}</span>
-                  <code>{check.commitSha}</code></div>)}</div> : null}
-            </div> : <p className="muted">尚无平台检查或合并回执</p>}
+                <div><dt>最近观察</dt><dd><time dateTime={reviewedCi.observedAt}>
+                  {new Date(reviewedCi.observedAt).toLocaleString()}</time></dd></div></dl>
+            </div> : <p className="muted">尚无变更状态或合并回执</p>}
             {mergedSha && <dl className="task-run-meta"><div className="task-review-wide"><dt>已核实合并提交</dt>
               <dd><code>{mergedSha}</code></dd></div></dl>}
           </details>}

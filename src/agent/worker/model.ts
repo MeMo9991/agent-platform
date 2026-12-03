@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { id, timestamp } from '../../shared/model.js';
 import { mandate } from '../task/model.js';
 import { loadedSkill, skillRef } from '../../skills/model.js';
+import type { WorkerOutputAdapter } from './output.js';
 
 export const runStage = z.enum(['investigate', 'develop', 'verify', 'functional_verify', 'review', 'release_prepare']);
 export const runStatus = z.enum(['queued', 'running', 'waiting_human', 'paused', 'succeeded', 'failed', 'cancelled', 'completed']);
@@ -12,7 +13,6 @@ export const executionAttestation = z.object({ verified: z.literal(true), runId:
 export const groupManifest = z.object({ projectKey: id, buildFile: id,
   buildFileSha256: z.string().regex(/^[a-f0-9]{64}$/), buildFileRef: id,
   changedModules: z.array(id).min(1).optional(),
-  changedTests: z.array(id).optional(),
   inputs: z.array(z.object({ repoKey: id, directory: id,
     sha: z.string().regex(/^[a-f0-9]{40}$/) })).min(1) });
 export type GroupManifest = z.infer<typeof groupManifest>;
@@ -24,11 +24,21 @@ export const run = z.object({ id, taskId: id, iteration: z.number().int().positi
   groupManifest: groupManifest.optional(),
   processTerminationUnconfirmed: z.boolean().optional(),
   questionTerminationVerified: z.boolean().optional(),
+  outputProtocol: z.literal(1).optional(),
   usage: agentUsage.optional(), resultRef: id.optional(), createdAt: timestamp,
   startedAt: timestamp.optional(), endedAt: timestamp.optional() })
   .refine(value => !value.skillRef || value.skillRef.stage === value.stage, 'Run and SkillRef stages must match')
   .refine(value => !value.execution || value.execution.runId === value.id, 'Run and isolation proof must match');
 export type Run = z.infer<typeof run>;
+export const runBinding = z.strictObject({
+  iteration: z.number().int().positive(), attempt: z.number().int().nonnegative(),
+  sessionId: id.optional(), workerId: id.optional(),
+});
+export type RunBinding = z.infer<typeof runBinding>;
+export type RunExecution = RunBinding & { id: string };
+export function bindingOfRun({ iteration, attempt, sessionId, workerId }: RunBinding): RunBinding {
+  return { iteration, attempt, sessionId, workerId };
+}
 export const sessionRef = z.object({ agentKind: id, sessionId: id });
 export const workspaceRef = z.object({ repoKey: id, path: id, baseSha: id });
 export const agentInput = z.discriminatedUnion('kind', [
@@ -38,7 +48,7 @@ export const agentInput = z.discriminatedUnion('kind', [
 ]);
 export const developmentEvidence = z.object({ baseSha: z.string().regex(/^[a-f0-9]{40}$/),
   commitSha: z.string().regex(/^[a-f0-9]{40}$/), diffRef: id, cumulativeDiffRef: id.optional(),
-  changedPaths: z.array(id).optional(),
+  changedPaths: z.array(id).optional(), diff: z.string().optional(),
   postCheckVerified: z.boolean(), postCheckError: id.optional(),
   checks: z.array(z.object({ command: id, args: z.array(z.string()), timeoutMs: z.number().int().positive(),
     startedAt: timestamp, endedAt: timestamp, result: z.enum(['passed', 'failed', 'timeout', 'unavailable']),
@@ -71,7 +81,7 @@ export const agentSnapshot = z.discriminatedUnion('kind', [
     functionalVerification: functionalVerificationEvidence.optional(), review: reviewEvidence.optional() }),
   z.object({ kind: z.literal('unknown'), runId: id }),
 ]);
-export const runRequest = z.object({ taskId: id, runId: id, stage: runStage, mandate, repoKey: id,
+export const runRequest = z.object({ taskId: id, runId: id, stage: runStage, outputProtocol: z.literal(1).optional(), mandate, repoKey: id,
   workspace: workspaceRef, input: agentInput, skill: loadedSkill.optional(), execution: executionAttestation,
   attachmentPaths: z.array(id).optional(),
   timeoutMs: z.number().int().positive() });
@@ -79,6 +89,8 @@ export type AgentInput = z.infer<typeof agentInput>;
 export type AgentEvent = z.infer<typeof agentEvent>;
 export const agentModel = id.max(200).regex(/^(?!-)[^\u0000-\u001f\u007f]+$/u, 'Invalid agent model name');
 export interface AgentRunner {
+  readonly outputProtocol?: 1;
+  decodeOutput?: WorkerOutputAdapter;
   capabilities(): Record<string, 'supported' | 'unsupported' | 'unverified'>;
   start(request: z.infer<typeof runRequest>): Promise<{ sessionId: string; model?: string }>;
   resume(request: z.infer<typeof runRequest>): Promise<{ sessionId: string } | { kind: 'unsupported' }>;
@@ -93,9 +105,16 @@ export interface RunScheduler { claim(workerId: string): Promise<Run | undefined
 export interface WorkspaceManager {
   prepare(run: Run): Promise<z.infer<typeof workspaceRef>>;
   verifyDevelopment?(run: Run, cumulativeBaseSha?: string): Promise<{
-    baseSha: string; commitSha: string; diffRef: string; cumulativeDiffRef?: string }>;
+    baseSha: string; commitSha: string; diffRef: string; cumulativeDiffRef?: string; changedPaths?: string[]; diff?: string }>;
   verifyAfterChecks?(run: Run, commitSha: string): Promise<void>;
   prepareCheckCopy?(run: Run): Promise<{ path: string; baseSha: string; groupManifest?: GroupManifest }>;
   verifyGroupCheckCopy?(run: Run): Promise<void>;
   cleanupCheckCopy?(run: Run): Promise<void>;
+}
+
+export interface AgentLinkStatus {
+  kind: string;
+  linked: boolean;
+  detail: string;
+  checkedAt: string;
 }

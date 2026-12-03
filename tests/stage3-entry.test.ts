@@ -50,17 +50,14 @@ test('formal entry rejects a second process before database recovery and release
     const state = join(directory, 'state');
     mkdirSync(state, { mode: 0o700 });
     const database = join(state, 'platform.sqlite3');
-    const config = join(directory, 'platform.json');
-    const schedules = join(directory, 'schedules.json');
+    const config = join(directory, 'config');
+    mkdirSync(config);
     const provider = join(directory, 'auth.mjs');
-    writeFileSync(config, JSON.stringify({ repositories: [], sources: [], agents: [{ kind: 'qoder', enabled: false }],
-      budget: { maxRunMs: 60_000, maxConcurrentRuns: 2, perRepoConcurrentRuns: 2,
-        perAgentConcurrentRuns: 2, reservedHumanResume: 1 }, policyRef: 'test-policy' }));
-    writeFileSync(schedules, JSON.stringify({ tasks: [] }));
+    writeFileSync(join(config, 'local.yaml'), JSON.stringify({ platform: { agents: [{ kind: 'qoder', enabled: false }],
+      policyRef: 'test-policy', interaction: false } }));
     writeFileSync(provider, 'export async function authorizationHeaders() { return {}; }\n');
     execFileSync('npm', ['run', 'build'], { cwd: root, stdio: 'inherit' });
-    const env = { ...process.env, AGENT_PLATFORM_CONFIG: config, AGENT_PLATFORM_SCHEDULES: schedules,
-      AGENT_PLATFORM_DATABASE: database, AGENT_PLATFORM_AUTH_PROVIDER: provider, GIT_DIR: join(root, '.git') };
+    const env = { ...process.env, AGENT_PLATFORM_DATABASE: database, AGENT_PLATFORM_AUTH_PROVIDER: provider, GIT_DIR: join(root, '.git') };
     const launch = (auth = provider) => spawn(process.execPath, [join(root, 'dist/bootstrap/main.js')], {
       cwd: directory, env: { ...env, AGENT_PLATFORM_AUTH_PROVIDER: auth }, stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -122,11 +119,11 @@ test('an unreachable code host disables external delivery without taking down th
 
     const config = join(directory, 'config');
     mkdirSync(config);
-    writeFileSync(join(config, 'local.json'), JSON.stringify({
-      capabilities: { stage5Writes: true },
+    writeFileSync(join(config, 'local.yaml'), JSON.stringify({
       platform: { interaction: { port, credentialFile: join(directory, 'local.token') },
-        repositories: [{ repoKey: 'unreachable-host', provider: 'gitlab', hostUrl: 'https://git.example',
-          projectRef: 'team/app', targetBranch: 'main', credentialsRef: 'env:FIXTURE_GITLAB_TOKEN' }],
+        projectGroups: [{ projectKey: 'unreachable-project', autoPr: { enabled: true },
+          repositories: [{ repoKey: 'unreachable-host', provider: 'gitlab', hostUrl: 'https://git.example',
+            projectRef: 'team/app', targetBranch: 'main', credentialsRef: 'env:FIXTURE_GITLAB_TOKEN' }] }],
       },
     }));
     const preload = join(directory, 'fail-fetch.mjs');
@@ -144,7 +141,7 @@ test('an unreachable code host disables external delivery without taking down th
     await waitForReady(service);
     const response = await fetch(`http://127.0.0.1:${port}/api/config`);
     assert.equal(response.status, 200);
-    assert.equal((await response.json() as { stage5WritesEnabled: boolean }).stage5WritesEnabled, false);
+    assert.deepEqual((await response.json() as { writableRepoKeys: string[] }).writableRepoKeys, []);
     assert.match(stderr, /unreachable-host/);
     assert.match(stderr, /UND_ERR_SOCKET/);
   } finally {

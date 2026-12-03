@@ -3,7 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
-import { loadConfiguration } from '../src/bootstrap/config/load.js';
+import { loadConfiguration } from '../src/configuration/load.js';
 import { acquireInstanceLock } from '../src/bootstrap/runtime/instance-lock.js';
 
 const taskId = (() => {

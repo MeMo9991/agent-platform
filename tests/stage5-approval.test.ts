@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
-import { createKernelCoordinator } from './kernel-fixture.js';
+import { approvalDecision } from '../src/interaction/model.js';
+import { recordApproval } from '../src/authorization/human-approval.js';
+import { submitWorkerReport, createKernelCoordinator } from './kernel-fixture.js';
 import { startLocalApi } from '../src/api/local.js';
-import { executeTaskCommand } from '../src/api/task-command.js';
+import { submitLocalTaskCommand } from '../src/agent/kernel/task-control.js';
 import { parseReviewOutput } from '../src/agent/worker/manager.js';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -63,16 +65,16 @@ test('failed verify can be retried on the same reviewed development SHA', async 
     store.saveRun({ id: 'verify-run', taskId: 'task', iteration: 1, stage: 'verify', status: 'failed',
       priority: 0, attempt: 1, agentKind: 'qoder', commitSha: sha, createdAt: at });
     const version = Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('task')?.version);
-    await executeTaskCommand(store, {}, 'owner', { kind: 'retry', taskId: 'task', expectedVersion: version,
+    const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
+    submitLocalTaskCommand(coordinator.submitInput, { actorId: 'owner', kind: 'retry', taskId: 'task', expectedVersion: version,
       reason: 'Retry after isolated test configuration changed', idempotencyKey: 'verify-retry' });
     const row = store.db.prepare("SELECT id FROM run WHERE task_id=? AND status='queued'").get('task');
     const retry = store.getRun(String(row?.id))!;
     assert.equal(retry.stage, 'verify');
     assert.equal(retry.commitSha, sha);
     store.replaceRun({ ...retry, status: 'running' }, 'queued');
-    const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
-    await coordinator.onSignal({ kind: 'agent_event', taskId: 'task',
-      event: { kind: 'progress', runId: retry.id, text: 'Verifying pinned SHA' } });
+    await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId: 'task',
+      event: { kind: 'progress', runId: retry.id, text: 'Verifying pinned SHA', at } });
     assert.equal(store.getTask('task')?.state, 'verifying');
   } finally { store.close(); }
 });
@@ -88,7 +90,8 @@ test('paused verify preflight failure can be retried on the same reviewed develo
     store.saveRun({ id: 'verify-run', taskId: 'task', iteration: 1, stage: 'verify', status: 'paused',
       priority: 0, attempt: 1, agentKind: 'qoder', commitSha: sha, createdAt: at });
     const version = Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('task')?.version);
-    await executeTaskCommand(store, {}, 'owner', { kind: 'retry', taskId: 'task', expectedVersion: version,
+    const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
+    submitLocalTaskCommand(coordinator.submitInput, { actorId: 'owner', kind: 'retry', taskId: 'task', expectedVersion: version,
       reason: 'Retry after verify preflight isolation failed', idempotencyKey: 'verify-paused-retry' });
     const row = store.db.prepare("SELECT id FROM run WHERE task_id=? AND status='queued'").get('task');
     const retry = store.getRun(String(row?.id))!;
@@ -110,16 +113,16 @@ test('failed review output can be retried on its verified SHA without accepting 
       priority: 0, attempt: 1, agentKind: 'qoder', commitSha: sha,
       createdAt: new Date(Date.parse(at) + 1000).toISOString() });
     const version = Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('task')?.version);
-    await executeTaskCommand(store, {}, 'owner', { kind: 'retry', taskId: 'task', expectedVersion: version,
+    const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
+    submitLocalTaskCommand(coordinator.submitInput, { actorId: 'owner', kind: 'retry', taskId: 'task', expectedVersion: version,
       reason: 'Retry malformed structured review output', idempotencyKey: 'review-retry' });
     const row = store.db.prepare("SELECT id FROM run WHERE task_id=? AND status='queued'").get('task');
     const retry = store.getRun(String(row?.id))!;
     assert.equal(retry.stage, 'review');
     assert.equal(retry.commitSha, sha);
     store.replaceRun({ ...retry, status: 'running' }, 'queued');
-    const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
-    await coordinator.onSignal({ kind: 'agent_event', taskId: 'task',
-      event: { kind: 'progress', runId: retry.id, text: 'Reviewing pinned SHA' } });
+    await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId: 'task',
+      event: { kind: 'progress', runId: retry.id, text: 'Reviewing pinned SHA', at } });
     assert.equal(store.getTask('task')?.state, 'reviewing');
   } finally { store.close(); }
 });
@@ -142,7 +145,8 @@ test('unsupported review severity can be re-reviewed after an unchanged repair f
       priority: 0, attempt: 1, agentKind: 'qoder', commitSha: sha,
       createdAt: new Date(Date.parse(at) + 2000).toISOString() });
     const version = Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('task')?.version);
-    await executeTaskCommand(store, {}, 'owner', { kind: 'retry', taskId: 'task', expectedVersion: version,
+    const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
+    submitLocalTaskCommand(coordinator.submitInput, { actorId: 'owner', kind: 'retry', taskId: 'task', expectedVersion: version,
       reason: 'Re-review unsupported informational severity', idempotencyKey: 'review-severity-retry' });
     const row = store.db.prepare("SELECT id FROM run WHERE task_id=? AND status='queued'").get('task');
     const retry = store.getRun(String(row?.id))!;
@@ -167,12 +171,17 @@ test('action approval binds reviewed source, target and policy without resuming 
     const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
     await coordinator.onSignal({ kind: 'human_response', response: { kind: 'approval_decision',
       value: { requestId: 'request', decision: 'approve', actor: { kind: 'human', id: 'owner' },
-        at, idempotencyKey: 'approval-key' } } });
+        at, idempotencyKey: 'approval-key', changeTitle: '  自定义检索标题  ' } } });
     const input = { taskId: 'task', action: 'open_pr' as const, sourceSha,
       targetBranch: 'main', targetSha, policyVersion: 'v1' };
     assert.equal(store.getTask('task')?.state, 'ready_to_merge');
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM run WHERE stage='develop'").get()?.n, 0);
     assert.equal(store.hasActionApproval(input), true);
+    assert.equal(store.actionApproval(input)?.changeTitle, '自定义检索标题');
+    const retry = { requestId: 'request', decision: 'approve' as const, actor: { kind: 'human' as const, id: 'owner' },
+      at, idempotencyKey: 'approval-key', changeTitle: '自定义检索标题' };
+    assert.equal(recordApproval(store, retry), undefined);
+    assert.throws(() => recordApproval(store, { ...retry, changeTitle: 'another title' }), /Idempotency key/);
     assert.equal(store.hasActionApproval({ ...input, targetSha: 'd'.repeat(40) }), false);
     assert.equal(store.hasActionApproval({ ...input, policyVersion: 'v2' }), false);
     store.saveRecord({ id: 'new-review', taskId: 'task', kind: 'review', subjectSha: 'e'.repeat(40),
@@ -207,7 +216,7 @@ test('blocking findings require a decision for every item and invalidate earlier
       subjectSha: sourceSha, verdict: 'pass', findings: [], at });
     store.saveApprovalRequest({ kind: 'action', id: 'request', taskId: 'task', action: 'open_pr',
       sourceSha, reviewRecordId: 'review-pass', targetBranch: 'main', targetSha: 'b'.repeat(40), policyVersion: 'v1' });
-    store.recordApproval({ requestId: 'request', actor: { kind: 'human', id: 'owner' },
+    recordApproval(store, { requestId: 'request', actor: { kind: 'human', id: 'owner' },
       decision: 'approve', at, idempotencyKey: 'approve' });
     store.saveTransition('task', 'ready_to_merge', 'Approved action', at, 'ready', { kind: 'human', id: 'owner' });
     const input = { taskId: 'task', action: 'open_pr' as const, sourceSha,
@@ -262,10 +271,11 @@ test('review resolution API binds the approver identity and current Task version
       status: 'running', priority: 0, attempt: 3, agentKind: 'qoder',
       commitSha: 'a'.repeat(40), createdAt: at });
     const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
-    await coordinator.onSignal({ kind: 'agent_event', taskId: 'task', event: { kind: 'result',
+    await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId: 'task', event: { kind: 'result',
       runId: 'current-review', status: 'succeeded', exitCode: 0, resultRef: 'review-result',
       review: { subjectSha: 'a'.repeat(40), verdict: 'pass', findings: [
-        { file: 'src/a.ts', severity: 'high', evidence: 'A', impact: 'A' }] } } });
+        { file: 'src/a.ts', severity: 'high', evidence: 'A', impact: 'A',
+          action: 'Repair the regression', verificationMethod: 'Run the fixed-SHA check' }] } } });
     assert.equal(store.getTask('task')?.state, 'waiting_human');
     assert.equal(store.countReviewBlocks('task', 1), 3);
     assert.equal(store.latestReviewedSha('task'), undefined);
@@ -273,9 +283,7 @@ test('review resolution API binds the approver identity and current Task version
     api = await startLocalApi(store, coordinator, { credentialFile: join(directory, 'credential'),
       actorId: 'local-owner', roles: ['approve', 'command'], dashboard: { actorId: 'local-owner',
         repoKeys: ['repo'], imageDirectory: directory, attachmentReaders: {},
-        stage5OpenChange: { async prepare() { throw new Error('Unexpected prepare'); },
-          async execute() { writes++; return {}; }, async status() { return {}; },
-          async prepareMerge() { return {}; }, async observeManualMerge() { return 'pending' as const; } } } });
+        requestDelivery() { writes++; return 'queued'; } } });
     const token = readFileSync(join(directory, 'credential'), 'utf8');
     const blockedWrite = await fetch(`http://127.0.0.1:${api.port}/api/tasks/task/open-change/execute`,
       { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
@@ -315,6 +323,12 @@ test('review resolution API binds the approver identity and current Task version
     assert.equal(store.getTask('task')?.state, 'ready_to_merge');
     const saved = store.getRecord(String(store.db.prepare("SELECT id FROM task_record WHERE kind='review_resolution'").get()?.id));
     assert.equal(saved?.kind === 'review_resolution' && saved.actor.id, 'local-owner');
+    store.saveTransition('task', 'waiting_human', 'Subsequent delivery approval', at, 'delivery-wait',
+      { kind: 'system', id: 'test' });
+    const versionBeforeReplay = store.taskVersion('task');
+    assert.equal((await send(input)).status, 200);
+    assert.equal(store.getTask('task')?.state, 'waiting_human');
+    assert.equal(store.taskVersion('task'), versionBeforeReplay);
   } finally { await api?.stop(); store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
@@ -327,7 +341,7 @@ test('empty blocking review requires human retry on the same SHA before merge re
     store.saveRun({ id: 'first-review', taskId: 'task', iteration: 1, stage: 'review',
       status: 'running', priority: 0, attempt: 1, agentKind: 'qoder', commitSha: sourceSha, createdAt: at });
     const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
-    await coordinator.onSignal({ kind: 'agent_event', taskId: 'task', event: { kind: 'result',
+    await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId: 'task', event: { kind: 'result',
       runId: 'first-review', status: 'succeeded', exitCode: 0, resultRef: 'first-result',
       review: { subjectSha: sourceSha, verdict: 'block', findings: [] } } });
     assert.equal(store.getTask('task')?.state, 'waiting_human');
@@ -338,7 +352,7 @@ test('empty blocking review requires human retry on the same SHA before merge re
       subjectSha: sourceSha, disposition: 'false_positive', reason: 'No finding exists',
       idempotencyKey: 'fabricated', actor: { kind: 'human', id: 'owner' }, at }), /stale/);
     const version = Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('task')?.version);
-    await executeTaskCommand(store, {}, 'owner', { kind: 'retry', taskId: 'task', expectedVersion: version,
+    submitLocalTaskCommand(coordinator.submitInput, { actorId: 'owner', kind: 'retry', taskId: 'task', expectedVersion: version,
       reason: 'Review supplied no actionable finding', idempotencyKey: 'retry-empty-review' });
     assert.equal(store.getTask('task')?.state, 'reviewing');
     const row = store.db.prepare('SELECT id FROM run WHERE task_id=? AND status=?').get('task', 'queued');
@@ -347,10 +361,55 @@ test('empty blocking review requires human retry on the same SHA before merge re
     assert.equal(retry.commitSha, sourceSha);
     assert.equal(retry.attempt, 2);
     store.replaceRun({ ...retry, status: 'running' }, 'queued');
-    await coordinator.onSignal({ kind: 'agent_event', taskId: 'task', event: { kind: 'result',
+    await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId: 'task', event: { kind: 'result',
       runId: retry.id, status: 'succeeded', exitCode: 0, resultRef: 'second-result',
       review: { subjectSha: sourceSha, verdict: 'pass', findings: [] } } });
     assert.equal(store.getTask('task')?.state, 'ready_to_merge');
     assert.equal(store.latestReviewedSha('task'), sourceSha);
   } finally { store.close(); }
+});
+
+test('optional PR title normalizes blank input and rejects multiline or oversized titles', () => {
+  const decision = { requestId: 'request', decision: 'approve', actor: { kind: 'human', id: 'owner' },
+    at: new Date().toISOString(), idempotencyKey: 'title' };
+  assert.equal(approvalDecision.parse(decision).changeTitle, undefined);
+  assert.equal(approvalDecision.parse({ ...decision, changeTitle: '  ' }).changeTitle, undefined);
+  for (const changeTitle of ['first\nsecond', 'title\0', 'a'.repeat(201)])
+    assert.equal(approvalDecision.safeParse({ ...decision, changeTitle }).success, false);
+});
+
+test('approval API saves a custom PR title and binds idempotent retries to that title', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'pr-title-approval-'));
+  const store = new SqliteStore(':memory:');
+  let server: Awaited<ReturnType<typeof startLocalApi>> | undefined;
+  const at = new Date().toISOString();
+  const sourceSha = 'a'.repeat(40);
+  const targetSha = 'b'.repeat(40);
+  try {
+    saveApprovedTask(store, 'waiting_human', at);
+    store.saveRecord({ id: 'review', taskId: 'task', kind: 'review', iteration: 1,
+      subjectSha: sourceSha, verdict: 'pass', findings: [], at });
+    store.saveApprovalRequest({ kind: 'action', id: 'request', taskId: 'task', action: 'open_pr',
+      sourceSha, reviewRecordId: 'review', targetBranch: 'main', targetSha, policyVersion: 'v1' });
+    const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
+    const credentialFile = join(directory, 'token');
+    server = await startLocalApi(store, coordinator, { credentialFile, actorId: 'owner', roles: ['approve'],
+      dashboard: { actorId: 'owner', repoKeys: ['repo'], imageDirectory: join(directory, 'images') } });
+    const headers = { authorization: `Bearer ${readFileSync(credentialFile, 'utf8').trim()}`, 'content-type': 'application/json' };
+    const version = store.taskVersion('task');
+    const send = (decision: string, changeTitle: string) => fetch(`http://127.0.0.1:${server!.port}/api/tasks/task/approvals`, {
+      method: 'POST', headers, body: JSON.stringify({ expectedVersion: version,
+        value: { requestId: 'request', decision, changeTitle, idempotencyKey: 'custom-title' } }) });
+    assert.equal((await send('reject', 'searchable title')).status, 409);
+    assert.equal(store.getRecord('request')?.status, 'open');
+    assert.equal((await send('approve', '  searchable title  ')).status, 200);
+    assert.equal((await send('approve', 'searchable title')).status, 200);
+    assert.equal((await send('approve', 'different title')).status, 409);
+    const detail = await (await fetch(`http://127.0.0.1:${server.port}/api/tasks/task`, { headers })).json();
+    const approval = detail.records.find((record: { kind: string }) => record.kind === 'approval');
+    assert.equal(approval.changeTitle, 'searchable title');
+    assert.equal(approval.requestId, 'request');
+    assert.equal(approval.subjectSha, sourceSha);
+    assert.equal(store.latestReviewedSha('task'), sourceSha);
+  } finally { await server?.stop(); store.close(); rmSync(directory, { recursive: true, force: true }); }
 });

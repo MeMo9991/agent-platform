@@ -1,32 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createGitWorkspaceManager } from '../src/agent/worker/workspace.js';
-import { platformConfig, projectGroup, configuredGroupVerifier } from '../src/bootstrap/config/config.js';
-import { changedMavenModules, changedMavenTests } from '../src/agent/worker/maven-modules.js';
-
-test('changed Maven tests select only added or edited test classes', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'agent-platform-tests-'));
-  try {
-    git(root, 'init');
-    mkdirSync(join(root, 'domain', 'src', 'test', 'java'), { recursive: true });
-    writeFileSync(join(root, 'domain', 'src', 'test', 'java', 'OldTest.java'), 'class OldTest {}');
-    git(root, 'add', '.');
-    git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'initial');
-    const base = git(root, 'rev-parse', 'HEAD');
-    assert.deepEqual(await changedMavenTests(root, base, base), []);
-    writeFileSync(join(root, 'domain', 'src', 'test', 'java', 'NewTest.java'), 'class NewTest {}');
-    writeFileSync(join(root, 'domain', 'src', 'test', 'java', 'OldTest.java'), 'class OldTest { int x; }');
-    writeFileSync(join(root, 'domain', 'src', 'test', 'java', 'Helper.java'), 'class Helper {}');
-    git(root, 'add', '.');
-    git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'targeted tests');
-    assert.deepEqual(await changedMavenTests(root, base, git(root, 'rev-parse', 'HEAD')),
-      ['NewTest', 'OldTest']);
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
+import { platformConfig, projectGroup, configuredGroupVerifier } from '../src/configuration/config.js';
+import { groupVerifier } from '../src/agent/worker/group-verifiers.js';
+import { mavenVerifier } from '../src/agent/worker/verifiers/maven.js';
+import { changedMavenModules } from '../src/agent/worker/maven-modules.js';
 
 function git(path: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd: path, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -39,7 +21,8 @@ function repository(root: string, directory: string, repoKey: string) {
   writeFileSync(join(path, 'pom.xml'), `<project>${repoKey}</project>\n`);
   git(path, 'add', 'pom.xml');
   git(path, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'initial');
-  return { path, remote: `https://git.example/team/${repoKey}.git` };
+  return { path, remote: `https://git.example/team/${repoKey}.git`,
+    fetchTarget: async (cwd: string) => git(cwd, 'rev-parse', 'HEAD') };
 }
 
 test('group verification snapshots every repository and detects changed check inputs', async () => {
@@ -53,8 +36,8 @@ test('group verification snapshots every repository and detects changed check in
     const config = platformConfig.parse({ projectGroups: [{ projectKey: 'other-maven-project', searchRoot: root,
       repositories: Object.entries(repos).map(([repoKey, repo]) => ({ repoKey, provider: 'gitlab',
         hostUrl: 'https://git.example', projectRef: `team/${repoKey}`, targetBranch: 'dev',
-        requiredChecks: [], credentialsRef: 'unconfigured', localPath: repo.path })),
-      verification: { type: 'maven', scope: 'group', buildFile: 'build/pom.xml' } }],
+        credentialsRef: 'unconfigured', localPath: repo.path })),
+      verification: { type: 'maven', buildFile: 'build/pom.xml' } }],
       agents: [], budget: { maxRunMs: 1000 }, policyRef: 'p1' });
     const verifier = configuredGroupVerifier(config.projectGroups[0]!);
     assert.equal(verifier?.buildFile, 'build/pom.xml');
@@ -107,12 +90,13 @@ test('repository Maven and npm verification are selected by type for arbitrary p
     assert.equal(maven?.checks[0]?.args.at(-1), 'verify');
     assert.equal(maven?.checks[0]?.args.includes('${CHANGED_MODULES}'), false);
     assert.equal(maven?.checks[0]?.args.some(arg => arg.includes('mockito')), false);
-    const checks = [{ command: 'npm', args: ['test'], timeoutMs: 60_000 }];
-    const npm = configuredGroupVerifier(projectGroup.parse({ ...base, verification: { type: 'npm', checks } }));
-    assert.deepEqual(npm?.checks, checks);
+    const npm = configuredGroupVerifier(projectGroup.parse({ ...base, verification: { type: 'npm' } }));
+    assert.deepEqual(npm?.checks, [{ command: 'npm', args: ['run', 'verify'], timeoutMs: 600000 }]);
     assert.deepEqual(npm?.verify.prepare[0]?.args.slice(0, 2), ['ci', '--ignore-scripts']);
     assert.equal(projectGroup.safeParse({ ...base, verification: { type: 'maven', buildFile: '../pom.xml' } }).success, false);
     assert.equal(projectGroup.safeParse({ ...base, verification: { type: 'maven', scope: 'group' } }).success, false);
+    assert.equal(projectGroup.safeParse({ ...base, verification: { type: 'npm', checks: [] } }).success, false);
+    assert.equal(projectGroup.safeParse({ ...base, verification: { type: 'maven', testJvmArgs: ['-Xmx1g'] } }).success, false);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -147,4 +131,38 @@ test('changed Maven modules come from pinned Git commits and reactor POMs', asyn
     await assert.rejects(changedMavenModules(root, domainSha, git(root, 'rev-parse', 'HEAD')),
       /outside the reactor/);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('npm builder installs dependencies and requires a working repository verify script', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-platform-npm-builder-'));
+  try {
+    const pkg = { name: 'verify-fixture', version: '1.0.0', scripts: {
+      verify: 'node verify.cjs', postinstall: 'node should-not-run.cjs',
+    } };
+    writeFileSync(join(root, 'package.json'), JSON.stringify(pkg));
+    writeFileSync(join(root, 'package-lock.json'), JSON.stringify({ name: pkg.name, version: pkg.version,
+      lockfileVersion: 3, packages: { '': { name: pkg.name, version: pkg.version } } }));
+    writeFileSync(join(root, 'verify.cjs'), "require('node:fs').writeFileSync('verified', 'passed')");
+    const verifier = groupVerifier({ type: 'npm', enabled: true });
+    const options = { cwd: root, env: { ...process.env, npm_config_cache: join(root, 'cache') },
+      stdio: 'pipe' as const };
+    for (const command of [...verifier.verify.prepare, ...verifier.checks])
+      execFileSync(command.command, command.args, { ...options, timeout: command.timeoutMs });
+    assert.equal(readFileSync(join(root, 'verified'), 'utf8'), 'passed');
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ ...pkg, scripts: {} }));
+    const check = verifier.checks[0]!;
+    assert.throws(() => execFileSync(check.command, check.args, options), /Missing script: "verify"/);
+    writeFileSync(join(root, 'package.json'), JSON.stringify(pkg));
+    writeFileSync(join(root, 'verify.cjs'), 'process.exitCode = 1');
+    assert.throws(() => execFileSync(check.command, check.args, options));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Maven builder keeps host tools and generates normal lifecycle checks without project-specific arguments', () => {
+  const verifier = mavenVerifier({ type: 'maven', buildFile: 'custom/pom.xml' },
+    { settings: '/tools/settings.xml', javaHome: '/tools/jdk' });
+  assert.deepEqual(verifier.checks, [{ command: 'mvn',
+    args: ['-gs', '/tools/settings.xml', '-B', '-ntp', '-f', 'custom/pom.xml', 'verify'], timeoutMs: 600000 }]);
+  assert.equal(verifier.verify.env.JAVA_HOME, '/tools/jdk');
+  assert.equal(verifier.verify.env.MAVEN_OPTS, '-Dmaven.repo.local=${CACHE}');
 });

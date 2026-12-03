@@ -5,7 +5,7 @@ import type { repositoryConfig } from '../repository-ci/model.js';
 type Risk = 'low' | 'medium' | 'high' | 'unknown';
 type Decision = { kind: 'allow' | 'deny' | 'needs_scope' | 'needs_approval'; reason: string; risk: Risk };
 const rank = { low: 0, medium: 1, high: 2, unknown: 3 } as const;
-const sensitive = /(^|\/)(\.env[^/]*|[^/]*(secret|credential)[^/]*|migrations|deploy|release)(\/|$)|^\.github\/workflows\/|^\.gitlab-ci\.yml$/i;
+const sensitive = /(^|\/)(\.env[^/]*|[^/]*(secret|credential)[^/]*|migrations|deploy|release)(\/|$)/i;
 
 export function evaluateStage5Action(input: { mandate: TaskMandate; repository: z.infer<typeof repositoryConfig>;
   action: 'open_pr' | 'merge'; targetBranch: string; sourceSha: string; targetSha: string;
@@ -24,7 +24,8 @@ export function evaluateStage5Action(input: { mandate: TaskMandate; repository: 
     return { kind: 'deny', reason: 'Development diff cannot be inspected', risk: 'unknown' };
   const changedLines = input.diff.split('\n').filter(line => /^[+-](?![+-])/.test(line));
   if (!changedLines.length) return { kind: 'deny', reason: 'Development diff has no changed lines', risk: 'unknown' };
-  const hardRisk: Risk = input.changedPaths.some(path => sensitive.test(path)) ||
+  const hardRisk: Risk = input.changedPaths.some(path => sensitive.test(path) || repository.sensitivePaths?.some(rule =>
+    rule.endsWith('/') ? path.toLowerCase().startsWith(rule.toLowerCase()) : path.toLowerCase() === rule.toLowerCase())) ||
     changedLines.some(line => /\b(secret|credential|permission|authorization|token|password|migration|deploy|release)\b|process\.env\./i.test(line)) ? 'high'
     : input.action === 'merge' ? 'high' : 'medium';
   const risk = input.modelRisk && rank[input.modelRisk] > rank[hardRisk] ? input.modelRisk : hardRisk;

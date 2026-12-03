@@ -5,7 +5,7 @@ import { copyFile, lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } fro
 import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { qoderPatPath, readQoderPat } from '../../bootstrap/credentials/qoder-credentials.js';
+import { qoderPatPath, readQoderPat } from '../../infrastructure/credentials/qoder-credentials.js';
 import type { ExecutionBoundary } from './manager.js';
 import type { IsolatedProcessLauncher } from './agents/qoder.js';
 
@@ -104,7 +104,7 @@ export async function createMacQoderRuntime(input: { cloneRoot: string; profileR
         (!input.writeEnabled || mandate.repoKey !== repoKey || !mandate.allowedActions.includes('edit') ||
           !['human_approval', 'auto_pr'].includes(mandate.authority.kind)))) return undefined;
     const qoderPat = mode === 'write' ? readQoderPat() : process.env.QODERCN_PERSONAL_ACCESS_TOKEN;
-    if (mode === 'write' && !qoderPat) throw new Error('QoderCN PAT is missing. Configure it in Agent & Budget.');
+    if (mode === 'write' && !qoderPat) throw new Error('QoderCN PAT is missing. Configure it in the settings page.');
     if (proofs.has(runId)) throw new Error('Previous Run isolation is still active');
     const workspace = await realpath(workspacePath);
     if (workspace !== resolve(cloneRoot, runId) || !(await lstat(resolve(workspace, '.git'))).isDirectory())
@@ -221,7 +221,8 @@ export async function createMacQoderRuntime(input: { cloneRoot: string; profileR
       }
       return { terminated: exited && groupGone(child.pid), logRef: exited ? logRef : undefined };
     } };
-  }, async prepareDependencies({ proof, cwd }) {
+  }, async prepareDependencies({ proof, cwd, commands }) {
+    if (!commands.includes('npm')) return undefined;
     const saved = matchProof(proof, cwd);
     if (!saved.agentRequired || !saved.launched || !saved.agentClosed || saved.checking)
       throw new Error('Dependency preparation is not ready');

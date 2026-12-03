@@ -9,11 +9,12 @@ export type Event = { id: string; title: string; body: string; status: string; r
   repositorySelection?: 'repository-name' | 'file-name' | 'default';
   routing?: { reason?: string; candidates: { taskId: string; evidence?: unknown[] }[] } };
 export type Run = { id: string; stage: string; status: string; sessionId?: string;
+  hasConclusion?: boolean;
   agentKind?: string; model?: string; commitSha?: string; skillRef?: { path: string; commitSha: string };
   createdAt: string; endedAt?: string; reason?: string; processTerminationUnconfirmed?: boolean };
 export type EvidenceFile = { recordId: string; available: boolean; bytes?: number; sha256?: string; truncated?: boolean };
 export type RecordItem = { id: string; taskId: string; runId?: string; kind: string; at: string; status?: string; prompt?: string;
-  content?: string; summary?: string; request?: { id: string; kind: string; runId?: string; sourceSha?: string;
+  content?: string; summary?: string; changeTitle?: string; requestId?: string; request?: { id: string; kind: string; runId?: string; sourceSha?: string;
     verificationSkipped?: boolean;
     action?: string; targetBranch?: string; targetSha?: string; changeRef?: string; reviewRecordId?: string;
     policyVersion?: string; reason?: string;
@@ -28,11 +29,18 @@ export type RecordItem = { id: string; taskId: string; runId?: string; kind: str
   result?: string; exitCode?: number | null; terminationConfirmed?: boolean;
   verdict?: 'pass' | 'block'; findingCount?: number; reviewRecordId?: string;
   targetSha?: string; changeId?: string; ready?: boolean; gate?: string; state?: string;
-  action?: string; receipt?: { changeId: string; merged: boolean; mergedSha?: string;
+  mergedSha?: string; preMergeTargetSha?: string; mergeVerified?: boolean;
+  action?: string; dispatchStatus?: 'queued' | 'running'; receipt?: { changeId: string; merged: boolean; mergedSha?: string;
     observedSourceSha: string; observedTargetSha: string };
-  requiredChecks?: string[]; checks?: { name?: string; status: string; conclusion: string; commitSha: string }[];
   findingIndex?: number; disposition?: 'accept_risk' | 'false_positive'; file?: string; line?: number;
   severity?: string; evidence?: string; impact?: string; verificationMethod?: string; reviewer?: string };
 export type ReviewFinding = { file: string; line?: number; severity: string; evidence: string;
   impact: string; action?: string; verificationMethod?: string };
-export type Detail = { task: Task; runs: Run[]; records: RecordItem[]; events: Event[] };
+export type StopCommandStatus = 'pending' | 'stop_requested' | 'stopping' | 'stop_confirmed' |
+  'stop_unconfirmed' | 'done' | 'rejected' | 'uncertain';
+type DeliveryWork = { id: string; status: 'queued' | 'running' | 'done' | 'failed'; result?: string };
+export type Detail = { task: Task; runs: Run[]; records: RecordItem[]; events: Event[];
+  deliveryWork?: DeliveryWork; mergeWork?: DeliveryWork & { changeId?: string; targetSha?: string };
+  ciStatus?: RecordItem & { observedAt: string }; ciWork?: DeliveryWork;
+  stopCommand?: { id: string; kind: 'pause' | 'cancel' | 'complete' | 'takeover';
+    status: StopCommandStatus; reason?: string; version?: number } };

@@ -5,16 +5,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
 import { createEventIngress } from '../src/event/ingress.js';
-import { normalizedEvent } from '../src/event/model.js';
+import { normalizedSourceEvent } from '../src/event/model.js';
 import { mandate as mandateSchema, taskRecord, type Task } from '../src/agent/task/model.js';
 import { reopenTask, transitionTask } from '../src/agent/task/transition.js';
 import { agentEvent, agentInput, agentUsage, run } from '../src/agent/worker/model.js';
 import { approvalDecision, approvalRequest, humanResponse, routeReviewDecision } from '../src/interaction/model.js';
 import { routeDecision } from '../src/agent/router/model.js';
 import { skillRef } from '../src/skills/model.js';
-import { configuredLocalVerification, platformConfig, selectAgentRunner, selectCodeHost, selectReleasePipeline, selectSource, stage5PreflightRepositories } from '../src/bootstrap/config/config.js';
+import { platformConfig, selectAgentRunner, selectCodeHost, selectReleasePipeline, selectSource, stage5PreflightRepositories } from '../src/configuration/config.js';
 import { denyUnconfigured, investigationMandate } from '../src/authorization/model.js';
-import { unavailableAgent, unavailableCodeHost, unavailableReleasePipeline } from '../src/bootstrap/config/ports.js';
+import { unavailableAgent, unavailableCodeHost, unavailableReleasePipeline } from '../src/configuration/ports.js';
 import { releaseRequest, releaseSnapshot } from '../src/repository-ci/model.js';
 import { kernelSignal } from '../src/agent/kernel/model.js';
 
@@ -49,7 +49,8 @@ test('event ingress preserves facts, deduplicates by source identity and survive
     const ingress = createEventIngress(store, allowedMetaDataFields);
     const first = await ingress.accept(event);
     assert.equal(first.duplicate, false);
-    assert.deepEqual(await ingress.accept({ ...event, body: 'changed with same revision' }), { eventId: first.eventId, duplicate: true });
+    await assert.rejects(ingress.accept({ ...event, body: 'changed with same revision' }), /revision conflict/);
+    assert.equal(store.get(first.eventId)?.body, event.body);
     assert.equal(store.get(first.eventId)?.body, event.body);
     assert.equal(store.get(first.eventId)?.attachments[0]?.sourceRef, 'page/shot');
     assert.equal((await ingress.accept({ ...event, sourceId: 'another' })).duplicate, false);
@@ -60,11 +61,11 @@ test('event ingress preserves facts, deduplicates by source identity and survive
 });
 
 test('invalid event identity, unsafe attachment and secret metadata are rejected', async () => {
-  assert.equal(normalizedEvent.safeParse({ ...event, externalId: '' }).success, false);
-  assert.equal(normalizedEvent.safeParse({ ...event, attachments: [{ id: 'x', kind: 'image', sourceRef: 'https://host/file?token=x' }] }).success, false);
-  assert.equal(normalizedEvent.safeParse({ ...event, metaData: { accessToken: 'secret' } }).success, false);
-  assert.equal(normalizedEvent.safeParse({ ...event, metaData: { token: 'secret' } }).success, false);
-  assert.equal(normalizedEvent.safeParse({ ...event, metaData: { credential: 'plain-secret' } }).success, false);
+  assert.equal(normalizedSourceEvent.safeParse({ ...event, externalId: '' }).success, false);
+  assert.equal(normalizedSourceEvent.safeParse({ ...event, attachments: [{ id: 'x', kind: 'image', sourceRef: 'https://host/file?token=x' }] }).success, false);
+  assert.equal(normalizedSourceEvent.safeParse({ ...event, metaData: { accessToken: 'secret' } }).success, false);
+  assert.equal(normalizedSourceEvent.safeParse({ ...event, metaData: { token: 'secret' } }).success, false);
+  assert.equal(normalizedSourceEvent.safeParse({ ...event, metaData: { credential: 'plain-secret' } }).success, false);
   const store = new SqliteStore(':memory:', allowedMetaDataFields);
   try {
     store.registerSource('page', 'page', 'page-config', true);
@@ -94,12 +95,12 @@ test('migration is idempotent, future schema rejected, transactions roll back', 
   const path = join(directory, 'test.sqlite3');
   const store = new SqliteStore(path);
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get()?.user_version, 7);
+    assert.equal(store.db.prepare('PRAGMA user_version').get()?.user_version, 15);
     assert.throws(() => store.transaction(() => { store.db.exec("INSERT INTO event_source VALUES ('x','page','ref',NULL,1)"); throw new Error('fail'); }));
     assert.equal(store.db.prepare('SELECT count(*) AS n FROM event_source').get()?.n, 0);
   } finally { store.close(); }
   const reopened = new SqliteStore(path);
-  reopened.db.exec('PRAGMA user_version=8');
+  reopened.db.exec('PRAGMA user_version=16');
   reopened.close();
   try { assert.throws(() => new SqliteStore(path), /future database version/); }
   finally { rmSync(directory, { recursive: true, force: true }); }
@@ -176,7 +177,6 @@ test('default mandate and unconfigured effects cannot grant external actions', a
   } finally { store.close(); }
   assert.equal((await denyUnconfigured.execute({ taskId: 't', action: 'merge', repoKey: 'r', idempotencyKey: 'k', policyVersion: 'v1' })).kind, 'denied');
   await assert.rejects(unavailableAgent.start({} as never), /unavailable/);
-  await assert.rejects(unavailableCodeHost.readChecks('sha'), /unavailable/);
   await assert.rejects(unavailableReleasePipeline.start({} as never), /unavailable/);
 });
 
@@ -200,9 +200,9 @@ test('agent and human messages remain typed and unknown usage stays unknown', ()
 
 test('repo configuration binds only the selected code host', () => {
   const config = platformConfig.parse({ repositories: [
-    { repoKey: 'a', provider: 'github', hostUrl: 'https://github.com', projectRef: 'x/a', targetBranch: 'main', requiredChecks: [], credentialsRef: 'env:GH' },
-    { repoKey: 'b', provider: 'github', hostUrl: 'https://github.com', projectRef: 'x/b', targetBranch: 'main', requiredChecks: [], credentialsRef: 'env:GH' },
-    { repoKey: 'c', provider: 'gitlab', hostUrl: 'https://gitlab.com', projectRef: 'x/c', targetBranch: 'main', requiredChecks: [], credentialsRef: 'env:GL' },
+    { repoKey: 'a', provider: 'github', hostUrl: 'https://github.com', projectRef: 'x/a', targetBranch: 'main', credentialsRef: 'env:GH' },
+    { repoKey: 'b', provider: 'github', hostUrl: 'https://github.com', projectRef: 'x/b', targetBranch: 'main', credentialsRef: 'env:GH' },
+    { repoKey: 'c', provider: 'gitlab', hostUrl: 'https://gitlab.com', projectRef: 'x/c', targetBranch: 'main', credentialsRef: 'env:GL' },
   ], sources: [], agents: [], budget: { maxRunMs: 1000 }, policyRef: 'v1' });
   const a = { repoKey: 'a', provider: 'github' } as Parameters<typeof selectCodeHost>[2]['a'];
   const b = { repoKey: 'b', provider: 'github' } as Parameters<typeof selectCodeHost>[2]['b'];
@@ -215,26 +215,20 @@ test('repo configuration binds only the selected code host', () => {
   assert.equal(platformConfig.safeParse({ ...config, repositories: [config.repositories[0], config.repositories[0]] }).success, false);
 });
 
-test('incomplete verification and GitLab delivery configuration do not enter startup preflight', () => {
+test('startup preflight selects only repositories with credentials', () => {
   const repo = { provider: 'gitlab', hostUrl: 'https://gitlab.example', projectRef: 'team/service',
-    targetBranch: 'dev', localPath: '/tmp/service', localChecks: [], requiredChecks: [],
+    targetBranch: 'dev', localPath: '/tmp/service', localChecks: [],
     credentialsRef: 'unconfigured' };
   const config = platformConfig.parse({ repositories: [
     { ...repo, repoKey: 'missing' },
-    { ...repo, repoKey: 'no-token', requiredChecks: ['test'] },
-    { ...repo, repoKey: 'configured', requiredChecks: ['test'], credentialsRef: 'env:GL',
+    { ...repo, repoKey: 'no-token' },
+    { ...repo, repoKey: 'configured', credentialsRef: 'env:GL',
       localChecks: [{ command: 'mvn', args: ['test'], timeoutMs: 1000 }] },
-    { ...repo, repoKey: 'no-checks', requiredChecks: undefined, credentialsRef: 'env:GL' },
+    { ...repo, repoKey: 'no-checks', credentialsRef: 'env:GL' },
   ], sources: [], agents: [], budget: { maxRunMs: 1000 }, policyRef: 'v1' });
   assert.deepEqual(stage5PreflightRepositories(config, { GL: 'token' }).map(item => item.repoKey), ['configured', 'no-checks']);
-  assert.deepEqual(config.repositories[3]?.requiredChecks, []);
   assert.deepEqual(stage5PreflightRepositories(config, {}).map(item => item.repoKey), []);
-  assert.equal(configuredLocalVerification(config.repositories[0]!, true), false);
-  assert.equal(configuredLocalVerification(config.repositories[2]!, true), true);
-  assert.equal(configuredLocalVerification(config.repositories[2]!, false), false);
-  assert.equal(configuredLocalVerification({ ...config.repositories[2]!, verify: { mode: 'platform',
-    workspace: 'copy', prepare: [], env: {}, cacheKeyFiles: [] } }, false), true);
-  assert.equal(configuredLocalVerification({ ...config.repositories[2]!, localPath: undefined }, true), false);
+
 });
 
 test('release contract retains deployment target and recovery identity', () => {
@@ -249,7 +243,7 @@ test('kernel signal and adapter registration stay independent of implementations
   assert.equal(kernelSignal.safeParse({ kind: 'source_event', eventId: 'e' }).success, true);
   assert.equal(kernelSignal.safeParse({ kind: 'recovery', taskId: 't', runId: 'r' }).success, true);
   assert.equal(kernelSignal.safeParse({ kind: 'agent_event', taskId: 't', event: { kind: 'progress', runId: 'r', text: 'working', at: now } }).success, true);
-  const config = platformConfig.parse({ repositories: [{ repoKey: 'a', provider: 'github', hostUrl: 'https://github.com', projectRef: 'x/a', targetBranch: 'main', requiredChecks: [], credentialsRef: 'env:GH' }],
+  const config = platformConfig.parse({ repositories: [{ repoKey: 'a', provider: 'github', hostUrl: 'https://github.com', projectRef: 'x/a', targetBranch: 'main', credentialsRef: 'env:GH' }],
     sources: [{ id: 'page', kind: 'page', configRef: 'page-config', enabled: true }], agents: [{ kind: 'qoder', enabled: true }],
     releasePipelines: [{ repoKey: 'a', environment: 'prod', configRef: 'pipeline-config' }], budget: { maxRunMs: 1000 }, policyRef: 'v1' });
   const source = { mode: 'polling' as const, source: { read: async () => ({ events: [] }) } };

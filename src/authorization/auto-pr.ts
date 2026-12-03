@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { z } from 'zod';
-import type { SourceEvent } from '../event/model.js';
+import type { SourceFact } from '../event/model.js';
 import type { repositoryConfig } from '../repository-ci/model.js';
 import type { TaskMandate } from '../agent/task/model.js';
 
@@ -15,24 +15,28 @@ export function hasCodeChangeIntent(body: string): boolean {
 }
 
 export function autoPrRuleRef(repo: Repository, policyVersion: string): string | undefined {
-  if (repo.repoKey !== 'agent-platform' || !repo.autoPr?.enabled || !repo.autoPr.allowedPrefixes.length) return undefined;
-  return createHash('sha256').update(JSON.stringify([repo.repoKey, repo.targetBranch,
-    repo.autoPr.allowedPrefixes, policyVersion])).digest('hex');
+  if (!repo.autoPr?.enabled) return undefined;
+  return createHash('sha256').update(JSON.stringify([repo.repoKey, repo.targetBranch, policyVersion])).digest('hex');
 }
 
-export function autoPrMandate(event: SourceEvent, repo: Repository, policyVersion: string): TaskMandate | undefined {
+export function isManualCodeChange(event: SourceFact, repoKey: string): boolean {
+  return event.sourceId === `manual:${repoKey}` && event.repoKey === repoKey &&
+    event.kind === 'manual_task' && event.attachments.length === 0 && hasCodeChangeIntent(event.body);
+}
+
+export function autoPrMandate(event: SourceFact, repo: Repository, policyVersion: string): TaskMandate | undefined {
   const ruleRef = autoPrRuleRef(repo, policyVersion);
-  if (!ruleRef || event.sourceId !== `manual:${repo.repoKey}` || event.repoKey !== repo.repoKey ||
-      event.kind !== 'manual_task' || event.attachments.length || !hasCodeChangeIntent(event.body)) return undefined;
+  if (!ruleRef || !isManualCodeChange(event, repo.repoKey)) return undefined;
   return { sourceEventId: event.id, repoKey: repo.repoKey, goal: event.title,
     allowedActions: ['investigate', 'edit', 'open_pr'], maxAutoRisk: 'high', policyVersion,
     authority: { kind: 'auto_pr', ruleRef } };
 }
 
-export function autoPrPathsAllowed(paths: readonly string[], repo: Repository): boolean {
-  return !!autoPrRuleRef(repo, '') && paths.length > 0 &&
-    paths.every(path => repo.autoPr!.allowedPrefixes.some(prefix => path.startsWith(prefix)) &&
-      !/(^|\/)(auth|authorization|policy|security|permission|credential|secret|sandbox|migration|deploy|release|workflow|config)(\/|\.|$)/i.test(path));
+export function autoPrPathsAllowed(paths: readonly string[]): boolean {
+  return paths.length > 0 && paths.every(path =>
+    !path.startsWith('/') && !path.includes('\\') &&
+    path.split('/').every(segment => segment !== '' && segment !== '.' && segment !== '..') &&
+    !/(^|\/)(auth|authorization|policy|security|permission|credential|secret|sandbox|migrations?|deploy|release|workflows?|config|\.gitlab-ci)(\/|\.|$)/i.test(path));
 }
 
 export function autoPrDiffAllowed(diff: string): boolean {

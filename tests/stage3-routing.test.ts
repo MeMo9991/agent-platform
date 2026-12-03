@@ -2,8 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
 import { createEventIngress } from '../src/event/ingress.js';
-import { createEventLoop, createKernelCoordinator } from './kernel-fixture.js';
-import { createEventLoop as createEventLoopCore } from '../src/agent/kernel/event-loop.js';
+import { submitWorkerReport, createEventLoop, createEventLoopWithFinder as createEventLoopCore, createKernelCoordinator } from './kernel-fixture.js';
 import { createKernelCoordinator as createKernelCoordinatorCore } from '../src/agent/kernel/coordinator.js';
 import { planRoute } from '../src/agent/kernel/task-loop.js';
 import { createTaskCandidateFinder } from '../src/agent/router/candidate-finder.js';
@@ -48,6 +47,8 @@ for (const decision of ['approve', 'reject'] as const) {
       if (decision === 'approve') assert.equal(store.getRun(String(runs[0]?.id))?.requestKey,
         `${taskId}:1:investigate:${first.eventId}`);
       assert.equal(store.getTask(taskId)?.state, decision === 'approve' ? 'queued' : 'cancelled');
+      assert.equal(store.db.prepare(`SELECT json_extract(payload_json, '$.lifecycleAction') AS action
+        FROM task_record WHERE kind='state_change' ORDER BY rowid DESC LIMIT 1`).get()?.action, 'investigation_decided');
       assert.equal(store.getRecord(requestId)?.status, decision === 'approve' ? 'approved' : 'rejected');
     } finally { store.close(); }
   });
@@ -75,6 +76,8 @@ test('event loop atomically creates investigation task, history, subscription an
     assert.equal(store.get(first.eventId)?.status, 'done');
     assert.equal(store.db.prepare('SELECT count(*) AS n FROM run').get()?.n, 1);
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_record WHERE kind='state_change'").get()?.n, 2);
+    assert.equal(store.db.prepare(`SELECT count(*) AS n FROM task_record WHERE kind='state_change'
+      AND json_extract(payload_json, '$.lifecycleAction')='source_accepted'`).get()?.n, 2);
     assert.equal(store.db.prepare('SELECT count(*) AS n FROM subscription').get()?.n, 1);
     assert.deepEqual(await ingress.accept(event), { eventId: first.eventId, duplicate: true });
     const followup = await ingress.accept({ ...event, externalId: 'bug-2', revision: '2' });
@@ -312,10 +315,12 @@ test('successful investigation requests SHA-bound edit scope and queues no devel
     const claimed = store.claimRun('worker', now.toISOString(), new Date(now.getTime() + 60_000).toISOString(),
       { maxConcurrentRuns: 2, perRepoConcurrentRuns: 2, perAgentConcurrentRuns: 2, reservedHumanResume: 1 }, ['qoder'])!;
     store.setEventLinkStatus(taskId, store.getTask(taskId)!.originEventId!, 'pending', 'delivered');
-    await coordinator.onSignal({ kind: 'agent_event', taskId,
+    await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId,
       event: { kind: 'result', runId: claimed.id, status: 'succeeded', exitCode: 0, resultRef: 'report-ref' } });
     assert.equal(store.getTask(taskId)?.state, 'waiting_human');
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM run WHERE stage='develop'").get()?.n, 0);
+    assert.equal(store.db.prepare(`SELECT json_extract(payload_json, '$.lifecycleAction') AS action
+      FROM task_record WHERE kind='state_change' ORDER BY rowid DESC LIMIT 1`).get()?.action, 'worker_advanced');
     const request = store.getRecord(`scope-${claimed.id}`);
     assert.equal(request?.kind, 'approval_request');
     if (request?.kind === 'approval_request') {
@@ -424,7 +429,7 @@ test('verified runner receives linked input once and only its explicit receipt h
     assert.deepEqual(sent, [followup.eventId]);
     assert.equal(store.db.prepare("SELECT status FROM task_record WHERE event_id=? AND kind='event_link'").get(followup.eventId)?.status, 'delivered');
     const runId = String(store.db.prepare('SELECT id FROM run').get()?.id);
-    await coordinator.onSignal({ kind: 'agent_event', taskId,
+    await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId,
       event: { kind: 'input_handled', runId, eventId: followup.eventId } });
     assert.equal(store.db.prepare("SELECT status FROM task_record WHERE event_id=? AND kind='event_link'").get(followup.eventId)?.status, 'handled');
     wrongFinishedRun = true;
@@ -498,7 +503,7 @@ test('a question keeps its slot until the same process has durable termination e
       store.saveRun({ id: `followup-${confirmed}`, taskId, iteration: 1, stage: 'investigate',
         status: 'queued', requestKey: `followup-${confirmed}`, priority: 0, attempt: 0,
         agentKind: 'qoder', createdAt: new Date().toISOString() });
-      await coordinator.onSignal({ kind: 'agent_event', taskId,
+      await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId,
         event: { kind: 'question', runId, questionId: 'question-slot', prompt: 'Clarify?' } });
       assert.equal(store.getRun(runId)?.status, 'running');
       assert.equal(store.getTask(taskId)?.state, 'investigating');
@@ -529,7 +534,11 @@ test('a question keeps its slot until the same process has durable termination e
   }
 });
 
-test('a structured Qoder result becomes a waiting question only after durable termination', async () => {
+for (const format of ['structured', 'fenced', 'grilling', 'quoted-example', 'invalid', 'v1', 'adapter', 'unknown-v1', 'completed-v1', 'failed-v1'] as const)
+test(`a ${format} Qoder question waits for a human answer after durable termination`, async () => {
+  const expectedPrompt = format === 'grilling'
+    ? '❓ **Q1** - **Expected behavior**: Which service owns this behavior?\n\n➡️ Recommended: the API service.\n\n---\n\n❓ **Q2** - **Scope**: Preserve the existing interface?\n\n➡️ Recommended: yes.'
+    : 'Which service owns this behavior?';
   const store = new SqliteStore(':memory:', { [sourceId]: [] });
   try {
     store.registerSource(sourceId, 'fixture', 'fixture', true);
@@ -542,7 +551,10 @@ test('a structured Qoder result becomes a waiting question only after durable te
     let launches = 0;
     let resumedAnswer: unknown;
     const manager = createWorkerManager({ store, coordinator, enabledAgents: ['qoder'],
-      runners: { qoder: { capabilities: () => ({ start: 'supported', resume: 'unsupported', send: 'unsupported' }),
+      runners: { qoder: {
+        outputProtocol: ['v1', 'adapter', 'unknown-v1', 'completed-v1', 'failed-v1'].includes(format) ? 1 : undefined,
+        decodeOutput: format === 'adapter' ? raw => ({ version: 1, kind: 'needs_input', prompt: raw.slice('ASK:'.length) }) : undefined,
+        capabilities: () => ({ start: 'supported', resume: 'unsupported', send: 'unsupported' }),
         async start(request) {
           if (++launches === 2 && request.input.kind === 'task')
             resumedAnswer = JSON.parse(request.input.prompt).answers[0];
@@ -552,7 +564,19 @@ test('a structured Qoder result becomes a waiting question only after durable te
         async read() { return finished ? { kind: 'finished', runId, exitCode: 0, resultRef: '/trusted/result.json' }
           : { kind: 'running', runId }; },
         async readDurable() { return { kind: 'finished', runId, exitCode: 0, resultRef: '/trusted/result.json' }; },
-        async resultSummary() { return 'Investigation conclusion: the quantity comparison needs clarification.\n\n{"kind":"question","prompt":"Which service owns this behavior?"}'; },
+        async resultSummary() {
+          if (format === 'v1') return JSON.stringify({ version: 1, kind: 'needs_input', prompt: expectedPrompt });
+          if (format === 'adapter') return 'ASK:' + expectedPrompt;
+          if (format === 'unknown-v1') return 'I might need a decision before continuing.';
+          if (format === 'completed-v1') return JSON.stringify({ version: 1, kind: 'completed', report: { summary: 'Code checked' } });
+          if (format === 'failed-v1') return JSON.stringify({ version: 1, kind: 'failed', reason: 'Could not inspect source' });
+          if (format === 'invalid') return '{"kind":"question","prompt":""}';
+          if (format === 'quoted-example') return 'No open questions.\n\n```markdown\n❓ **Q1** - Quoted skill example only.\n```';
+          if (format === 'grilling') return 'Investigation summary.\n\n```markdown\n❓ **Q9** - This is only a quoted example.\n```\n\n' + expectedPrompt;
+          const value = JSON.stringify({ kind: 'question', prompt: expectedPrompt });
+          return 'Investigation conclusion: clarification is required.\n\n' +
+            (format === 'fenced' ? '```json\n' + value + '\n```' : value);
+        },
         async cancel() { return { kind: 'accepted' }; } } },
       workspace: { async prepare() { return { repoKey: 'agent-platform', path: '/tmp/structured-question', baseSha: 'a'.repeat(40) }; } },
       skills: { async load(ref) { return { ref, content: 'Investigate safely' }; } },
@@ -563,10 +587,20 @@ test('a structured Qoder result becomes a waiting question only after durable te
     assert.equal(await manager.tick(), true);
     finished = true;
     assert.equal(await manager.poll(), 1);
+    if (['invalid', 'quoted-example', 'unknown-v1', 'completed-v1', 'failed-v1'].includes(format)) {
+      const expectedStatus = format === 'failed-v1' ? 'failed' : ['invalid', 'unknown-v1'].includes(format) ? 'paused' : 'succeeded';
+      assert.equal(store.getRun(runId)?.status, expectedStatus);
+      assert.equal(store.db.prepare('SELECT count(*) AS n FROM worker_output WHERE run_id=?').get(runId)?.n, 1);
+      assert.equal(store.openQuestionForRun(runId), undefined);
+      assert.equal(store.db.prepare("SELECT count(*) AS n FROM run WHERE stage='develop'").get()?.n, 0);
+      return;
+    }
     assert.equal(store.getRun(runId)?.status, 'waiting_human');
     assert.equal(store.getTask(taskId)?.state, 'waiting_human');
     const question = store.openQuestionForRun(runId);
-    assert.equal(question?.prompt, 'Which service owns this behavior?');
+    assert.equal(question?.prompt, expectedPrompt);
+    assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_record WHERE kind='answer'").get()?.n, 0);
+    assert.equal(store.db.prepare("SELECT count(*) AS n FROM run WHERE stage='develop'").get()?.n, 0);
     assert.equal(await manager.recover(), 0);
     assert.equal(store.openQuestionForRun(runId)?.id, question?.id);
     await coordinator.onSignal({ kind: 'human_response', taskId,
@@ -620,6 +654,8 @@ for (const durableFinished of [true, false]) test(`restarted Run recovery ${dura
     assert.equal(await manager.recover(), 1);
     assert.equal(durableCalls, 1);
     assert.deepEqual(recoveryKinds, [durableFinished ? 'finished' : 'unknown']);
+    const recovery = store.db.prepare("SELECT status FROM kernel_inbox WHERE kind = 'run_recovered'").all();
+    assert.deepEqual(recovery.map(row => row.status), ['done']);
     assert.equal(store.getRun(runId)?.status, durableFinished ? 'succeeded' : 'paused');
     assert.equal(store.getRun(runId)?.resultRef, durableFinished ? '/trusted/result.json' : undefined);
     assert.equal(store.getTask(queued.taskId)?.state, durableFinished ? 'investigating' : 'waiting_human');
@@ -649,9 +685,9 @@ test('recovery signal rejects a different Task or Session without changing the R
     const runId = String(store.db.prepare('SELECT id FROM run').get()?.id);
     const queued = store.getRun(runId)!;
     store.replaceRun({ ...queued, status: 'running', sessionId: 'expected-session' }, 'queued');
-    await assert.rejects(coordinator.onSignal({ kind: 'recovery', taskId: 'different-task', runId,
+    await assert.rejects(submitWorkerReport(store, coordinator, { kind: 'recovery', taskId: 'different-task', runId,
       observation: { kind: 'finished', sessionId: 'expected-session', exitCode: 0, resultRef: 'result' } }));
-    await assert.rejects(coordinator.onSignal({ kind: 'recovery', taskId: queued.taskId, runId,
+    await assert.rejects(submitWorkerReport(store, coordinator, { kind: 'recovery', taskId: queued.taskId, runId,
       observation: { kind: 'finished', sessionId: 'different-session', exitCode: 0, resultRef: 'result' } }));
     assert.equal(store.getRun(runId)?.status, 'running');
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_record WHERE run_id=? AND kind='agent_report'").get(runId)?.n, 0);
@@ -669,9 +705,9 @@ for (const scenario of ['confirmed', 'start-fails', 'unknown-end'] as const) tes
     const runId = String(store.db.prepare('SELECT id FROM run').get()?.id);
     const queued = store.getRun(runId)!;
     store.replaceRun({ ...queued, status: 'running', sessionId: 'old-session' }, 'queued');
-    await coordinator.onSignal({ kind: 'agent_event', taskId,
+    await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId,
       event: { kind: 'question', runId, questionId: 'question-1', prompt: 'Which behavior?' } });
-    coordinator.onQuestionProcessEnded(runId, 'old-session');
+    coordinator.onQuestionProcessEnded(store.getRun(runId)!, 'old-session');
     await coordinator.onSignal({ kind: 'human_response', taskId, response: { kind: 'answer', value: { questionId: 'question-1', content: 'Use the documented behavior',
       idempotencyKey: 'answer-1', actor: { kind: 'human', id: 'owner' } } } });
     const manager = createWorkerManager({ store, coordinator, enabledAgents: ['qoder'],
@@ -839,7 +875,7 @@ test('trusted image reader stages an image inside the Run clone before Qoder sta
   } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-for (const limit of ['count', 'bytes'] as const) test(`image ${limit} limit stops a Run before Qoder starts`, async () => {
+for (const limit of ['count', 'bytes', 'missing-reader'] as const) test(`image ${limit} preflight stops a Run before Qoder starts`, async () => {
   const root = mkdtempSync(join(tmpdir(), 'agent-image-limit-'));
   const clone = join(root, 'clone');
   mkdirSync(join(clone, '.git'), { recursive: true });
@@ -865,14 +901,20 @@ for (const limit of ['count', 'bytes'] as const) test(`image ${limit} limit stop
       skills: { async load(ref) { return { ref, content: 'Investigate safely' }; } },
       boundary: { async attest(value) { return { verified: true, runId: value.runId, repoKey: value.repoKey,
         workspacePath: value.workspacePath, mode: 'read', adapterVersion: 'test', configDigest: 'test' }; } },
-      attachmentReaders: { [sourceId]: { async open() { reads++;
+      attachmentReaders: limit === 'missing-reader' ? {} : { [sourceId]: { async open() { reads++;
         return new ReadableStream({ start(controller) { controller.enqueue(bytes); controller.close(); } });
       } } },
       skillRepoPath: 'agent-platform', skillCommitSha: 'a'.repeat(40), maxRunMs: 60_000,
       limits: { maxConcurrentRuns: 2, perRepoConcurrentRuns: 2, perAgentConcurrentRuns: 2, reservedHumanResume: 1 } });
     assert.equal(await manager.tick(), true);
     assert.equal(starts, 0);
-    assert.equal(reads, limit === 'count' ? 0 : 3);
+    assert.equal(reads, limit === 'bytes' ? 3 : 0);
+    if (limit === 'missing-reader') {
+      const run = store.latestTaskRun(String(store.db.prepare('SELECT id FROM task').get()?.id))!;
+      assert.equal(run.status, 'paused');
+      const report = store.db.prepare("SELECT payload_json FROM task_record WHERE run_id=? AND kind='agent_report'").get(run.id);
+      assert.match(String(report?.payload_json), /Attachment reader is unavailable/);
+    }
     assert.equal(store.db.prepare("SELECT status FROM task_record WHERE event_id=? AND kind='event_link'").get(incoming.eventId)?.status, 'pending');
     assert.equal(existsSync(join(clone, '.git', 'agent-input')), false);
   } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
@@ -940,7 +982,7 @@ test('followups held while a runner cannot accept input create one successor Run
       store.accept({ ...event, externalId, revision: externalId });
       coordinator.processPending();
     }
-    await coordinator.onSignal({ kind: 'agent_event', taskId,
+    await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId,
       event: { kind: 'result', runId: active.id, status: 'succeeded', exitCode: 0, resultRef: 'report' } });
     assert.equal(store.getTask(taskId)?.state, 'investigating');
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM run WHERE status='queued'").get()?.n, 1);
@@ -982,7 +1024,7 @@ test('develop waits for a low-risk policy result before workspace or CLI startup
         perAgentConcurrentRuns: 2, reservedHumanResume: 1 } });
     assert.equal(await manager.tick(), true);
     assert.equal(prepared, false);
-    assert.equal(store.getTask(taskId)?.state, 'waiting_human');
+    assert.equal(store.getTask(taskId)?.state, 'blocked');
   } finally { store.close(); }
 });
 
@@ -1047,7 +1089,7 @@ test('Source continuation reopens the same completed Task once per observed stat
     store.registerSource(sourceId, 'fixture', 'fixture', true);
     const loop = createEventLoop(store, { [sourceId]: 'agent-platform' }, 'p1', 'fixture-rule', 'qoder');
     const snapshot = (phase: string, body = event.body, gmtModified = '2026-11-25T10:00:00Z', project = 42) =>
-      ({ ...event, objectKey: event.externalId, revision: `${phase}:${body}`, body,
+      ({ ...event, objectKey: event.externalId, threadKey: 'defect-discussion', revision: `${phase}:${body}`, body,
         metaData: { association: { scope: String(project), phase, continueTask: phase !== 'initial' }, snapshotTime: gmtModified } });
     store.accept(snapshot('initial'));
     assert.equal(loop.processOne(), true);
@@ -1074,7 +1116,7 @@ test('Source continuation reopens the same completed Task once per observed stat
     assert.equal(store.db.prepare("SELECT event_id FROM task_record WHERE task_id=? AND kind='event_link' AND event_id=?")
       .get(taskId, open.eventId)?.event_id, open.eventId);
     assert.equal(store.db.prepare('SELECT count(*) AS n FROM task').get()?.n, 1);
-    assert.deepEqual(store.accept(snapshot('open', '复测失败', '2026-11-25T10:05:00Z')),
+    assert.deepEqual(store.accept(snapshot('open', '复测失败')),
       { eventId: open.eventId, duplicate: true });
     finish();
     store.accept(snapshot('open', '复测失败，补充说明'));
@@ -1088,6 +1130,39 @@ test('Source continuation reopens the same completed Task once per observed stat
     const other = store.accept(snapshot('open', '其他项目', '2026-11-25T10:06:00Z', 43));
     assert.equal(loop.processOne(), true);
     assert.equal(store.get(other.eventId)?.status, 'needs_human');
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM task').get()?.n, 1);
+  } finally { store.close(); }
+});
+
+test('kernel supplies investigation approval content and invalid route approvals roll back atomically', () => {
+  const store = new SqliteStore(':memory:', { [sourceId]: [] });
+  try {
+    store.registerSource(sourceId, 'fixture', 'fixture', true);
+    const { eventId } = store.accept(event);
+    const at = new Date().toISOString();
+    const claimed = store.claimEvent(at, new Date(Date.now() + 60_000).toISOString())!;
+    const decision = { kind: 'new_task' as const, repoKey: 'agent-platform', contextTaskIds: [],
+      mandate: investigationMandate(eventId, 'agent-platform', event.title, 'p1', 'test-rule') };
+    const plan = planRoute(claimed, decision, undefined, false, 'qoder', at, true);
+    assert.ok(plan.investigationApproval);
+    assert.equal(plan.run, undefined);
+    for (const patch of [{ taskId: 'other-task' }, { eventId: 'other-event' }, { iteration: 2 }, { policyVersion: 'stale' }]) {
+      assert.throws(() => store.commitRoute(eventId, { ...plan,
+        investigationApproval: { ...plan.investigationApproval!, ...patch } }, at));
+      assert.equal(store.getTask(plan.taskId!), undefined);
+      assert.equal(store.get(eventId)?.status, 'routing');
+      assert.equal(store.db.prepare('SELECT count(*) AS n FROM task_record').get()?.n, 0);
+    }
+    assert.throws(() => store.commitRoute(eventId, { ...plan,
+      investigationApproval: { ...plan.investigationApproval!, kind: 'scope_change' } as unknown as typeof plan.investigationApproval }, at),
+    /does not belong/);
+    const request = { ...plan.investigationApproval!, reason: 'Kernel supplied reason' };
+    store.commitRoute(eventId, { ...plan, investigationApproval: request }, at);
+    const saved = store.getRecord(request.id);
+    assert.equal(saved?.kind, 'approval_request');
+    if (saved?.kind === 'approval_request') assert.deepEqual(saved.request, request);
+    assert.equal(store.getTask(plan.taskId!)?.state, 'waiting_human');
+    assert.throws(() => store.commitRoute(eventId, plan, at), /not claimed/);
     assert.equal(store.db.prepare('SELECT count(*) AS n FROM task').get()?.n, 1);
   } finally { store.close(); }
 });
