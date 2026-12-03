@@ -71,7 +71,8 @@ export function SettingsPage() {
                 placeholder={item.configured ? '已配置，输入新值可替换' : `输入 ${section.title}`}
                 onChange={event => setTokens(current => ({ ...current, [id]: event.target.value }))} />
             </label>
-            <Button type="submit" size="small" variant="primary" disabled={Boolean(busy)}>
+            <Button type="submit" size="small" variant="ghost"
+              className="text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary" disabled={Boolean(busy)}>
               {busy === id ? '保存中…' : '保存'}</Button>
           </form>;
         })}
@@ -102,7 +103,8 @@ export function SettingsPage() {
                 placeholder={settings.devopsCredentials.configured ? '已配置，输入新值可替换' : '输入 Cookie'}
                 onChange={event => setCookie(event.target.value)} />
             </label>
-            <Button type="submit" size="small" variant="primary" disabled={Boolean(busy)}>
+            <Button type="submit" size="small" variant="ghost"
+              className="text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary" disabled={Boolean(busy)}>
               {busy === 'devopsCredentials' ? '保存中…' : '保存'}</Button>
           </form>
         </>}

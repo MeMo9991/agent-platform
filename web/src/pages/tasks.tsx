@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
-import { RiDeleteBinLine, RiFileList2Line } from '@remixicon/react';
+import { RiCloseLine, RiDeleteBinLine, RiFileList2Line } from '@remixicon/react';
+import { getLocalTimeZone } from '@internationalized/date';
 import { api } from '../app/api';
 import { Badge, Button, Card } from '../components/ui';
 import { Input } from '@/components/base/input/input';
 import { Select, SelectItem } from '@/components/base/select/select';
+import { DateRangePicker, type DateRangeValue } from '@/components/base/date-picker/date-range-picker';
 import { Table, TableHeader, TableColumn, TableBody, TableRow, TableCell } from '@/components/base/table/table';
 import { ScrollFade, useScrollFade } from '@/components/foundations/scroll-fade/scroll-fade';
 import type { Task } from '../shared/types';
@@ -12,8 +14,7 @@ export function TasksPage({ repoKeys, canDelete }: { repoKeys: string[]; canDele
   const [state, setState] = useState('');
   const [repoKey, setRepoKey] = useState('');
   const [sourceId, setSourceId] = useState('');
-  const [from, setFrom] = useState('');
-  const [to, setTo] = useState('');
+  const [dateRange, setDateRange] = useState<DateRangeValue | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [offset, setOffset] = useState(0);
   const [data, setData] = useState<{ items: Task[]; total: number }>();
@@ -33,14 +34,16 @@ export function TasksPage({ repoKeys, canDelete }: { repoKeys: string[]; canDele
   }
   useEffect(() => { let live = true;
     const query = new URLSearchParams({ limit: '25', offset: String(offset), state, repoKey, sourceId,
-      ...(from ? { from: new Date(`${from}T00:00:00`).toISOString() } : {}),
-      ...(to ? { to: new Date(`${to}T23:59:59.999`).toISOString() } : {}) });
+      ...(dateRange ? {
+        from: dateRange.start.toDate(getLocalTimeZone()).toISOString(),
+        to: new Date(dateRange.end.add({ days: 1 }).toDate(getLocalTimeZone()).getTime() - 1).toISOString(),
+      } : {}) });
     const load = () => api<{ items: Task[]; total: number }>(`/api/tasks?${query}`)
       .then(result => { if (live) { setData(result); setError(''); } })
       .catch(cause => { if (live) setError(String(cause)); });
     void load(); const timer = setInterval(load, 5000);
     return () => { live = false; clearInterval(timer); };
-  }, [state, repoKey, sourceId, from, to, offset]);
+  }, [state, repoKey, sourceId, dateRange, offset]);
   return <div className="stack"><header className="page-heading"><div><span className="eyebrow">工作台 / 任务记录</span>
     <h1>任务列表</h1><p className="muted">按状态、仓库和来源找到任务，打开详情查看事实与证据。</p></div>
     <div className="task-list-meta"><span className="count-pill">{data?.total ?? '—'} 条任务</span>
@@ -55,11 +58,14 @@ export function TasksPage({ repoKeys, canDelete }: { repoKeys: string[]; canDele
           <SelectItem key={value} id={value}>{value}</SelectItem>)}</Select>
       <Select size="sm" aria-label="仓库" selectedKey={repoKey || 'all'} onSelectionChange={key => { setRepoKey(key === 'all' ? '' : String(key ?? '')); setOffset(0); }}>
         <SelectItem id="all">全部仓库</SelectItem>{repoKeys.map(value => <SelectItem key={value} id={value}>{value}</SelectItem>)}</Select>
-      <Input size="small" aria-label="来源 ID" value={sourceId} onChange={value => { setSourceId(value); setOffset(0); }} placeholder="来源 ID" />
-      <Input size="small" type="date" aria-label="开始日期" leadingAddon={<span className="text-caption-1-medium text-text-tertiary">从</span>}
-        value={from} onChange={value => { setFrom(value); setOffset(0); }} />
-      <Input size="small" type="date" aria-label="结束日期" leadingAddon={<span className="text-caption-1-medium text-text-tertiary">到</span>}
-        value={to} onChange={value => { setTo(value); setOffset(0); }} />
+      <Input size="small" aria-label="来源 ID" value={sourceId} onChange={value => { setSourceId(value); setOffset(0); }} placeholder="来源 ID"
+        fieldClassName="border border-border-button-default bg-background-primary-default py-1 shadow-xs hover:bg-background-primary-hover hover:border-border-button-hover" />
+      <div className="task-date-filter">
+        <DateRangePicker aria-label="任务日期范围" placeholder="选择日期范围" className="h-8 py-1"
+          popoverClassName="task-date-popover" value={dateRange} onChange={value => { setDateRange(value); setOffset(0); }} />
+        {dateRange && <Button variant="ghost" size="xs" iconOnly leadingIcon={RiCloseLine} aria-label="清除日期筛选"
+          onClick={() => { setDateRange(null); setOffset(0); }} />}
+      </div>
     </div><ScrollFade progress={filterFade.progress} /></div></div>
       {data?.items.length ? <div className="task-table-scroll-wrap"><div className="task-table-scroll" onScroll={tableFade.onScroll}>
         <Table aria-label="任务列表" size="sm"><TableHeader>

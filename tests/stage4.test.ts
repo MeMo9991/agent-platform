@@ -486,7 +486,7 @@ test('task detail exposes sanitized questions, withholds other unreviewed text a
   } finally { await server?.stop(); store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('inbox separates human requests, active runs and abnormal stops', async () => {
+test('inbox separates human requests, active runs, abnormal stops and completed tasks', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'agent-platform-inbox-lanes-'));
   const store = new SqliteStore(':memory:');
   const coordinator = createKernelCoordinator(store, {}, 'p1', 'test', 'qoder', ['repo'], createTaskCandidateFinder(store));
@@ -500,6 +500,10 @@ test('inbox separates human requests, active runs and abnormal stops', async () 
       { id: 'manual-pause', state: 'paused', run: 'paused' },
       { id: 'running', state: 'investigating', run: 'running' },
       { id: 'queued', state: 'queued', run: 'queued' },
+      { id: 'closed', state: 'closed', run: 'completed' },
+      { id: 'merged', state: 'merged', run: 'succeeded' },
+      { id: 'released', state: 'released', run: 'succeeded' },
+      { id: 'cancelled', state: 'cancelled', run: 'cancelled' },
     ] as const;
     for (const entry of cases) {
       store.saveTask({ id: entry.id, title: `Title ${entry.id}`, scope: 'Investigate', repoKey: 'repo',
@@ -507,8 +511,15 @@ test('inbox separates human requests, active runs and abnormal stops', async () 
           maxAutoRisk: 'low', policyVersion: 'p1', authority: { kind: 'trusted_rule', ruleRef: 'test' } },
         state: entry.state, iteration: 1, priority: 0, createdAt: at, updatedAt: at });
       store.saveRun({ id: `run-${entry.id}`, taskId: entry.id, iteration: 1, stage: 'investigate',
-        status: entry.run, priority: 0, attempt: 0, createdAt: at });
+        status: entry.run, priority: 0, attempt: 0, createdAt: at, model: 'Auto',
+        usage: entry.id === 'running' || entry.id === 'closed' ? { kind: 'actual', inputTokens: 100, outputTokens: 50 }
+          : entry.id === 'merged' ? { kind: 'actual', inputTokens: 0, outputTokens: 0 } : { kind: 'unknown' } });
     }
+    store.saveRun({ id: 'earlier-run', taskId: 'running', iteration: 1, stage: 'investigate',
+      status: 'succeeded', priority: 0, attempt: 0, createdAt: at, model: 'Other',
+      usage: { kind: 'actual', inputTokens: 10, outputTokens: 15 } });
+    store.saveRun({ id: 'unknown-run', taskId: 'closed', iteration: 1, stage: 'investigate',
+      status: 'completed', priority: 0, attempt: 0, createdAt: at });
     store.saveRecord({ id: 'request-question', taskId: 'question', runId: 'run-question', kind: 'question',
       status: 'open', prompt: 'token: question-secret', at });
     store.saveRecord({ id: 'request-approval', taskId: 'approval', kind: 'approval_request',
@@ -523,10 +534,18 @@ test('inbox separates human requests, active runs and abnormal stops', async () 
     const inbox = await response.json();
     assert.deepEqual(inbox.requests.map((row: { taskTitle: string }) => row.taskTitle).sort(),
       ['Title approval', 'Title question']);
+    assert.deepEqual(inbox.requests.map((row: { repoKey: string }) => row.repoKey), ['repo', 'repo']);
     assert.doesNotMatch(JSON.stringify(inbox), /question-secret/);
     assert.deepEqual(inbox.tasks.map((row: { id: string }) => row.id), ['abnormal']);
     assert.deepEqual(inbox.running.map((row: { taskId: string }) => row.taskId), ['running']);
     assert.deepEqual(inbox.queued.map((row: { taskId: string }) => row.taskId), ['queued']);
+    assert.deepEqual(inbox.completed.map((row: { id: string }) => row.id), ['closed', 'merged', 'released']);
+    assert.equal(inbox.taskTokens.running, 175);
+    assert.equal(inbox.taskTokens.merged, 0);
+    assert.equal(inbox.taskTokens.abnormal, null);
+    assert.equal(inbox.taskTokens.closed, null);
+    assert.equal(inbox.taskModels.running, 'Auto/Other');
+    assert.equal(inbox.taskModels.abnormal, 'Auto');
   } finally { await server?.stop(); store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 

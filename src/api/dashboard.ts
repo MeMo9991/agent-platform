@@ -292,11 +292,13 @@ export async function handleDashboard(request: IncomingMessage, response: Server
       const { limit, offset } = page(url);
       const events = store.db.prepare("SELECT id FROM source_event WHERE status='needs_human' ORDER BY received_at,id LIMIT ? OFFSET ?")
         .all(limit, offset).map(row => safeEvent(store, String(row.id), options.sourceRepoKeys));
-      const requests = store.db.prepare(`SELECT r.payload_json, t.title AS taskTitle FROM task_record r
+      const requests = store.db.prepare(`SELECT r.payload_json, r.task_id AS taskId, t.title AS taskTitle, t.repo_key AS repoKey FROM task_record r
         JOIN task t ON t.id=r.task_id WHERE r.kind IN ('question','approval_request') AND r.status='open'
         ORDER BY r.at,r.id LIMIT ? OFFSET ?`).all(limit, offset).map(row => ({
           ...safeRecord(JSON.parse(String(row.payload_json)), options.evidenceRoot ?? '', store),
           taskTitle: row.taskTitle,
+          repoKey: row.repoKey,
+          taskId: String(row.taskId),
         }));
       const tasks = store.db.prepare(`SELECT t.id FROM task t WHERE
         (t.state IN ('failed','blocked') OR (t.state IN ('paused','waiting_human') AND EXISTS (
@@ -319,11 +321,28 @@ export async function handleDashboard(request: IncomingMessage, response: Server
       const activeRuns = store.db.prepare(`SELECT r.id, r.task_id AS taskId, r.stage, t.title, t.repo_key AS repoKey
         FROM run r JOIN task t ON t.id=r.task_id AND t.iteration=r.iteration WHERE r.status=?
         ORDER BY r.priority DESC,r.created_at,r.id LIMIT ? OFFSET ?`);
+      const completed = store.db.prepare(`SELECT id FROM task WHERE state IN ('closed','merged','released')
+        ORDER BY updated_at DESC,id LIMIT ? OFFSET ?`)
+        .all(limit, offset).map(row => safeTask(store, String(row.id)));
       const notices = (options.agentLinks ?? []).filter(agent => !agent.linked).map(agent => ({
         id: `agent-link:${agent.kind}`, kind: 'agent', title: `智能体 ${agent.kind} 未连接`,
         detail: agent.detail, checkedAt: agent.checkedAt }));
-      send(response, 200, { events, requests, tasks, notices,
-        running: activeRuns.all('running', limit, offset), queued: activeRuns.all('queued', limit, offset) }); return true;
+      const running = activeRuns.all('running', limit, offset);
+      const queued = activeRuns.all('queued', limit, offset);
+      const taskIds = new Set([...events.map(event => event?.taskId), ...requests.map(request => String(request.taskId)),
+        ...tasks.map(task => task?.id), ...completed.map(task => task?.id), ...running.map(run => String(run.taskId))]
+        .filter((id): id is string => !!id));
+      const usage = store.db.prepare(`SELECT replace(group_concat(DISTINCT model), ',', '/') AS model,
+        CASE WHEN COUNT(*) = COUNT(CASE WHEN json_extract(usage,'$.kind')='actual' THEN 1 END)
+        THEN SUM(json_extract(usage,'$.inputTokens') + json_extract(usage,'$.outputTokens')) END AS tokens
+        FROM run WHERE task_id=?`);
+      const taskUsage = [...taskIds].map(id => {
+        const row = usage.get(id);
+        return { id, tokens: row?.tokens, model: row?.model };
+      });
+      const taskTokens = Object.fromEntries(taskUsage.map(row => [row.id, row.tokens ?? null]));
+      const taskModels = Object.fromEntries(taskUsage.map(row => [row.id, row.model ?? null]));
+      send(response, 200, { events, requests, tasks, notices, completed, running, queued, taskTokens, taskModels }); return true;
     }
     if (request.method === 'GET' && path === '/api/tasks') {
       const { limit, offset } = page(url);

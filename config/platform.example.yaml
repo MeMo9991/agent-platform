@@ -2,7 +2,7 @@
 # 本机运行配置，仅填写必要设置。修改后重启服务生效。
 platform:
   projectGroups:
-    - projectKey: devops-project-cloudbom
+    - projectKey: cloudbom
       provider: gitlab
       hostUrl: https://devops-gitlab.faw.cn
       targetBranch: dev
@@ -31,6 +31,8 @@ platform:
   agents:
     - kind: qoder
       enabled: true
+      # auto 使用智能路由；指定模型名以 qoderclicn --list-models 输出为准。
+      model: auto
 
   review:
     mode: enforce

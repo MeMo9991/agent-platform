@@ -514,9 +514,9 @@ export function TaskDetailPage({ id, actorId, roles, writableRepoKeys, manualClo
           <Tab id="execution">执行</Tab>
           <Tab id="timeline">时间线</Tab>
         </TabList></div>
-        <TabPanel id="overview" shouldForceMount className="stack task-tab-panel">
-      <Card className="task-summary"><div className="card-heading"><div><span className="eyebrow">任务边界</span><h2>当前范围与授权</h2></div></div>
-        <div className="detail-grid"><div><small>任务范围</small><p>{detail.task.scope}</p></div><div><small>目标</small><p>{detail.task.mandate.goal}</p></div></div>
+        <TabPanel id="overview" shouldForceMount className="stack task-tab-panel task-overview-panel">
+      <Card className="task-summary"><h2>当前范围与授权</h2>
+        <p className="source-text">{detail.task.scope}</p>
         <div className="detail-foot">许可动作：{detail.task.mandate.allowedActions.join('、')} <span>策略：{detail.task.mandate.policyVersion}</span></div></Card>
       <Card><h2>来源</h2>{detail.events.length ? detail.events.map(event => <div key={event.id}>
         <p><a href={`#/events/${encodeURIComponent(event.id)}`}>{event.title}</a> <Badge>{event.status}</Badge></p>
@@ -535,7 +535,8 @@ export function TaskDetailPage({ id, actorId, roles, writableRepoKeys, manualClo
           <div className="task-run-heading"><strong>{item.request?.kind === 'functional_review'
             ? '功能验证异常：是否进入 review'
             : item.request?.kind === 'investigation' ? '开始调查审批' : item.request?.kind ?? '审批请求'}</strong>
-            <Badge>{item.status === 'approved' ? '已批准' : item.status === 'rejected' ? '已驳回' : '已失效'}</Badge></div>
+            <Chip color={item.status === 'approved' ? 'lime' : item.status === 'rejected' ? 'rose' : 'yellow'} variant="caption">
+              {item.status === 'approved' ? '已批准' : item.status === 'rejected' ? '已驳回' : '已失效'}</Chip></div>
           {item.request?.reason && <p className="task-review-summary">{item.request.reason}</p>}
           {item.request?.sourceSha && <p className="muted">固定 SHA：<code>{item.request.sourceSha}</code></p>}
         </div>)}</Card>}
