@@ -10,11 +10,11 @@ platform:
       credentialsRef: env:AGENT_PLATFORM_BOMMGMT_GITLAB_TOKEN
       repositories:
         - repoKey: prdmgmt
-          projectRef: de-0102_cloudbom/de-0102_msa_001_prdmgmt
-          localPath: /Users/Work/de-0102_msa_001_prdmgmt
+          projectRef: prdmgmt
+          localPath: /Users/Work/prdmgmt
         - repoKey: bommgmt
-          projectRef: de-0102_cloudbom/de-0102_msa_003_bommgmt
-          localPath: /Users/Work/de-0102_msa_003_bommgmt
+          projectRef: cloudbom/bommgmt
+          localPath: /Users/Work/bommgmt
       # 项目组根目录
       searchRoot: /Users/Work
       # 项目组默认仓库
@@ -61,5 +61,5 @@ schedules:
     runOnStart: true
     projectKey: devops-project-cloudbom
     kind: devops-defect-poll
-    businessProjectId: 4655971863
+    businessProjectId:
     pageSize: 10
