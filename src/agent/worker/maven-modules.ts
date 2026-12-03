@@ -55,16 +55,3 @@ export async function changedMavenModules(repo: string, baseSha: string, commitS
   }
   return [...selected].sort();
 }
-
-export async function changedMavenTests(repo: string, baseSha: string, commitSha: string): Promise<string[]> {
-  if (!/^[a-f0-9]{40}$/.test(baseSha) || !/^[a-f0-9]{40}$/.test(commitSha))
-    throw new Error('Changed-test selection needs pinned commits');
-  const changed = (await exec('git', ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=ACM',
-    baseSha, commitSha], { cwd: repo, maxBuffer: 10 * 1024 * 1024 })).stdout.split('\0').filter(Boolean);
-  return [...new Set(changed.flatMap(file => {
-    if (file.startsWith('/') || file.split('/').some(part => !part || part === '.' || part === '..'))
-      throw new Error('Git diff contains an unsafe path');
-    const match = /(?:^|\/)src\/test\/java\/(?:[A-Za-z0-9_]+\/)*([A-Za-z_$][A-Za-z0-9_$]*(?:Test|Tests))\.java$/.exec(file);
-    return match ? [match[1]!] : [];
-  }))].sort();
-}

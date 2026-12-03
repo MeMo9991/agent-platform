@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { GroupManifest, Run, WorkspaceManager } from './model.js';
-import { changedMavenModules, changedMavenTests } from './maven-modules.js';
+import { changedMavenModules } from './maven-modules.js';
 
 export type GroupWorkspaceConfig = { projectKey: string; searchRoot: string; buildFile: string;
   moduleSelection?: 'changed-maven';
@@ -96,8 +96,6 @@ export function createGitWorkspaceManager(repositories: Readonly<Record<string, 
       throw new Error('Group build file changed during snapshot');
     const changedModules = group.moduleSelection === 'changed-maven'
       ? await changedMavenModules(source, baseRefForRun?.(run) ?? '', run.commitSha!) : undefined;
-    const changedTests = changedModules
-      ? await changedMavenTests(source, baseRefForRun?.(run) ?? '', run.commitSha!) : undefined;
     const evidenceDir = resolve(runtimeRoot, 'evidence');
     await mkdir(evidenceDir, { recursive: true, mode: 0o700 });
     const buildFileRef = resolve(evidenceDir, `${randomUUID()}.pom`);
@@ -107,7 +105,7 @@ export function createGitWorkspaceManager(repositories: Readonly<Record<string, 
       ...(changedModules ? { changedModules: changedModules.map(module => {
         const directory = inputs.find(item => item.repoKey === repoForRun(run))!.directory;
         return module === '.' ? directory : `${directory}/${module}`;
-      }), changedTests } : {}) } };
+      }) } : {}) } };
   }
   async function sanitizeCopiedClone(path: string, remote: string, baseSha: string): Promise<void> {
     const gitDir = resolve(path, '.git');
@@ -276,9 +274,6 @@ export function createGitWorkspaceManager(repositories: Readonly<Record<string, 
         .map(module => module === '.' ? owner.directory : `${owner.directory}/${module}`);
       if (modules.join('\0') !== manifest.changedModules.join('\0'))
         throw new Error('Changed Maven module selection no longer matches pinned commits');
-      const tests = await changedMavenTests(clonePath(run), baseRefForRun?.(run) ?? '', run.commitSha!);
-      if (tests.join('\0') !== manifest.changedTests?.join('\0'))
-        throw new Error('Changed Maven test selection no longer matches pinned commits');
     }
     const buildPath = resolve(path, manifest.buildFile);
     const evidenceDir = await realpath(resolve(runtimeRoot, 'evidence'));

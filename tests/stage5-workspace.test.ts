@@ -256,7 +256,7 @@ test('delivery rejects hidden baseline commits and accepts an independently adva
     git('add', '.'); git('commit', '-qm', 'fix');
     const contaminatedSource = git('rev-parse', 'HEAD');
     const repo = { repoKey: 'repo', provider: 'github', hostUrl: 'https://example.test', projectRef: 'team/repo',
-      targetBranch: 'dev', credentialsRef: 'fixture', requiredChecks: [], localChecks: [] };
+      targetBranch: 'dev', credentialsRef: 'fixture', localChecks: [] };
     let fetchedTarget = target;
     const delivery = { ...gitDelivery, async fetchTarget() { return fetchedTarget; } };
     await assert.rejects(delivery.verifyTargetDiff(repo, root, contaminatedBase, contaminatedSource, target),

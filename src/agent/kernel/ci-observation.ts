@@ -4,16 +4,16 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { id } from '../../shared/model.js';
 import { changeSnapshot } from '../../repository-ci/model.js';
-import { checksReady } from '../../repository-ci/gate.js';
+import { changeReady } from '../../repository-ci/gate.js';
 import type { TaskRecord } from '../task/model.js';
 import type { DeliveryInputStore } from './delivery-input.js';
 import { applyTaskLifecycle, type TaskLifecycleStore } from './task-lifecycle.js';
 import { defineInput, type InputInboxStore } from './input-inbox.js';
 
 const ciObservationKind = 'ci_observed';
-const ciObservation = z.strictObject({
+const ciObservation = z.object({
   taskId: id, effectId: id, iteration: z.number().int().positive(), policyVersion: id,
-  snapshot: changeSnapshot, requiredChecks: z.array(id),
+  snapshot: changeSnapshot,
 });
 const ciObservationMessage = defineMessage('fact', ciObservationKind, ciObservation);
 type CiRecord = Extract<TaskRecord, { kind: 'ci' }>;
@@ -26,22 +26,22 @@ export interface CiObservationStore extends InputInboxStore, TaskLifecycleStore,
 }
 
 export function ciObservationHandler(store: CiObservationStore) {
-  return defineInput(ciObservationMessage, ({ taskId, effectId, iteration, policyVersion, snapshot, requiredChecks }) => {
+  return defineInput(ciObservationMessage, ({ taskId, effectId, iteration, policyVersion, snapshot }) => {
     const task = store.getTask(taskId);
     if (!task || task.iteration !== iteration || task.mandate.policyVersion !== policyVersion)
-      throw new Error('Task changed while reading CI');
+      throw new Error('Task changed while reading change state');
     const effect = store.latestDeliveryEffect(taskId, 'open_pr', true);
     if (effect?.id !== effectId || !effect.request || !effect.receipt ||
         effect.request.repoKey !== task.repoKey || snapshot.change.repoKey !== task.repoKey ||
         snapshot.change.id !== effect.receipt.changeId)
-      throw new Error('CI observation does not match the current change');
+      throw new Error('Change observation does not match the current change');
     const at = new Date(snapshot.observedAt).toISOString();
     const prior = store.latestCi(taskId, snapshot.change.id);
     if (prior && Date.parse(prior.at) > Date.parse(at))
-      throw new Error('CI observation is older than the latest snapshot');
+      throw new Error('Change observation is older than the latest snapshot');
     const observation: CiStatus = {
       subjectSha: snapshot.sourceSha, targetSha: snapshot.targetSha, changeId: snapshot.change.id,
-      state: snapshot.state, gate: snapshot.gate, requiredChecks, checks: snapshot.checks,
+      state: snapshot.state, gate: snapshot.gate,
       ...(snapshot.mergedSha ? { mergedSha: snapshot.mergedSha } : {}),
       ...(snapshot.preMergeTargetSha ? { preMergeTargetSha: snapshot.preMergeTargetSha } : {}),
       mergeVerified: snapshot.state === 'merged' && snapshot.change.sourceSha === snapshot.sourceSha &&
@@ -51,7 +51,7 @@ export function ciObservationHandler(store: CiObservationStore) {
         store.latestReviewedSha(taskId) === effect.request.sourceSha && policyVersion === effect.request.policyVersion,
       ready: snapshot.sourceSha === effect.request.sourceSha && snapshot.targetSha === effect.request.targetSha &&
         store.latestReviewedSha(taskId) === effect.request.sourceSha &&
-        policyVersion === effect.request.policyVersion && checksReady(snapshot, requiredChecks),
+        policyVersion === effect.request.policyVersion && changeReady(snapshot),
     };
     if (observation.mergeVerified && task.state === 'ready_to_merge' && !store.latestDeliveryEffect(taskId, 'merge'))
       applyTaskLifecycle(store, task, { kind: 'external_merge_confirmed' },

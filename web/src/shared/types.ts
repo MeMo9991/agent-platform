@@ -32,7 +32,6 @@ export type RecordItem = { id: string; taskId: string; runId?: string; kind: str
   mergedSha?: string; preMergeTargetSha?: string; mergeVerified?: boolean;
   action?: string; dispatchStatus?: 'queued' | 'running'; receipt?: { changeId: string; merged: boolean; mergedSha?: string;
     observedSourceSha: string; observedTargetSha: string };
-  requiredChecks?: string[]; checks?: { name?: string; status: string; conclusion: string; commitSha: string }[];
   findingIndex?: number; disposition?: 'accept_risk' | 'false_positive'; file?: string; line?: number;
   severity?: string; evidence?: string; impact?: string; verificationMethod?: string; reviewer?: string };
 export type ReviewFinding = { file: string; line?: number; severity: string; evidence: string;

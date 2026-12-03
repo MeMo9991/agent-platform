@@ -89,7 +89,7 @@ export function taskStopStateReason(state: TaskState, command: StopAction): stri
 type LifecycleAction =
   | { kind: 'investigation_decided'; approved: boolean; eventId: string; agentKind: string }
   | { kind: 'approval_granted'; request: Exclude<z.infer<typeof approvalRequest>, { kind: 'investigation' }>;
-      idempotencyKey: string; agentKind: string }
+      idempotencyKey: string; agentKind: string; verificationDisabled?: boolean }
   | { kind: 'answer_saved' | 'question_terminated' | 'worker_started' | 'termination_observed'; run: Run }
   | { kind: 'worker_failed'; run: Run; disposition: 'pause' | 'missing_skill'; terminationUnconfirmed: boolean }
   | { kind: 'worker_policy_wait'; run: Run; denied?: boolean; acceptedResult?: { sourceSha: string; resultRef?: string } }
@@ -121,11 +121,11 @@ function planLifecycle(task: Task, action: LifecycleAction, { at, reason }: Cont
       if (request.kind === 'edit_policy') return { transitions: transition('developing', '开发前策略审批通过'),
         run: queueForSignal(task, 'develop', request.id, agentKind, at) };
       if (request.kind === 'continue' || request.kind === 'functional_review') {
-        const verify = request.kind === 'continue';
+        const verify = request.kind === 'continue' && !action.verificationDisabled;
         return { transitions: verify ? transition('verifying', '策略审批通过，继续验证')
-          : transition('reviewing', 'Approved review after interrupted functional verification'),
+          : transition('reviewing', request.kind === 'continue' ? '策略审批通过，已关闭验证，继续审查' : 'Approved review after interrupted functional verification'),
         run: queueRun(task, { stage: verify ? 'verify' : 'review', agentKind, commitSha: request.sourceSha,
-          requestKey: `${verify ? 'policy' : 'functional-review'}:${idempotencyKey}` }, at) };
+          requestKey: `${request.kind === 'continue' ? 'policy' : 'functional-review'}:${idempotencyKey}` }, at) };
       }
       if (request.proposedMandate.allowedActions.some(value => value === 'open_pr' || value === 'merge'))
         return { transitions: transition('ready_to_merge', 'Approved code-host scope') };

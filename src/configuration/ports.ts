@@ -11,7 +11,6 @@ export const unavailableAgent: AgentRunner = {
 };
 export const unavailableCodeHost: CodeHost = {
   repoKey: '', provider: 'github',
-  readChecks: async () => unavailable('code-host.read-checks'),
   openChange: async () => unavailable('code-host.open-change'),
   readChange: async () => unavailable('code-host.read-change'),
   merge: async () => unavailable('code-host.merge'),

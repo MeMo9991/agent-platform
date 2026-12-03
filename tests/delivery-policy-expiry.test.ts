@@ -39,10 +39,10 @@ for (const expiresBefore of ['push', 'create', 'external-approval', 'never'] as 
       store.saveRecord({ id: 'review-record', taskId: task.id, runId: 'review', kind: 'review',
         iteration: 1, subjectSha: sourceSha, verdict: 'pass', findings: [], at });
       const repo = { repoKey: 'repo', provider: 'github', hostUrl: 'https://github.com',
-        projectRef: 'team/repo', targetBranch: 'main', requiredChecks: [], credentialsRef: 'env:TOKEN', localChecks: [] };
+        projectRef: 'team/repo', targetBranch: 'main', credentialsRef: 'env:TOKEN', localChecks: [], autoPr: { enabled: true } };
       const host: CodeHost = { repoKey: repo.repoKey, provider: repo.provider,
-        async readTarget() { return targetSha; }, async readChecks() { return []; },
-        async readRequiredChecks() { return []; }, async findChangeByBranch() { return undefined; },
+        async readTarget() { return targetSha; },
+        async findChangeByBranch() { return undefined; },
         async readBranch() { if (expiresBefore === 'push') t.mock.timers.tick(1000); return undefined; },
         async openChange() { creates++; return { provider: 'github', repoKey: 'repo', id: '1', sourceSha, targetSha }; },
         async readChange(change) {

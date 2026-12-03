@@ -3,7 +3,6 @@ import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { createScheduledRuntime } from './schedules/start-schedules.js';
 import { loadConfiguration } from '../configuration/load.js';
-import { previewConfigMigration } from '../configuration/migrate.js';
 import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { createKernelCoordinator } from '../agent/kernel/coordinator.js';
@@ -32,7 +31,7 @@ import { resolveReview } from '../authorization/policy/config.js';
 import { createPolicyAuditSink } from './runtime/policy-audit.js';
 import { autoPrMandate } from '../authorization/auto-pr.js';
 import { authorizationHeaders as defaultAuthorizationHeaders } from '../infrastructure/credentials/devops-credentials.js';
-import { configuredGroupVerifier, configuredLocalVerification, stage5PreflightRepositories } from '../configuration/config.js';
+import { configuredGroupVerifier, stage5PreflightRepositories } from '../configuration/config.js';
 import type { GroupWorkspaceConfig } from '../agent/worker/workspace.js';
 import type { GroupVerifier } from '../agent/worker/verification.js';
 import { createWorkerRiskPolicy } from '../authorization/worker-risk-policy.js';
@@ -42,14 +41,7 @@ const root = process.cwd();
 const config = loadConfiguration(root);
 const { runtimeRoot, database, capabilities, authProvider } = config;
 const check = process.argv[2];
-if (check === '--migrate-preview') {
-  const result = previewConfigMigration(root, config);
-  if (result.ignored.length) console.error(`Ignored legacy fields: ${result.ignored.join(', ')}`);
-  if (result.requiredEnvironment.length)
-    console.error(`Keep credential environment variables where used: ${result.requiredEnvironment.join(', ')}`);
-  process.stdout.write(result.yaml);
-  process.exit(0);
-}
+if (check && !['--check', '--port'].includes(check)) throw new Error(`Unsupported startup option: ${check}`);
 if (check === '--check' || check === '--port') {
   const port = config.platform.interaction?.port;
   console.log(check === '--port' ? port ?? '' : JSON.stringify({
@@ -113,38 +105,36 @@ const qoderRuntime = qoderAgent
 const runners: Record<string, AgentRunner> = { qoder: createQoderRunner(qoderRuntime?.launcher ?? unavailableQoderLauncher,
   resolve(runtimeRoot, 'logs'), qoderAgent?.model) };
 const agentKind = 'qoder';
-const stage5WorkerEnabled = capabilities.stage5Worker;
 const codeHosts = createCodeHosts(platform.repositories);
-const stage5WritableRepos = new Set<string>();
-if (capabilities.stage5Writes) {
-  let checkingRepo: string | undefined;
-  try {
-    const repositories = stage5PreflightRepositories(platform);
-    for (const repo of repositories) {
-      checkingRepo = repo.repoKey;
-      const host = codeHosts[repo.repoKey];
-      if (!host?.readTarget || !host.readRequiredChecks) throw new Error('Code-host preflight is unavailable');
-      await host.readTarget(repo.targetBranch);
-      await host.readRequiredChecks(repo.targetBranch);
-    }
-    for (const repo of repositories) stage5WritableRepos.add(repo.repoKey);
-  } catch (error) {
-    console.warn(`External code-host writes disabled: startup preflight failed${checkingRepo ? ` for ${checkingRepo}` : ''}`, error);
+const writableRepos = new Set<string>();
+let checkingRepo: string | undefined;
+try {
+  const repositories = stage5PreflightRepositories(platform).filter(repo => repo.autoPr?.enabled);
+  for (const repo of repositories) {
+    checkingRepo = repo.repoKey;
+    const host = codeHosts[repo.repoKey];
+    if (!host?.readTarget) throw new Error('Code-host preflight is unavailable');
+    await host.readTarget(repo.targetBranch);
   }
+  for (const repo of repositories) writableRepos.add(repo.repoKey);
+} catch (error) {
+  console.warn(`External code-host writes disabled: startup preflight failed${checkingRepo ? ` for ${checkingRepo}` : ''}`, error);
 }
-const stage5WritesEnabled = stage5WritableRepos.size > 0;
-if (stage5WorkerEnabled && !qoderRuntime) throw new Error('Stage five Worker needs an enabled isolated Qoder runtime');
+const verificationDisabledRepos = new Set(platform.projectGroups.filter(group =>
+  typeof group.verification === 'object' && !group.verification.enabled).flatMap(group => group.repoKeys));
 const groupVerifications: Record<string, GroupWorkspaceConfig> = Object.create(null);
 const repoGroupVerifiers: Record<string, GroupVerifier> = Object.create(null);
 for (const group of platform.projectGroups) {
-  const verifier = stage5WorkerEnabled ? configuredGroupVerifier(group) : undefined;
+  if (typeof group.verification === 'object' && !group.verification.enabled) continue;
+  const verifier = configuredGroupVerifier(group);
   if (group.functionalVerificationUrl && !verifier)
     throw new Error(`Functional verification for ${group.projectKey} requires an enabled, ready group verifier`);
   if (!verifier) {
-    if (config.local && group.verification && stage5WorkerEnabled)
+    if (group.verification)
       throw new Error(`Verification for ${group.projectKey} requires accessible localPath entries and Maven buildFile if configured`);
     continue;
   }
+  if (!qoderRuntime) throw new Error(`Verification for ${group.projectKey} requires an enabled isolated Qoder runtime`);
   for (const repoKey of group.repoKeys) repoGroupVerifiers[repoKey] = verifier;
   if (verifier.buildFile) {
     const workspaceConfig = { projectKey: group.projectKey, searchRoot: group.searchRoot!,
@@ -157,7 +147,7 @@ for (const group of platform.projectGroups) {
 const groupChecks: Record<string, GroupVerifier['checks']> = Object.create(null);
 for (const [repoKey, verifier] of Object.entries(repoGroupVerifiers)) groupChecks[repoKey] = verifier.checks;
 const functionalVerificationUrls = Object.fromEntries(platform.projectGroups.filter(group =>
-  group.functionalVerificationUrl)
+  group.functionalVerificationUrl && !group.repoKeys.some(repoKey => verificationDisabledRepos.has(repoKey)))
   .flatMap(group => group.repoKeys.map(repoKey => [repoKey, group.functionalVerificationUrl!] as const)));
 const investigationApprovalSources = new Set(config.schedules.tasks.map(task => task.id));
 const coordinator = createKernelCoordinator(runtime.store, trustedRepoBySource, platform.policyRef,
@@ -166,14 +156,10 @@ const coordinator = createKernelCoordinator(runtime.store, trustedRepoBySource, 
     const repo = platform.repositories.find(item => item.repoKey === event.repoKey);
     if (!repo) return undefined;
     return autoPrMandate(event, repo, platform.policyRef);
-  }, sourceRepoKeys, reviewPolicy, repoKey =>
-    Boolean(groupChecks[repoKey] || (!platform.projectGroups.some(group => group.repoKeys.includes(repoKey)) &&
-      platform.repositories.find(repo => repo.repoKey === repoKey &&
-      configuredLocalVerification(repo, stage5WorkerEnabled)))), repoKey =>
-    Boolean(!platform.projectGroups.some(group => group.repoKeys.includes(repoKey)) &&
-      platform.repositories.find(repo => repo.repoKey === repoKey && repo.localChecks.length > 0)),
-  repoKey => stage5WritableRepos.has(repoKey), repoKey => Boolean(functionalVerificationUrls[repoKey]),
-  investigationApprovalSources);
+  }, sourceRepoKeys, reviewPolicy, repoKey => Boolean(groupChecks[repoKey]), () => false,
+  repoKey => writableRepos.has(repoKey) && Boolean(platform.repositories.find(repo =>
+    repo.repoKey === repoKey)?.autoPr?.enabled), repoKey => Boolean(functionalVerificationUrls[repoKey]),
+  investigationApprovalSources, repoKey => verificationDisabledRepos.has(repoKey));
 for (const { runId, repoKey, reason } of runtime.store.functionalReviewRecoveryCandidates()) {
   if (functionalVerificationUrls[repoKey])
     coordinator.offerFunctionalReview(runId, reason ?? 'Functional verification stopped without a valid result');
@@ -185,8 +171,6 @@ shutdown.add('inputs', () => {
 const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
 const skills = createGitSkillLoader({ 'agent-platform': root });
 // 临时关闭自定义 Skill：启动时不再预加载 skills/verify、skills/review 的 SKILL.md。
-// if (stage5WorkerEnabled) for (const stage of ['verify', 'review'] as const)
-//   await skills.load({ repoRef: 'agent-platform', path: `skills/${stage}/SKILL.md`, commitSha: head, stage });
 const workspace = createGitWorkspaceManager(Object.fromEntries(platform.repositories.filter(repo => repo.localPath)
   .map(repo => [repo.repoKey, { path: resolve(repo.localPath!),
     remote: `${repo.hostUrl}/${repo.projectRef}.git`, fetchTarget: cwd => gitDelivery.fetchTarget(repo, cwd) }])), runtimeRoot,
@@ -202,13 +186,9 @@ const delivery = createDeliveryRuntime({ store: runtime.store, kernel: coordinat
   repositories: Object.fromEntries(platform.repositories.map(repo => [repo.repoKey, { ...repo,
     sensitivePaths: [...codeHostControlPaths, ...(repo.sensitivePaths ?? [])] }])),
   hosts: codeHosts, workspace, policyVersion: platform.policyRef, git: gitDelivery,
-  writableRepos: stage5WritableRepos, reviewPolicy,
+  writableRepos: writableRepos, reviewPolicy, verificationDisabledRepos,
   reposWithCredentials: () => stage5PreflightRepositories(platform).map(repo => repo.repoKey) });
-const platformVerifyEnabled = platform.repositories.some(repo => repo.verify?.mode === 'platform') ||
-  Object.keys(groupChecks).length > 0;
-const enabledStages: readonly Run['stage'][] | undefined = stage5WorkerEnabled
-  ? ['investigate', 'develop', 'verify', 'functional_verify', 'review']
-  : platformVerifyEnabled ? ['investigate', 'develop', 'verify'] : undefined;
+const enabledStages: readonly Run['stage'][] = ['investigate', 'develop', 'verify', 'functional_verify', 'review'];
 const manager = createWorkerManager({ store: runtime.store, coordinator,
   runners,
   enabledAgents: platform.agents.filter(agent => agent.enabled).map(agent => agent.kind),
@@ -218,13 +198,13 @@ const manager = createWorkerManager({ store: runtime.store, coordinator,
   skillRepoPath: 'agent-platform', skillCommitSha: head,
   riskPolicy: createWorkerRiskPolicy(platform.repositories, platform.policyRef),
   policyVersion: platform.policyRef, reviewPolicy,
-  localChecks: Object.fromEntries(platform.repositories.map(repo => [repo.repoKey, repo.localChecks])),
+  localChecks: {},
   groupChecks,
   functionalVerificationUrls,
   groupSnapshotRepos: new Set(Object.keys(groupVerifications)),
   verifyPlans: Object.fromEntries(platform.repositories.map(repo =>
-    [repo.repoKey, repoGroupVerifiers[repo.repoKey]?.verify ?? repo.verify])),
-  cacheRoot, agentVerifyEnabled: stage5WorkerEnabled,
+    [repo.repoKey, repoGroupVerifiers[repo.repoKey]?.verify])),
+  cacheRoot, agentVerifyEnabled: false,
   attachmentReaders,
   checkLogDirectory: resolve(runtimeRoot, 'check-logs'),
   maxRunMs: platform.budget.maxRunMs, limits: platform.budget });
@@ -250,8 +230,7 @@ const api = platform.interaction ? await startLocalApi(runtime.store, coordinato
     ...platform.interaction,
     dashboard: { actorId: platform.interaction.actorId,
       repoKeys: platform.repositories.map(repo => repo.repoKey),
-      unverifiedRepoKeys: platform.repositories.filter(repo => !groupChecks[repo.repoKey] &&
-        !configuredLocalVerification(repo, stage5WorkerEnabled))
+      unverifiedRepoKeys: platform.repositories.filter(repo => !verificationDisabledRepos.has(repo.repoKey) && !groupChecks[repo.repoKey])
         .map(repo => repo.repoKey),
       projectGroups: Object.fromEntries(platform.projectGroups.map(group => [group.projectKey,
         { repoKeys: group.repoKeys, defaultRepoKey: group.defaultRepoKey }])),
@@ -271,13 +250,11 @@ const api = platform.interaction ? await startLocalApi(runtime.store, coordinato
         return receipt?.outcome ? renderWorkerReport(receipt.outcome) : raw;
       },
       requestDelivery: delivery.requestDelivery,
-      stage5WritesEnabled,
+      writableRepoKeys: [...writableRepos],
       agentLinks,
       investigationApprovalSources,
       settingsPaths: config.paths,
-      settingsSnapshot: { platform: config.platform, schedules: config.schedules, revision: config.revision,
-        capabilities: { stage5Worker: stage5WorkerEnabled, qoderWrite: Boolean(qoderRuntime && capabilities.qoderWrite),
-          stage5Writes: stage5WritesEnabled } },
+      settingsSnapshot: { platform: config.platform, revision: config.revision },
       externalDevopsAuth: Boolean(authProvider),
       manualCloneRoot: relative(root, cloneRoot),
       takeoverEvidence: { workspace, boundary: qoderRuntime?.boundary ?? { async attest() { return undefined; } },

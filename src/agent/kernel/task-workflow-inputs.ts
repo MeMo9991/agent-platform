@@ -57,7 +57,7 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
   sourceRepoKeys: Readonly<Record<string, readonly string[]>>, reviewPolicy: ResolvedReview | undefined,
   verificationConfigured: (repoKey: string) => boolean, developmentChecksRequired: (repoKey: string) => boolean,
   automaticDeliveryConfigured: (repoKey: string) => boolean, functionalVerificationConfigured: (repoKey: string) => boolean,
-  investigationApprovalSources: ReadonlySet<string>) {
+  investigationApprovalSources: ReadonlySet<string>, verificationDisabled: (repoKey: string) => boolean) {
   const actor = { kind: 'system' as const, id: 'kernel' };
   const riskRank = { low: 0, medium: 1, high: 2 } as const;
   function finishInvestigationApproval(task: Task, eventId: string, value: z.infer<typeof approvalDecision>): void {
@@ -307,6 +307,7 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
               throw new Error(`Continuation policy approval is stale: ${outcome.decision.reason}`);
           }
           applyTaskLifecycle(store, approved, { kind: 'approval_granted', request: approvedRequest,
+            verificationDisabled: verificationDisabled(approved.repoKey),
             idempotencyKey: value.idempotencyKey, agentKind }, { at: value.at, actor: value.actor });
         }
       });
@@ -339,7 +340,7 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
             event.exitCode === 0 && event.development &&
             decideAgentEvent(task, run, event, store.hasPendingInput(task.id), 0,
             verificationConfigured(task.repoKey), developmentChecksRequired(task.repoKey),
-            functionalVerificationConfigured(task.repoKey)).state !== 'blocked') {
+            functionalVerificationConfigured(task.repoKey), verificationDisabled(task.repoKey)).state !== 'blocked') {
           const context = { gate: 'develop-complete' as const, repoKey: task.repoKey, taskId: task.id, runId: run.id,
             baseSha: event.development.baseSha, commitSha: event.development.commitSha,
             authorization: { mandate: task.mandate, risk: 'low' as const },
@@ -367,11 +368,11 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
             applyTaskLifecycle(store, task, { kind: 'worker_policy_wait', run,
               acceptedResult: { sourceSha: event.development.commitSha, resultRef: event.resultRef } }, { at, reason, actor });
             saveDevelopmentEvidence(at);
-            store.saveApprovalRequest({ kind: verificationConfigured(task.repoKey) ? 'continue' : 'manual_delivery',
+            store.saveApprovalRequest({ kind: verificationConfigured(task.repoKey) || verificationDisabled(task.repoKey) ? 'continue' : 'manual_delivery',
               id: `policy-${run.id}`, taskId: task.id,
               iteration: task.iteration, sourceSha: event.development.commitSha,
               verificationSkipped: !verificationConfigured(task.repoKey),
-              policyVersion: task.mandate.policyVersion, policy: policy.approval, policyFacts: context, reason: verificationConfigured(task.repoKey)
+              policyVersion: task.mandate.policyVersion, policy: policy.approval, policyFacts: context, reason: verificationConfigured(task.repoKey) || verificationDisabled(task.repoKey)
                 ? policy.decision.reason
                 : `${policy.decision.reason}; verification is not configured, manual delivery only` });
             return;
@@ -379,7 +380,7 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
         }
         let decision = decideAgentEvent(task, run, event, store.hasPendingInput(task.id), previousReviewBlocks,
           verificationConfigured(task.repoKey), developmentChecksRequired(task.repoKey),
-          functionalVerificationConfigured(task.repoKey));
+          functionalVerificationConfigured(task.repoKey), verificationDisabled(task.repoKey));
         if (run.stage === 'functional_verify' && event.kind === 'result' &&
             event.functionalVerification?.verdict === 'fail' &&
             store.countFunctionalFailures(task.id, task.iteration) >= 2)

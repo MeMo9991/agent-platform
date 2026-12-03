@@ -7,9 +7,8 @@ import { platformConfig } from '../src/configuration/config.js';
 import { task as taskSchema, type Task } from '../src/agent/task/model.js';
 
 const repositories = platformConfig.parse({ agents: [], budget: { maxRunMs: 1000 }, policyRef: 'p1',
-  projectGroups: [{ projectKey: 'project', repositories: [{ repoKey: 'repo', provider: 'github',
-    hostUrl: 'https://github.com', projectRef: 'test/repo', targetBranch: 'main', credentialsRef: 'unconfigured',
-    autoPr: { enabled: true, allowedPrefixes: ['src/'] } }] }] }).repositories;
+  projectGroups: [{ projectKey: 'project', autoPr: { enabled: true }, repositories: [{ repoKey: 'repo', provider: 'github',
+    hostUrl: 'https://github.com', projectRef: 'test/repo', targetBranch: 'main', credentialsRef: 'unconfigured' }] }] }).repositories;
 
 test('worker risk preserves human, matching automatic and unknown authorization semantics', () => {
   const policy = createWorkerRiskPolicy(repositories, 'p1');
@@ -25,7 +24,7 @@ test('worker risk preserves human, matching automatic and unknown authorization 
   assert.equal(assess(automatic), 'high');
   assert.equal(assess(automatic, 'removed'), 'unknown');
   assert.equal(assess({ ...automatic, ruleRef: autoPrRuleRef(repositories[0]!, 'old')! }), 'unknown');
-  assert.equal(createWorkerRiskPolicy([{ ...repositories[0]!, autoPr: { enabled: false, allowedPrefixes: [] } }], 'p1')
+  assert.equal(createWorkerRiskPolicy([{ ...repositories[0]!, autoPr: { enabled: false } }], 'p1')
     .assess({ ...task, mandate: { ...task.mandate, authority: automatic } }), 'unknown');
   assert.equal(assess(task.mandate.authority), 'unknown');
 });

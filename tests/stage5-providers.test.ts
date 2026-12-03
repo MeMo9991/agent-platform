@@ -6,7 +6,7 @@ import { credential } from '../src/repository-ci/providers/http.js';
 
 test('code-host credentials reject invisible characters before making an HTTP request', () => {
   const repo = { repoKey: 'repo', provider: 'github' as const, hostUrl: 'https://github.com',
-    projectRef: 'team/repo', targetBranch: 'main', requiredChecks: ['verify'],
+    projectRef: 'team/repo', targetBranch: 'main',
     credentialsRef: 'env:AGENT_STAGE5_TEST_TOKEN', localChecks: [] };
   try {
     process.env.AGENT_STAGE5_TEST_TOKEN = 'fixture-token\r';
@@ -16,40 +16,10 @@ test('code-host credentials reject invisible characters before making an HTTP re
   } finally { delete process.env.AGENT_STAGE5_TEST_TOKEN; }
 });
 
-test('GitHub and GitLab normalize checks without mixing repository identities', async () => {
-  process.env.AGENT_STAGE5_TEST_TOKEN = 'fixture-token';
-  const sha = 'a'.repeat(40);
-  const requests: string[] = [];
-  const fetcher = (async (input: string | URL | Request) => {
-    const url = String(input);
-    requests.push(url);
-    if (url.includes('/check-runs')) return Response.json({ check_runs: [
-      { name: 'test', status: 'completed', conclusion: 'success', head_sha: sha }] });
-    if (url.includes('/status?')) return Response.json({ statuses: [] });
-    if (url.includes('/pipelines/7/jobs')) return Response.json([
-      { name: 'test', status: 'success', commit: { id: sha } }]);
-    if (url.includes('/pipelines?')) return Response.json([{ id: 7, sha, status: 'success' }]);
-    throw new Error(`Unexpected request ${url}`);
-  }) as typeof fetch;
-  try {
-    const base = { hostUrl: 'https://github.com', projectRef: 'team/one', targetBranch: 'main',
-      requiredChecks: ['test'], credentialsRef: 'env:AGENT_STAGE5_TEST_TOKEN', localChecks: [] };
-    const github = createGitHubCodeHost({ ...base, repoKey: 'one', provider: 'github' }, fetcher);
-    const gitlab = createGitLabCodeHost({ ...base, repoKey: 'two', provider: 'gitlab',
-      hostUrl: 'https://gitlab.example.test', projectRef: 'group/two' }, fetcher);
-    assert.equal((await github.readChecks(sha))[0]?.repoKey, 'one');
-    assert.equal((await gitlab.readChecks(sha))[0]?.repoKey, 'two');
-    assert.ok(requests.some(url => url.startsWith('https://api.github.com/repos/team/one/')));
-    assert.ok(requests.some(url => url.startsWith('https://gitlab.example.test/api/v4/projects/group%2Ftwo/')));
-    await assert.rejects(github.merge({ change: { provider: 'github', repoKey: 'one', id: '1',
-      sourceSha: sha, targetSha: 'b'.repeat(40) }, expectedSourceSha: sha }), /not been verified/);
-  } finally { delete process.env.AGENT_STAGE5_TEST_TOKEN; }
-});
-
 test('code host approval payloads pin the reviewed source commit', async () => {
   const sourceSha = 'a'.repeat(40);
   const targetSha = 'b'.repeat(40);
-  const base = { repoKey: 'repo', projectRef: 'team/repo', targetBranch: 'main', requiredChecks: [],
+  const base = { repoKey: 'repo', projectRef: 'team/repo', targetBranch: 'main',
     credentialsRef: 'env:AGENT_STAGE5_TEST_TOKEN', localChecks: [] };
   const requests: unknown[] = [];
   const fetcher: typeof fetch = async (_url, init) => {
@@ -69,7 +39,7 @@ test('code host approval payloads pin the reviewed source commit', async () => {
 
 test('code hosts recover only a missing task branch, not other read failures', async () => {
   process.env.AGENT_STAGE5_TEST_TOKEN = 'fixture-token';
-  const base = { repoKey: 'repo', targetBranch: 'main', requiredChecks: ['verify'],
+  const base = { repoKey: 'repo', targetBranch: 'main',
     credentialsRef: 'env:AGENT_STAGE5_TEST_TOKEN', localChecks: [] };
   try {
     const github = createGitHubCodeHost({ ...base, provider: 'github', hostUrl: 'https://github.com',
@@ -87,7 +57,7 @@ test('code hosts recover only a missing task branch, not other read failures', a
 });
 
 test('code-host recovery accepts a unique same-repository change and rejects ambiguous matches', async () => {
-  const base = { repoKey: 'repo', projectRef: 'team/repo', targetBranch: 'main', requiredChecks: [],
+  const base = { repoKey: 'repo', projectRef: 'team/repo', targetBranch: 'main',
     credentialsRef: 'env:AGENT_STAGE5_TEST_TOKEN', localChecks: [] };
   const taskBranch = 'agent-platform/task';
   const sourceSha = 'a'.repeat(40);
@@ -115,40 +85,6 @@ test('code-host recovery accepts a unique same-repository change and rejects amb
   } finally { delete process.env.AGENT_STAGE5_TEST_TOKEN; }
 });
 
-test('GitHub reads every active required check and rejects incomplete branch rules', async () => {
-  process.env.AGENT_STAGE5_TEST_TOKEN = 'fixture-token';
-  const repo = { repoKey: 'one', provider: 'github' as const, hostUrl: 'https://github.com',
-    projectRef: 'team/one', targetBranch: 'main', requiredChecks: ['local'],
-    credentialsRef: 'env:AGENT_STAGE5_TEST_TOKEN', localChecks: [] };
-  try {
-    const host = createGitHubCodeHost(repo, (async () => Response.json([
-      { type: 'pull_request' },
-      { type: 'required_status_checks', parameters: { strict_required_status_checks_policy: true,
-        required_status_checks: [{ context: 'verify' }] } },
-      { type: 'required_status_checks', parameters: { strict_required_status_checks_policy: true,
-        required_status_checks: [{ context: 'security' }] } },
-    ])) as typeof fetch);
-    assert.deepEqual(await host.readRequiredChecks?.('main'), ['verify', 'security']);
-    await assert.rejects(host.readRequiredChecks?.('other'), /Target branch differs/);
-    const broken = createGitHubCodeHost(repo, (async () => Response.json([
-      { type: 'pull_request' }, { type: 'required_status_checks', parameters: {} },
-    ])) as typeof fetch);
-    await assert.rejects(broken.readRequiredChecks?.('main'), /incomplete/);
-  } finally { delete process.env.AGENT_STAGE5_TEST_TOKEN; }
-});
-
-test('GitLab required checks come from configuration without requiring branch protection', async () => {
-  process.env.AGENT_STAGE5_TEST_TOKEN = 'fixture-token';
-  const repo = { repoKey: 'two', provider: 'gitlab' as const, hostUrl: 'https://gitlab.example.test',
-    projectRef: 'group/two', targetBranch: 'main', requiredChecks: ['verify'],
-    credentialsRef: 'env:AGENT_STAGE5_TEST_TOKEN', localChecks: [] };
-  try {
-    const fetcher = (async () => { throw new Error('No protection API call expected'); }) as typeof fetch;
-    assert.deepEqual(await createGitLabCodeHost(repo, fetcher).readRequiredChecks?.('main'), []);
-    await assert.rejects(createGitLabCodeHost(repo, fetcher).readRequiredChecks?.('other'), /Target branch differs/);
-  } finally { delete process.env.AGENT_STAGE5_TEST_TOKEN; }
-});
-
 test('merged snapshots expose the platform commit parent for target-SHA receipt checks', async () => {
   process.env.AGENT_STAGE5_TEST_TOKEN = 'fixture-token';
   const sourceSha = 'a'.repeat(40);
@@ -158,7 +94,7 @@ test('merged snapshots expose the platform commit parent for target-SHA receipt 
   let githubParents = [{ sha: approvedTarget }, { sha: sourceSha }];
   let gitlabParents = [approvedTarget, sourceSha];
   try {
-    const base = { repoKey: 'repo', targetBranch: 'main', requiredChecks: ['verify'],
+    const base = { repoKey: 'repo', targetBranch: 'main',
       credentialsRef: 'env:AGENT_STAGE5_TEST_TOKEN', localChecks: [] };
     const github = createGitHubCodeHost({ ...base, provider: 'github', hostUrl: 'https://github.com',
       projectRef: 'team/repo' }, (async (input: string | URL | Request) => {
@@ -168,8 +104,6 @@ test('merged snapshots expose the platform commit parent for target-SHA receipt 
         head: { sha: sourceSha, ref: 'agent-platform/task' }, base: { sha: currentTarget, ref: 'main' } });
       if (url.includes(`/commits/${mergedSha}`)) return Response.json({ parents: githubParents });
       if (url.includes('/branches/main')) return Response.json({ commit: { sha: currentTarget } });
-      if (url.includes('/check-runs')) return Response.json({ check_runs: [] });
-      if (url.includes('/status?')) return Response.json({ statuses: [] });
       throw new Error(`Unexpected GitHub request ${url}`);
     }) as typeof fetch);
     const githubSnapshot = await github.readChange({ provider: 'github', repoKey: 'repo',
@@ -191,7 +125,6 @@ test('merged snapshots expose the platform commit parent for target-SHA receipt 
         detailed_merge_status: 'mergeable', merge_commit_sha: mergedSha });
       if (url.includes(`/repository/commits/${mergedSha}`)) return Response.json({ parent_ids: gitlabParents });
       if (url.includes('/repository/branches/main')) return Response.json({ commit: { id: currentTarget } });
-      if (url.includes('/pipelines?')) return Response.json([]);
       throw new Error(`Unexpected GitLab request ${url}`);
     }) as typeof fetch);
     const gitlabSnapshot = await gitlab.readChange({ provider: 'gitlab', repoKey: 'repo',
@@ -201,5 +134,49 @@ test('merged snapshots expose the platform commit parent for target-SHA receipt 
     gitlabParents = [approvedTarget];
     assert.equal((await gitlab.readChange({ provider: 'gitlab', repoKey: 'repo',
       id: '42', sourceSha, targetSha: approvedTarget })).preMergeTargetSha, undefined);
+  } finally { delete process.env.AGENT_STAGE5_TEST_TOKEN; }
+});
+
+test('change reads ignore remote CI and branch rules while retaining conflicts and target identity', async () => {
+  process.env.AGENT_STAGE5_TEST_TOKEN = 'fixture-token';
+  const sourceSha = 'a'.repeat(40);
+  const targetSha = 'b'.repeat(40);
+  let githubMergeable: boolean | null = true;
+  let gitlabStatus = 'ci_must_pass';
+  let gitlabConflicts = false;
+  let targetBranch = 'main';
+  const fetcher: typeof fetch = async input => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith('/pulls/42')) return Response.json({ number: 42, state: 'open', merged: false,
+      mergeable: githubMergeable, mergeable_state: 'blocked',
+      head: { sha: sourceSha, ref: 'agent-platform/task' }, base: { sha: targetSha, ref: targetBranch } });
+    if (path.endsWith('/merge_requests/42')) return Response.json({ iid: 42, state: 'opened', sha: sourceSha,
+      source_branch: 'agent-platform/task', target_branch: targetBranch,
+      detailed_merge_status: gitlabStatus, has_conflicts: gitlabConflicts });
+    if (path.endsWith('/branches/main')) return Response.json({ commit: { sha: targetSha, id: targetSha } });
+    throw new Error(`Unexpected remote CI or branch-rule request: ${path}`);
+  };
+  try {
+    const base = { repoKey: 'repo', targetBranch: 'main', projectRef: 'team/repo',
+      credentialsRef: 'env:AGENT_STAGE5_TEST_TOKEN', localChecks: [] };
+    const github = createGitHubCodeHost({ ...base, provider: 'github', hostUrl: 'https://github.com' }, fetcher);
+    const gitlab = createGitLabCodeHost({ ...base, provider: 'gitlab', hostUrl: 'https://gitlab.example.test' }, fetcher);
+    const snapshot = (host: typeof github) => host.readChange({ provider: host.provider,
+      repoKey: 'repo', id: '42', sourceSha, targetSha });
+    assert.equal((await snapshot(github)).gate, 'ready');
+    assert.equal((await snapshot(gitlab)).gate, 'ready');
+    gitlabStatus = 'ci_still_running';
+    assert.equal((await snapshot(gitlab)).gate, 'ready');
+    githubMergeable = false;
+    gitlabConflicts = true;
+    assert.equal((await snapshot(github)).gate, 'blocked');
+    assert.equal((await snapshot(gitlab)).gate, 'blocked');
+    githubMergeable = null;
+    gitlabConflicts = false;
+    gitlabStatus = 'checking';
+    assert.equal((await snapshot(github)).gate, 'unknown');
+    assert.equal((await snapshot(gitlab)).gate, 'unknown');
+    targetBranch = 'other';
+    for (const host of [github, gitlab]) await assert.rejects(snapshot(host), /target changed/);
   } finally { delete process.env.AGENT_STAGE5_TEST_TOKEN; }
 });

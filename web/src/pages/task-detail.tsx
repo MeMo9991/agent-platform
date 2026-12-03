@@ -375,9 +375,9 @@ function Commands({ detail, actorId, onDone }: { detail: Detail; actorId: string
   </div>;
 }
 
-export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manualCloneRoot = '.runtime/clones',
+export function TaskDetailPage({ id, actorId, roles, writableRepoKeys, manualCloneRoot = '.runtime/clones',
   initialTab = 'overview' }: {
-  id: string; actorId: string; roles: string[]; stage5WritesEnabled: boolean; manualCloneRoot?: string;
+  id: string; actorId: string; roles: string[]; writableRepoKeys: string[]; manualCloneRoot?: string;
   initialTab?: 'overview' | 'actions';
 }) {
   const [detail, setDetail] = useState<Detail>();
@@ -465,7 +465,7 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
     detail.task.mandate.authority.kind !== 'auto_pr');
   const retryOpen = Boolean(detail?.task.state === 'ready_to_merge' && prEffect &&
     !prEffect.dispatchStatus && ['pending', 'uncertain'].includes(prEffect.status ?? ''));
-  const canOpenChange = (manualPrReady || retryOpen) && roles.includes('command') && stage5WritesEnabled &&
+  const canOpenChange = (manualPrReady || retryOpen) && roles.includes('command') && writableRepoKeys.includes(detail?.task.repoKey ?? '') &&
     !prEffect?.receipt?.changeId && prEffect?.status !== 'done' && prApproval?.status !== 'open';
   const showPrApprovalStage = latestReview?.verdict === 'pass' &&
     (manualPrReady || prScopeApproval || detail?.task.mandate.authority.kind === 'auto_pr' || prApproval || prEffect || reviewedCi);
@@ -629,7 +629,7 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
           {(prScopeApproval || prApproval?.status === 'open') && <p className="muted">请在「待处理」中决定。</p>}
           {prApproval?.status === 'rejected' && <p className="muted">审批已驳回，任务等待人工处理，不会自动返回 develop。</p>}
           </details>
-          {showPrDelivery && <details className="task-stage-details task-pr-delivery"><summary>CI 与合并</summary>
+          {showPrDelivery && <details className="task-stage-details task-pr-delivery"><summary>变更状态与合并</summary>
             {reviewedCi ? <div className="run-row task-review"><div className="task-run-heading">
               <strong>变更请求 {reviewedCi.changeId}</strong><Badge>{reviewedCi.state}</Badge>
               <Chip color={reviewedCi.ready || reviewedCi.mergeVerified ? 'lime' : 'yellow'} variant="caption">
@@ -639,12 +639,8 @@ export function TaskDetailPage({ id, actorId, roles, stage5WritesEnabled, manual
                 <div><dt>目标 SHA</dt><dd><code>{reviewedCi.targetSha}</code></dd></div>
                 <div><dt>平台状态</dt><dd>{reviewedCi.gate}</dd></div>
                 <div><dt>最近观察</dt><dd><time dateTime={reviewedCi.observedAt}>
-                  {new Date(reviewedCi.observedAt).toLocaleString()}</time></dd></div>
-                <div><dt>必需检查</dt><dd>{reviewedCi.requiredChecks?.join('、') || '未配置（跳过）'}</dd></div></dl>
-              {reviewedCi.checks?.length ? <div className="task-review-checks">{reviewedCi.checks.map((check, index) =>
-                <div key={index}><strong>{check.name}</strong><Badge>{check.status}</Badge><span>{check.conclusion}</span>
-                  <code>{check.commitSha}</code></div>)}</div> : null}
-            </div> : <p className="muted">尚无平台检查或合并回执</p>}
+                  {new Date(reviewedCi.observedAt).toLocaleString()}</time></dd></div></dl>
+            </div> : <p className="muted">尚无变更状态或合并回执</p>}
             {mergedSha && <dl className="task-run-meta"><div className="task-review-wide"><dt>已核实合并提交</dt>
               <dd><code>{mergedSha}</code></dd></div></dl>}
           </details>}

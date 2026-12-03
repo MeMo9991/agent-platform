@@ -1,14 +1,16 @@
+import { stringify } from 'yaml';
+import { createConfigFixture } from './config-fixture.js';
+import { readConfigDocuments } from '../src/configuration/documents.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadScheduleConfig, startSchedules } from '../src/bootstrap/schedules/scheduler.js';
-import { startConfiguredSchedules } from '../src/bootstrap/schedules/start-schedules.js';
+import { startSchedules } from '../src/bootstrap/schedules/scheduler.js';
 
 test('schedule file binds scans to project groups and rejects duplicate identities', () => {
-  const config = loadScheduleConfig('config/schedules.json');
+  const config = scheduleConfig.parse({ tasks: createConfigFixture().schedules });
   assert.deepEqual(config.tasks.map(task => [task.id, task.kind, task.intervalSeconds]),
     [['devops-assigned', 'devops-defect-poll', 300], ['agent-platform-prs', 'github-pr-poll', 300]]);
   assert.equal(config.tasks[0]?.projectKey, 'devops-project-cloudbom');
@@ -18,20 +20,19 @@ test('schedule file binds scans to project groups and rejects duplicate identiti
 
 test('startup rejects duplicate scans, invalid DevOps projects and unknown groups before timers start', () => {
   const directory = mkdtempSync(join(tmpdir(), 'agent-platform-schedule-'));
-  const paths = { platform: join(directory, 'platform.json'), schedules: join(directory, 'schedules.json'), database: ':memory:' };
-  const platform = JSON.parse(readFileSync('config/platform.json', 'utf8'));
-  const schedule = loadScheduleConfig('config/schedules.json');
+  const paths = { local: join(directory, 'local.yaml') };
+  const platform = createConfigFixture().platform;
+  const schedule = scheduleConfig.parse({ tasks: createConfigFixture().schedules });
   try {
-    writeFileSync(paths.platform, JSON.stringify(platform));
-    writeFileSync(paths.schedules, JSON.stringify({ tasks: [schedule.tasks[0],
+    writeFileSync(paths.local, stringify({ platform, schedules: [schedule.tasks[0],
       { ...schedule.tasks[0], id: 'second-scan' }] }));
-    assert.throws(() => startConfiguredSchedules(paths, async () => ({}), () => {}), /Duplicate scheduled scan for project group/);
-    writeFileSync(paths.schedules, JSON.stringify({ tasks: [{ ...schedule.tasks[0], businessProjectId: 0 }] }));
-    assert.throws(() => startConfiguredSchedules(paths, async () => ({}), () => {}), /businessProjectId/);
-    writeFileSync(paths.schedules, JSON.stringify({ tasks: [{ ...schedule.tasks[0], projectKey: 'missing' }] }));
-    assert.throws(() => startConfiguredSchedules(paths, async () => ({}), () => {}), /matching project group/);
-    writeFileSync(paths.schedules, JSON.stringify({ tasks: [{ ...schedule.tasks[0], id: 'manual:agent-platform' }] }));
-    assert.throws(() => startConfiguredSchedules(paths, async () => ({}), () => {}), /reserved event source ID/);
+    assert.throws(() => readConfigDocuments(paths), /Duplicate scheduled scan for project group/);
+    writeFileSync(paths.local, stringify({ platform, schedules: [{ ...schedule.tasks[0], businessProjectId: 0 }] }));
+    assert.throws(() => readConfigDocuments(paths), /businessProjectId/);
+    writeFileSync(paths.local, stringify({ platform, schedules: [{ ...schedule.tasks[0], projectKey: 'missing' }] }));
+    assert.throws(() => readConfigDocuments(paths), /matching project group/);
+    writeFileSync(paths.local, stringify({ platform, schedules: [{ ...schedule.tasks[0], id: 'manual:agent-platform' }] }));
+    assert.throws(() => readConfigDocuments(paths), /reserved event source ID/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
@@ -40,7 +41,7 @@ test('one scheduler runs independent tasks, skips overlap, reports errors and wa
   const gate = new Promise<void>(resolve => { release = resolve; });
   const calls: string[] = [];
   const errors: string[] = [];
-  const [devops, github] = loadScheduleConfig('config/schedules.json').tasks;
+  const [devops, github] = scheduleConfig.parse({ tasks: createConfigFixture().schedules }).tasks;
   const config = scheduleConfig.parse({ tasks: [
     { ...devops, id: 'slow', enabled: true, intervalSeconds: 1 },
     { ...github, id: 'failing', enabled: true, intervalSeconds: 1 },

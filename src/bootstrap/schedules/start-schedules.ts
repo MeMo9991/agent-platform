@@ -2,7 +2,7 @@ import { createEventIngress } from '../../event/ingress.js';
 import type { AttachmentReader } from '../../event/model.js';
 import { SqliteStore } from '../../storage/sqlite/store.js';
 import type { PlatformConfig } from '../../configuration/config.js';
-import { readConfigDocuments, validateConfiguredDocuments, type LegacyConfigPaths } from '../../configuration/documents.js';
+import { validateConfiguredDocuments } from '../../configuration/documents.js';
 import { requireSourceAdapter, sourceAdapters, type SourceAdapter } from '../source-adapters.js';
 import { startSchedules } from './scheduler.js';
 import type { ScheduleConfig, TaskHandler } from '../../configuration/schedules.js';
@@ -17,15 +17,6 @@ export function withScheduledSources(platform: PlatformConfig, schedule: Schedul
       ...(task.kind === 'devops-defect-poll' ? { devops: {
         businessProjectId: task.businessProjectId, pageSize: task.pageSize } } : {}) };
   })] };
-}
-
-export function startConfiguredSchedules(paths: LegacyConfigPaths & { database: string },
-  authorizationHeaders: () => Promise<HeadersInit>, onError: (taskId: string, error: unknown) => void,
-  request: typeof fetch = fetch): { store: SqliteStore; platform: PlatformConfig; stop: () => Promise<void> } {
-  const { platform, schedules } = readConfigDocuments(paths);
-  const runtime = createScheduledRuntime(paths.database, platform, schedules, authorizationHeaders, onError, request);
-  try { runtime.start(); return runtime; }
-  catch (error) { void runtime.stop(); throw error; }
 }
 
 export function createScheduledRuntime(database: string, configured: PlatformConfig, schedule: ScheduleConfig,

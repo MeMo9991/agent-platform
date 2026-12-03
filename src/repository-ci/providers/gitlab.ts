@@ -1,13 +1,10 @@
-import { changeRef, changeSnapshot, checkResult, type CodeHost } from '../model.js';
+import { changeRef, changeSnapshot, type CodeHost } from '../model.js';
 import { baseUrl, credential, fullSha, jsonRequest, type Repository } from './http.js';
 
 type Merge = { iid: number; state: string; source_branch: string; target_branch: string;
   source_project_id?: number | null; target_project_id?: number;
-  sha: string; detailed_merge_status: string; merge_commit_sha?: string | null;
+  sha: string; has_conflicts?: boolean; detailed_merge_status: string; merge_commit_sha?: string | null;
   squash_commit_sha?: string | null };
-type Pipeline = { id: number; sha: string; status: string; web_url?: string };
-type Job = { name: string; status: string; web_url?: string; commit?: { id: string } };
-
 export function createGitLabCodeHost(repo: Repository, fetcher: typeof fetch = fetch): CodeHost {
   if (repo.provider !== 'gitlab' || !repo.projectRef || repo.projectRef.startsWith('/'))
     throw new Error('GitLab repository identity is invalid');
@@ -22,32 +19,9 @@ export function createGitLabCodeHost(repo: Repository, fetcher: typeof fetch = f
     if (branch !== repo.targetBranch) throw new Error('Target branch differs from repository configuration');
     return branchSha(branch);
   }
-  async function checks(sha: string) {
-    fullSha(sha);
-    const values: ReturnType<typeof checkResult.parse>[] = [];
-    for (let page = 1; page <= 10; page++) {
-      const pipelines = await request<Pipeline[]>(`/pipelines?sha=${sha}&per_page=100&page=${page}`);
-      for (const pipeline of pipelines) {
-        if (fullSha(pipeline.sha) !== sha) continue;
-        for (let jobPage = 1; jobPage <= 10; jobPage++) {
-          const jobs = await request<Job[]>(`/pipelines/${pipeline.id}/jobs?per_page=100&page=${jobPage}`);
-          for (const job of jobs) values.push(checkResult.parse({ repoKey: repo.repoKey,
-            commitSha: job.commit?.id ? fullSha(job.commit.id) : sha, name: job.name,
-            status: ['success', 'failed', 'canceled', 'skipped', 'manual'].includes(job.status) ? 'completed' : 'pending',
-            conclusion: job.status === 'success' ? 'success' : job.status === 'failed' ? 'failure' : 'unknown',
-            logRef: job.web_url }));
-          if (jobs.length < 100) break;
-          if (jobPage === 10) throw new Error('GitLab jobs pagination limit reached');
-        }
-      }
-      if (pipelines.length < 100) break;
-      if (page === 10) throw new Error('GitLab pipeline pagination limit reached');
-    }
-    return values;
-  }
   const ref = (merge: Merge, targetSha: string) => changeRef.parse({ provider: 'gitlab', repoKey: repo.repoKey,
     id: String(merge.iid), sourceSha: fullSha(merge.sha), targetSha });
-  return { repoKey: repo.repoKey, provider: 'gitlab', readTarget: target, readChecks: checks,
+  return { repoKey: repo.repoKey, provider: 'gitlab', readTarget: target,
     async readBranch(branch) {
       if (!/^agent-platform\/[A-Za-z0-9_-]+$/.test(branch)) throw new Error('Task branch is invalid');
       try { return await branchSha(branch); }
@@ -55,10 +29,6 @@ export function createGitLabCodeHost(repo: Repository, fetcher: typeof fetch = f
         if (error instanceof Error && error.message === 'gitlab API GET returned HTTP 404') return undefined;
         throw error;
       }
-    },
-    async readRequiredChecks(branch) {
-      if (branch !== repo.targetBranch) throw new Error('Target branch differs from repository configuration');
-      return [];
     },
     async findChangeByBranch(branch) {
       if (!/^agent-platform\/[A-Za-z0-9_-]+$/.test(branch)) throw new Error('Task branch is invalid');
@@ -109,9 +79,9 @@ export function createGitLabCodeHost(repo: Repository, fetcher: typeof fetch = f
       return changeSnapshot.parse({ change: ref(merge, targetSha), state: merge.state === 'merged'
         ? 'merged' : merge.state === 'opened' ? 'open' : 'closed',
         sourceSha: fullSha(merge.sha), targetSha, mergedSha, preMergeTargetSha,
-        checks: await checks(merge.sha),
-        gate: merge.state === 'merged' ? 'ready' : merge.detailed_merge_status === 'mergeable' ? 'ready'
-          : ['conflict', 'ci_must_pass', 'not_approved'].includes(merge.detailed_merge_status) ? 'blocked' : 'unknown',
+        gate: merge.has_conflicts === true ? 'blocked' : merge.state === 'merged' ? 'ready'
+          : ['mergeable', 'ci_must_pass', 'ci_still_running'].includes(merge.detailed_merge_status) ? 'ready'
+          : ['conflict', 'not_approved'].includes(merge.detailed_merge_status) ? 'blocked' : 'unknown',
         observedAt: new Date().toISOString() });
     },
     async merge() { throw new Error('GitLab target-SHA-safe merge mode has not been verified'); },

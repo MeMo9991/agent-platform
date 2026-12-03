@@ -1,9 +1,11 @@
+import { createConfigFixture } from './config-fixture.js';
+import { readConfigDocuments } from '../src/configuration/documents.js';
+import { stringify } from 'yaml';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { platformConfig } from '../src/configuration/config.js';
 import { scheduleConfig } from '../src/configuration/schedules.js';
 import { createGithubPrTask } from '../src/bootstrap/schedules/github-pr-task.js';
 import { githubPrMetadataFields } from '../src/event/sources/github/pulls.js';
@@ -11,10 +13,10 @@ import { createEventIngress } from '../src/event/ingress.js';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
 
 test('GitHub PR scan creates one read-only event per external PR revision in its project group', async t => {
-  const config = JSON.parse(readFileSync('config/platform.json', 'utf8'));
+  const config = createConfigFixture().platform;
   config.projectGroups[0].repositories[0].credentialsRef = 'env:TEST_GITHUB_PR_TOKEN';
-  const platform = platformConfig.parse(config);
-  const task = scheduleConfig.parse(JSON.parse(readFileSync('config/schedules.json', 'utf8'))).tasks[1]!;
+  const platform = readConfigDocuments({ local: '/tmp/local.yaml' }, stringify({ platform: config })).platform;
+  const task = scheduleConfig.parse({ tasks: createConfigFixture().schedules }).tasks[1]!;
   const before = process.env.TEST_GITHUB_PR_TOKEN;
   const previousCredentialsPath = process.env.AGENT_PLATFORM_CODE_HOST_CREDENTIALS_PATH;
   const directory = mkdtempSync(join(tmpdir(), 'agent-platform-pr-scan-'));

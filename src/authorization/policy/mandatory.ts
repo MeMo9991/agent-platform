@@ -43,7 +43,7 @@ export const mandatoryHooks: readonly PolicyHook[] = [
     const risk = evaluateStage5Action({ ...ctx.delivery, approvalValid: true });
     if (mandate.authority.kind !== 'auto_pr' || expected?.authority.kind !== 'auto_pr' ||
         mandate.authority.ruleRef !== expected.authority.ruleRef || ctx.review?.verdict !== 'pass' ||
-        ctx.review.findingsLength !== 0 || !autoPrPathsAllowed(changedPaths, repository) ||
+        ctx.review.findingsLength !== 0 || !autoPrPathsAllowed(changedPaths) ||
         !autoPrDiffAllowed(diff) || risk.kind !== 'allow' || risk.risk !== 'medium')
       return { effect: 'deny', ruleId: 'authorization:auto-pr', reason: 'Automatic PR candidate is outside the low-risk policy' };
   } },

@@ -25,9 +25,9 @@ function fixture() {
   const coordinator = createKernelCoordinator(store, {}, 'p1', 'fixture', 'qoder', ['repo']);
   const snapshot: z.infer<typeof changeSnapshot> = { change: { provider: 'gitlab', repoKey: 'repo', id: '42',
     sourceSha, targetSha: 'd'.repeat(40) }, state: 'merged', sourceSha, targetSha: 'd'.repeat(40),
-    mergedSha, preMergeTargetSha: targetSha, checks: [], gate: 'ready', observedAt: at };
+    mergedSha, preMergeTargetSha: targetSha, gate: 'ready', observedAt: at };
   const observe = (value = snapshot) => recordCiObservation(coordinator.submitInput, {
-    taskId: 'task', effectId: 'open', iteration: 1, policyVersion: 'p1', snapshot: value, requiredChecks: [] });
+    taskId: 'task', effectId: 'open', iteration: 1, policyVersion: 'p1', snapshot: value });
   return { store, observe, snapshot };
 }
 
@@ -70,5 +70,24 @@ test('existing platform merge intent keeps its approval and receipt workflow', (
     assert.equal(observe().mergeVerified, true);
     assert.equal(store.getTask('task')?.state, 'ready_to_merge');
     assert.equal(store.latestDeliveryEffect('task', 'merge')?.status, 'pending');
+  } finally { store.close(); }
+});
+
+
+test('legacy CI fields do not affect fresh change readiness or break observation replay', () => {
+  const { store } = fixture();
+  try {
+    const coordinator = createKernelCoordinator(store, {}, 'p1', 'fixture', 'qoder', ['repo']);
+    const legacy = { taskId: 'task', effectId: 'open', iteration: 1, policyVersion: 'p1',
+      requiredChecks: ['failed-remote-job'],
+      snapshot: { change: { provider: 'gitlab', repoKey: 'repo', id: '42', sourceSha, targetSha },
+        state: 'open' as const, sourceSha, targetSha, gate: 'ready' as const, observedAt: new Date().toISOString(),
+        checks: [{ repoKey: 'repo', commitSha: sourceSha, name: 'failed-remote-job',
+          status: 'completed', conclusion: 'failure' }] } };
+    const observed = recordCiObservation(coordinator.submitInput, legacy);
+    assert.equal(observed.ready, true);
+    assert.equal('checks' in observed, false);
+    assert.equal('requiredChecks' in observed, false);
+    assert.equal(recordCiObservation(coordinator.submitInput, legacy).ready, true);
   } finally { store.close(); }
 });

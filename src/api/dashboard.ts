@@ -99,7 +99,7 @@ function safeRecord(record: Record<string, unknown>, evidenceRoot: string, store
   for (const key of ['id', 'taskId', 'runId', 'eventId', 'kind', 'at', 'status', 'content',
     'from', 'to', 'decision', 'requestId', 'changeTitle', 'subjectSha', 'questionId', 'policyVersion', 'reviewedSha',
     'baseSha', 'commitSha', 'developmentRecordId', 'codeChange', 'postCheckVerified', 'postCheckError',
-    'projectKey', 'buildFile', 'buildFileSha256', 'changedModules', 'changedTests', 'inputs',
+    'projectKey', 'buildFile', 'buildFileSha256', 'changedModules', 'inputs',
     'command', 'args', 'exitCode', 'terminationConfirmed', 'timeoutMs', 'startedAt', 'endedAt',
     'reviewRecordId', 'findingIndex', 'disposition', 'reason', 'targetSha', 'changeId', 'ready',
     'gate', 'ruleId', 'effect', 'mergedSha', 'preMergeTargetSha', 'mergeVerified'])
@@ -140,11 +140,6 @@ function safeRecord(record: Record<string, unknown>, evidenceRoot: string, store
   if (record.kind === 'ci') {
     selected.state = record.state;
     selected.gate = record.gate;
-    selected.requiredChecks = record.requiredChecks;
-    selected.checks = Array.isArray(record.checks) ? record.checks.map(value => {
-      const check = value as Record<string, unknown>;
-      return { name: check.name, status: check.status, conclusion: check.conclusion, commitSha: check.commitSha };
-    }) : [];
   }
   if (record.kind === 'review') {
     selected.verdict = !Array.isArray(record.findings) || isBlockingReview(record as {
@@ -248,7 +243,7 @@ export type DashboardOptions = { actorId: string; repoKeys: readonly string[];
   agentLinks?: readonly AgentLinkStatus[];
   readWorkerConclusion?: (run: Run) => Promise<string>;
   requestDelivery?: (taskId: string, expectedVersion: number, operation: DeliveryRequestOperation, actorId: string) => string;
-  stage5WritesEnabled?: boolean };
+  writableRepoKeys?: readonly string[] };
 
 export async function handleDashboard(request: IncomingMessage, response: ServerResponse, store: SqliteStore,
   coordinator: KernelCoordinator, options: DashboardOptions, roles: readonly string[]): Promise<boolean> {
@@ -263,7 +258,7 @@ export async function handleDashboard(request: IncomingMessage, response: Server
           ({ projectKey, repoKeys: group.repoKeys, defaultRepoKey: group.defaultRepoKey })),
         roles,
         manualCloneRoot: roles.includes('command') ? options.manualCloneRoot : undefined,
-        stage5WritesEnabled: options.stage5WritesEnabled === true }); return true;
+        writableRepoKeys: options.writableRepoKeys ?? [] }); return true;
     }
     if (path === '/api/settings' && request.method === 'GET') {
       if (!roles.includes('configure') || !options.settingsPaths) throw new Error('Configure role required');
@@ -659,9 +654,9 @@ export async function handleDashboard(request: IncomingMessage, response: Server
       const operation = openExecuteMatch[2] === 'execute' ? 'open' : 'open_reconcile';
       if (!roles.includes('command') || !options.requestDelivery)
         throw new Error('Code-host action is unavailable');
-      if (operation === 'open' && !options.stage5WritesEnabled)
-        throw new Error('External code-host writes are not enabled');
       const taskId = decodeURIComponent(openExecuteMatch[1]!);
+      if (operation === 'open' && !options.writableRepoKeys?.includes(store.getTask(taskId)?.repoKey ?? ''))
+        throw new Error('External code-host writes are not available for this repository');
       const input = z.object({ expectedVersion: z.number().int().positive() }).strict()
         .parse(await readBody(request, 65_536));
       const requestId = options.requestDelivery(taskId, input.expectedVersion, operation, options.actorId);

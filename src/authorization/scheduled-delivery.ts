@@ -39,7 +39,8 @@ export function scheduledApprovalEligible(store: ScheduledDeliveryStore,
 }
 
 export function createDeliveryRequests(store: ScheduledDeliveryStore, submit: InputSubmitter, delivery: Delivery,
-  access: { readableRepos: () => ReadonlySet<string>; writableRepos: ReadonlySet<string> },
+  access: { readableRepos: () => ReadonlySet<string>; writableRepos: ReadonlySet<string>;
+    autoPrEnabled: (repoKey: string) => boolean },
   onError: (taskId: string, error: unknown) => void) {
   const { writableRepos } = access;
   const requested = defineInput(defineMessage('command', 'delivery_requested', request), work => {
@@ -48,6 +49,8 @@ export function createDeliveryRequests(store: ScheduledDeliveryStore, submit: In
       (work.operation === 'merge_observe' && task?.state === 'release_pending');
     if (!ready || !task || store.taskVersion(work.taskId) !== work.expectedVersion)
       throw new Error('Task or version is unavailable for delivery preflight');
+    if (['prepare', 'open'].includes(work.operation) && !access.autoPrEnabled(task.repoKey))
+      throw new Error('Automatic PR/MR creation is disabled; create it manually');
     if (work.operation === 'open' && !writableRepos.has(task.repoKey))
       throw new Error('External code-host writes are not enabled for this repository');
     let effectId: string | undefined;
@@ -55,7 +58,7 @@ export function createDeliveryRequests(store: ScheduledDeliveryStore, submit: In
     if (work.operation === 'ci_refresh') {
       const effect = store.latestDeliveryEffect(task.id, 'open_pr', true);
       if (effect?.request?.repoKey !== task.repoKey || !effect.receipt || !access.readableRepos().has(task.repoKey))
-        throw new Error('No readable code-host change is available for CI refresh');
+        throw new Error('No readable code-host change is available for change refresh');
       effectId = effect.id;
     }
     if (work.operation === 'open_reconcile' || work.operation === 'merge_observe') {
@@ -77,7 +80,7 @@ export function createDeliveryRequests(store: ScheduledDeliveryStore, submit: In
       if (opened && readable.has(repoKey)) {
         store.enqueueDeliveryWork({ id: randomUUID(), taskId, expectedVersion, operation: 'observe' });
       }
-      if (!readyToDeliver || !writableRepos.has(repoKey)) continue;
+      if (!readyToDeliver || !writableRepos.has(repoKey) || !access.autoPrEnabled(repoKey)) continue;
       const automatic = authority === 'auto_pr' && !opened;
       if (!automatic && !scheduledApprovalEligible(store, candidate)) continue;
       const effect = automatic ? store.latestDeliveryEffect(taskId, 'open_pr') : undefined;
@@ -120,7 +123,7 @@ export function createDeliveryRequests(store: ScheduledDeliveryStore, submit: In
           throw new Error('Task version changed before delivery preflight');
         if (operation === 'observe' || operation === 'ci_refresh') {
           if (!access.readableRepos().has(task.repoKey) || (operation === 'ci_refresh' && !effectId))
-            throw new Error('No readable code-host change is available for CI refresh');
+            throw new Error('No readable code-host change is available for change refresh');
           await delivery.status(taskId, effectId);
           if (operation === 'observe' && store.getTask(taskId)?.state === 'ready_to_merge' && store.hasPendingMerge(taskId))
             await delivery.observeManualMerge(taskId);
@@ -136,6 +139,7 @@ export function createDeliveryRequests(store: ScheduledDeliveryStore, submit: In
             }
           }
           else {
+            if (!access.autoPrEnabled(task.repoKey)) throw new Error('Automatic PR/MR creation is disabled; create it manually');
             if (operation !== 'prepare' && !writableRepos.has(task.repoKey))
               throw new Error('Repository is unavailable for delivery writes');
             const preflight = await delivery.prepare(taskId, expectedVersion);

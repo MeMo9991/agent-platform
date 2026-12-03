@@ -31,7 +31,8 @@ export function createKernelCoordinator(store: KernelStore, trustedRepoBySource:
   developmentChecksRequired: (repoKey: string) => boolean = verificationConfigured,
   automaticDeliveryConfigured: (repoKey: string) => boolean = () => true,
   functionalVerificationConfigured: (repoKey: string) => boolean = () => false,
-  investigationApprovalSources: ReadonlySet<string> = new Set()): KernelCoordinator & {
+  investigationApprovalSources: ReadonlySet<string> = new Set(),
+  verificationDisabled: (repoKey: string) => boolean = () => false): KernelCoordinator & {
     offerFunctionalReview(runId: string, reason: string): void;
     processPending(limit?: number, onRejected?: (reason: string) => void): number;
     registerInput: ReturnType<typeof createInputDispatcher>['register'];
@@ -41,7 +42,7 @@ export function createKernelCoordinator(store: KernelStore, trustedRepoBySource:
     60_000, autoMandate, investigationApprovalSources, reviewPolicy);
   const workflow = createTaskWorkflowInputs(store, policyVersion, agentKind, allowedRepos, autoMandate,
     sourceRepoKeys, reviewPolicy, verificationConfigured, developmentChecksRequired, automaticDeliveryConfigured,
-    functionalVerificationConfigured, investigationApprovalSources);
+    functionalVerificationConfigured, investigationApprovalSources, verificationDisabled);
   const businessGroups = {
     sourceRouting: [sourceEvent, ...workflow.sourceHandlers],
     humanReview: [...workflow.humanHandlers, ...reviewPublicationHandlers(store), reviewResolutionHandler(store)],

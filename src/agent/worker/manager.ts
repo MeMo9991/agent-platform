@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
-import { isAbsolute, resolve } from 'node:path';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import type { KernelCoordinator } from '../kernel/model.js';
 import { claimStop, recordStopResult, type StopExecutionStore } from '../kernel/stop-inbox.js';
 import type { Task, TaskMandate } from '../task/model.js';
@@ -169,18 +169,14 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
   }
   async function runPlatformCheck(command: { command: string; args: readonly string[];
     timeoutMs: number }, cwd: string, env: Readonly<Record<string, string>>,
-    proof: ExecutionAttestation, cachePath: string, modules?: readonly string[],
-    tests?: readonly string[]): Promise<CheckReceipt> {
+    proof: ExecutionAttestation, cachePath: string, modules?: readonly string[]): Promise<CheckReceipt> {
     const values = { CACHE: cachePath, CHECK_WORKSPACE: cwd } as const;
     if (command.args.includes('${CHANGED_MODULES}') && !modules?.length)
       throw new Error('Changed modules are unavailable');
-    if (command.args.some(arg => arg.includes('${CHANGED_TESTS}')) && !tests?.length)
-      throw new Error('No changed Maven test class found; add or update a focused test for this task');
     const args = command.args.map(arg => arg === '${CHANGED_MODULES}'
-      ? modules!.map(module => `../${module}`).join(',')
+      ? modules!.join(',')
       : arg.replace(/\$\{(CACHE|CHECK_WORKSPACE)\}/g,
-        (_, name: keyof typeof values) => values[name]).replace(/\$\{CHANGED_TESTS\}/g,
-        () => tests!.join(',')));
+        (_, name: keyof typeof values) => values[name]));
     const startedAt = new Date().toISOString();
     const controller = new AbortController();
     let handle: ReturnType<NonNullable<ExecutionBoundary['runCheck']>> | undefined;
@@ -243,12 +239,12 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
     }
     if ((input.groupSnapshotRepos?.has(task.repoKey) ?? Boolean(input.groupChecks?.[task.repoKey])) && !run.groupManifest)
       throw new Error('Group verification has no pinned input manifest');
+    const modules = run.groupManifest?.changedModules?.map(module =>
+      relative(dirname(run.groupManifest!.buildFile), module) || '.');
     if (!prepareFailed) for (const command of input.groupChecks?.[task.repoKey] ?? input.localChecks?.[task.repoKey] ?? []) {
-      if (command.args.some(arg => arg.includes('${CHANGED_TESTS}')) &&
-          !run.groupManifest?.changedTests?.length) continue;
       checkCount++;
       const receipt = await runPlatformCheck(command, checkWorkspace, env, run.execution, cachePath,
-        run.groupManifest?.changedModules, run.groupManifest?.changedTests);
+        modules);
       checks.push(receipt);
       if (receipt.result !== 'passed' || receipt.exitCode !== 0 || !receipt.terminationConfirmed) break;
     }

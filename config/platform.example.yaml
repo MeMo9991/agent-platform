@@ -1,19 +1,63 @@
 # 复制为 local.yaml 后，只填写这个实例需要的配置。
+# 本机运行配置，仅填写必要设置。修改后重启服务生效。
 platform:
-  # interaction: false  # 不启动本机 API，扫描与执行循环仍可运行。
-  # delivery:
-  #   scheduleEnabled: false  # 关闭新交付定时触发，既有工作继续消费。
-  # agents:
-  #   - kind: qoder
-  #     enabled: true
-  #     model: auto  # 可省略，沿用 Qoder CLI 的模型选择。
   projectGroups:
-    - projectKey: sample-project
+    - projectKey: devops-project-cloudbom
+      provider: gitlab
+      hostUrl: https://devops-gitlab.faw.cn
+      targetBranch: dev
+      # gitlab token 在程序配置页配置
+      credentialsRef: env:AGENT_PLATFORM_BOMMGMT_GITLAB_TOKEN
       repositories:
-        - repoKey: sample-repo
-          provider: github
-          hostUrl: https://github.com
-          projectRef: example-org/sample-repo
-          targetBranch: main
-          credentialsRef: unconfigured
-schedules: []
+        - repoKey: prdmgmt
+          projectRef: de-0102_cloudbom/de-0102_msa_001_prdmgmt
+          localPath: /Users/suijiaxuan/Program/Project/Java/Work/de-0102_msa_001_prdmgmt
+        - repoKey: bommgmt
+          projectRef: de-0102_cloudbom/de-0102_msa_003_bommgmt
+          localPath: /Users/suijiaxuan/Program/Project/Java/Work/de-0102_msa_003_bommgmt
+      # 项目组根目录
+      searchRoot: /Users/suijiaxuan/Program/Project/Java/Work
+      # 项目组默认仓库
+      defaultRepoKey: bommgmt
+      # 本地构建验证 npm 和 maven
+      # enabled: false 开发完成直接进入 review，跳过 verify 和本地功能验证。
+      verification:
+        enabled: false
+        type: maven
+        buildFile: CloudBom/pom.xml
+      # 功能验证本地程序url+端口 不配置不启动
+      functionalVerificationUrl:
+
+  agents:
+    - kind: qoder
+      enabled: true
+
+  review:
+    mode: enforce
+    limits:
+      maxFiles: 10
+      maxChangedLines: 500
+
+  budget:
+    maxConcurrentRuns: 3
+
+capabilities:
+  # 允许 qoder 在隔离工作区内修改代码。
+  qoderWrite: true
+
+# 开启verify需配置
+tools:
+  javaHome:
+  # 配置文件地址
+  mavenSettings:
+
+# devops定时扫描任务 需在配置页配置cookie
+schedules:
+  - id: devops-assigned
+    enabled: true
+    intervalSeconds: 300
+    runOnStart: true
+    projectKey: devops-project-cloudbom
+    kind: devops-defect-poll
+    businessProjectId: 4655971863
+    pageSize: 10

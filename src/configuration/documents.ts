@@ -6,15 +6,14 @@ import { id } from '../shared/model.js';
 import { platformConfig, platformFields, type PlatformConfig } from './config.js';
 import { scheduleConfig, type ScheduleConfig } from './schedules.js';
 
-export type LegacyConfigPaths = { platform: string; schedules: string };
-export type ConfigPaths = LegacyConfigPaths | { local: string };
+export type ConfigPaths = { local: string };
 
 const localConfig = z.strictObject({
   platform: z.record(z.string(), z.unknown()).default({}),
   schedules: scheduleConfig.shape.tasks.default([]),
   instance: z.strictObject({ runtimeRoot: id.optional(), database: id.optional() }).optional(),
   capabilities: z.strictObject({
-    stage5Worker: z.boolean().optional(), qoderWrite: z.boolean().optional(), stage5Writes: z.boolean().optional(),
+    qoderWrite: z.boolean().optional(),
   }).optional(),
   tools: z.strictObject({ javaHome: id.optional(), mavenSettings: id.optional(), devopsAuthProvider: id.optional() }).optional(),
   credentials: z.strictObject({ devopsFile: id.optional(), codeHostFile: id.optional(), qoderPatFile: id.optional() }).optional(),
@@ -38,7 +37,6 @@ export function readOptionalFile(path: string): string | undefined {
 
 function parseFile<T>(path: string, bytes: string, parse: (raw: unknown) => T): T {
   try {
-    if (!path.endsWith('.yaml')) return parse(JSON.parse(bytes));
     const document = parseDocument(bytes, { schema: 'core', stringKeys: true });
     const problem = document.errors[0] ?? document.warnings[0];
     if (problem) throw problem;
@@ -72,37 +70,32 @@ export function validateConfiguredDocuments(platform: PlatformConfig, schedules:
 }
 
 export function readConfigDocuments(paths: ConfigPaths, localBytes?: string) {
-  const revision = (platform: string, schedules: string) =>
-    createHash('sha256').update(platform).update('\0').update(schedules).digest('hex');
-  if ('local' in paths) {
-    const platformBytes = localBytes ?? readOptionalFile(paths.local) ?? '{}';
-    const { local, platform, schedules } = parseFile(paths.local, platformBytes, raw => {
-      const local = localConfig.parse(raw);
-      const rawPlatform = local.platform;
-      for (const key of Object.keys(rawPlatform))
-        if (!Object.hasOwn(platformFields, key)) throw new Error(`Unknown platform setting ${key}`);
-      const budget = z.strictObject(platformFields.budget.shape).partial().optional().parse(rawPlatform.budget);
-      const { interaction: rawInteraction, ...settings } = rawPlatform;
-      const interaction = z.union([z.literal(false), z.strictObject(platformFields.interaction.unwrap().shape).partial()])
-        .optional().parse(rawInteraction);
-      const platform = platformConfig.parse({
-        agents: [], policyRef: 'default', ...settings,
-        budget: { maxRunMs: 600000, ...budget },
-        ...(interaction === false ? {} : { interaction: { ...defaultInteraction, ...interaction } }),
-      });
-      for (const group of platform.projectGroups)
-        if (group.verification === true) throw new Error(`Project group ${group.projectKey} must set verification.type`);
-      const schedules = scheduleConfig.parse({ tasks: local.schedules });
-      validateConfiguredDocuments(platform, schedules);
-      return { local, platform, schedules };
+  const platformBytes = localBytes ?? readOptionalFile(paths.local) ?? '{}';
+  const { local, platform, schedules } = parseFile(paths.local, platformBytes, raw => {
+    const local = localConfig.parse(raw);
+    const rawPlatform = local.platform;
+    for (const key of Object.keys(rawPlatform))
+      if (!Object.hasOwn(platformFields, key)) throw new Error(`Unknown platform setting ${key}`);
+    const budget = z.strictObject(platformFields.budget.shape).partial().optional().parse(rawPlatform.budget);
+    const { interaction: rawInteraction, ...settings } = rawPlatform;
+    const interaction = z.union([z.literal(false), z.strictObject(platformFields.interaction.unwrap().shape).partial()])
+      .optional().parse(rawInteraction);
+    const platform = platformConfig.parse({
+      agents: [], policyRef: 'default', ...settings,
+      budget: { maxRunMs: 600000, ...budget },
+      ...(interaction === false ? {} : { interaction: { ...defaultInteraction, ...interaction } }),
     });
-    return { platform, platformRaw: local.platform, schedules, local, revision: revision(platformBytes, '') };
-  }
-  const platformBytes = readFileSync(paths.platform, 'utf8');
-  const scheduleBytes = readFileSync(paths.schedules, 'utf8');
-  const { platform, platformRaw } = parseFile(paths.platform, platformBytes, raw =>
-    ({ platform: platformConfig.parse(raw), platformRaw: raw as Record<string, unknown> }));
-  const schedules = parseFile(paths.schedules, scheduleBytes, scheduleConfig.parse);
-  validateConfiguredDocuments(platform, schedules);
-  return { platform, platformRaw, schedules, local: undefined, revision: revision(platformBytes, scheduleBytes) };
+    for (const group of platform.projectGroups) {
+      if (group.repositories.some(repo => repo.verify || repo.localChecks.length))
+        throw new Error(`Project group ${group.projectKey} must use verification instead of repository verify/localChecks`);
+    }
+    if (platform.repositories.some(repo => !('credentialGroupKey' in repo) && repo.autoPr))
+      throw new Error('Configure autoPr on the project group instead of the repository');
+    if (platform.repositories.some(repo => !('credentialGroupKey' in repo) && (repo.verify || repo.localChecks.length)))
+      throw new Error('Local verification requires a project group with verification; migrate repository verify/localChecks');
+    const schedules = scheduleConfig.parse({ tasks: local.schedules });
+    validateConfiguredDocuments(platform, schedules);
+    return { local, platform, schedules };
+  });
+  return { platform, schedules, local, revision: createHash('sha256').update(platformBytes).digest('hex') };
 }

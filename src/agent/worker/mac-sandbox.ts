@@ -104,7 +104,7 @@ export async function createMacQoderRuntime(input: { cloneRoot: string; profileR
         (!input.writeEnabled || mandate.repoKey !== repoKey || !mandate.allowedActions.includes('edit') ||
           !['human_approval', 'auto_pr'].includes(mandate.authority.kind)))) return undefined;
     const qoderPat = mode === 'write' ? readQoderPat() : process.env.QODERCN_PERSONAL_ACCESS_TOKEN;
-    if (mode === 'write' && !qoderPat) throw new Error('QoderCN PAT is missing. Configure it in Agent & Budget.');
+    if (mode === 'write' && !qoderPat) throw new Error('QoderCN PAT is missing. Configure it in the settings page.');
     if (proofs.has(runId)) throw new Error('Previous Run isolation is still active');
     const workspace = await realpath(workspacePath);
     if (workspace !== resolve(cloneRoot, runId) || !(await lstat(resolve(workspace, '.git'))).isDirectory())

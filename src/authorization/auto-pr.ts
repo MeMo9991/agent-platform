@@ -15,9 +15,8 @@ export function hasCodeChangeIntent(body: string): boolean {
 }
 
 export function autoPrRuleRef(repo: Repository, policyVersion: string): string | undefined {
-  if (!repo.autoPr?.enabled || !repo.autoPr.allowedPrefixes.length) return undefined;
-  return createHash('sha256').update(JSON.stringify([repo.repoKey, repo.targetBranch,
-    repo.autoPr.allowedPrefixes, policyVersion])).digest('hex');
+  if (!repo.autoPr?.enabled) return undefined;
+  return createHash('sha256').update(JSON.stringify([repo.repoKey, repo.targetBranch, policyVersion])).digest('hex');
 }
 
 export function isManualCodeChange(event: SourceFact, repoKey: string): boolean {
@@ -33,10 +32,11 @@ export function autoPrMandate(event: SourceFact, repo: Repository, policyVersion
     authority: { kind: 'auto_pr', ruleRef } };
 }
 
-export function autoPrPathsAllowed(paths: readonly string[], repo: Repository): boolean {
-  return !!autoPrRuleRef(repo, '') && paths.length > 0 &&
-    paths.every(path => repo.autoPr!.allowedPrefixes.some(prefix => path.startsWith(prefix)) &&
-      !/(^|\/)(auth|authorization|policy|security|permission|credential|secret|sandbox|migration|deploy|release|workflow|config)(\/|\.|$)/i.test(path));
+export function autoPrPathsAllowed(paths: readonly string[]): boolean {
+  return paths.length > 0 && paths.every(path =>
+    !path.startsWith('/') && !path.includes('\\') &&
+    path.split('/').every(segment => segment !== '' && segment !== '.' && segment !== '..') &&
+    !/(^|\/)(auth|authorization|policy|security|permission|credential|secret|sandbox|migrations?|deploy|release|workflows?|config|\.gitlab-ci)(\/|\.|$)/i.test(path));
 }
 
 export function autoPrDiffAllowed(diff: string): boolean {

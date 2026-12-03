@@ -1,78 +1,42 @@
-import { isAbsolute } from 'node:path';
 import { z } from 'zod';
-import { stage5PreflightRepositories, type PlatformConfig } from '../configuration/config.js';
+import { stage5PreflightRepositories } from '../configuration/config.js';
 import { readConfigDocuments, type ConfigPaths } from '../configuration/documents.js';
 import { devopsCredentials, readCredentials, writeCredentials } from '../infrastructure/credentials/devops-credentials.js';
-import { readCodeHostGroupToken, readCodeHostToken, writeCodeHostGroupToken } from '../infrastructure/credentials/code-host-credentials.js';
-import { readQoderPat, writeQoderPat } from '../infrastructure/credentials/qoder-credentials.js';
+import { readCodeHostGroupToken, writeCodeHostGroupToken } from '../infrastructure/credentials/code-host-credentials.js';
+import { readAgentPat, writeAgentPat } from '../infrastructure/credentials/qoder-credentials.js';
 
-export const settingsGroup = z.enum(['projectGroupToken', 'qoderPat', 'devopsCredentials']);
+export const settingsGroup = z.enum(['projectGroupToken', 'agentPat', 'devopsCredentials']);
 export type SettingsGroup = z.infer<typeof settingsGroup>;
 export type SettingsPaths = ConfigPaths;
-export type SettingsSnapshot = Pick<ReturnType<typeof readConfigDocuments>, 'platform' | 'schedules' | 'revision'> & {
-  capabilities?: { stage5Worker: boolean; qoderWrite: boolean; stage5Writes: boolean };
-};
+export type SettingsSnapshot = Pick<ReturnType<typeof readConfigDocuments>, 'platform' | 'revision'>;
 type SettingsContext = { active?: SettingsSnapshot; externalDevopsAuth?: boolean };
 
-function publicRepositories(repositories: PlatformConfig['repositories']) {
-  return repositories.map(repo => {
-    const { credentialsRef: _protected, credentialGroupKey: _group, ...visible } = repo as typeof repo &
-      { credentialGroupKey?: string };
-    void _protected;
-    return { ...visible,
-    autoPr: repo.autoPr ?? { enabled: false, allowedPrefixes: [] },
-    localPath: repo.localPath && !isAbsolute(repo.localPath) ? repo.localPath : undefined,
-    localPathConfigured: Boolean(repo.localPath),
-    credentialsRefConfigured: repo.credentialsRef !== 'unconfigured' || Boolean(readCodeHostToken(repo.repoKey)) };
-  });
-}
-function publicProjectGroups(platform: PlatformConfig) {
-  const configuredRepositories = new Set(stage5PreflightRepositories(platform).map(repo => repo.repoKey));
-  return platform.projectGroups.map(group => ({ projectKey: group.projectKey,
-    repositories: publicRepositories(group.repositories), defaultRepoKey: group.defaultRepoKey,
-    verification: group.verification, functionalVerificationUrl: group.functionalVerificationUrl,
-    searchRootConfigured: Boolean(group.searchRoot),
-    tokenConfigured: Boolean(readCodeHostGroupToken(group.projectKey)) ||
-      (group.repositories.length > 0 && group.repositories.every(repo => configuredRepositories.has(repo.repoKey))) }));
-}
 export function readSettings(paths: SettingsPaths, { active, externalDevopsAuth }: SettingsContext = {}) {
-  let persisted: SettingsSnapshot | undefined;
-  let configurationError: string | undefined;
-  try { persisted = readConfigDocuments(paths); }
-  catch (error) {
-    if (!active) throw error;
-    configurationError = (error as Error).message;
-  }
-  const { platform, schedules, revision, capabilities } = active ?? persisted!;
-  let devopsCredentialsConfigured = false;
-  let devopsCredentialError: string | undefined;
+  const { platform, revision } = active ?? readConfigDocuments(paths);
+  const configuredRepositories = new Set(stage5PreflightRepositories(platform).map(repo => repo.repoKey));
+  let configured = false;
+  let error: string | undefined;
   if (!externalDevopsAuth) {
-    try { devopsCredentialsConfigured = Boolean(readCredentials()); }
-    catch { devopsCredentialError = 'Cannot read the local DevOps credentials'; }
+    try { configured = Boolean(readCredentials()); }
+    catch { error = 'Cannot read the local DevOps credentials'; }
   }
-  return { revision, configurationSource: 'local' in paths ? 'local' : 'legacy',
-    configurationFile: 'local' in paths ? (paths.local.endsWith('.json') ? 'config/local.json' : 'config/local.yaml') : undefined,
-    pendingRestart: Boolean(active && persisted && active.revision !== persisted.revision), configurationError,
-    groups: { projectGroups: publicProjectGroups(platform), schedules: schedules.tasks,
-      agents: platform.agents, budget: platform.budget, policyRef: platform.policyRef,
-      releasePipelines: platform.releasePipelines, review: platform.review ?? null,
-      instance: { port: platform.interaction?.port, capabilities, delivery: platform.delivery },
-    },
-    protected: { actorId: platform.interaction?.actorId, roles: platform.interaction?.roles,
-      credentialFileConfigured: Boolean(platform.interaction?.credentialFile),
-      devopsCredentialSource: externalDevopsAuth ? 'external' : 'local',
-      devopsCredentialsConfigured, devopsCredentialError,
-      qoderPatConfigured: Boolean(readQoderPat()) },
+  return { revision,
+    projectGroups: platform.projectGroups.map(group => ({ projectKey: group.projectKey,
+      tokenConfigured: Boolean(readCodeHostGroupToken(group.projectKey)) ||
+        (group.repositories.length > 0 && group.repositories.every(repo => configuredRepositories.has(repo.repoKey))) })),
+    agents: platform.agents.map(agent => ({ kind: agent.kind, patConfigured: Boolean(readAgentPat(agent.kind)) })),
+    devopsCredentials: { source: externalDevopsAuth ? 'external' : 'local', configured, error },
   };
 }
 
 export function saveSettings(paths: SettingsPaths, group: SettingsGroup, expectedRevision: string, value: unknown,
   { active, externalDevopsAuth }: SettingsContext = {}) {
   const { revision, platform } = active ?? readConfigDocuments(paths);
-  if (revision !== expectedRevision) throw new Error('Configuration version changed; reload before saving');
-  if (group === 'qoderPat') {
-    const { token } = z.object({ token: z.string().trim() }).strict().parse(value);
-    writeQoderPat(token);
+  if (revision !== expectedRevision) throw new Error('Configuration version changed; reopen settings before saving');
+  if (group === 'agentPat') {
+    const { agentKind, token } = z.object({ agentKind: z.string().min(1), token: z.string().trim() }).strict().parse(value);
+    if (!platform.agents.some(agent => agent.kind === agentKind)) throw new Error('Agent is not configured');
+    writeAgentPat(agentKind, token);
     return { revision, restartRequired: false };
   }
   if (group === 'projectGroupToken') {

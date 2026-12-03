@@ -15,16 +15,18 @@ export type RegisteredSource =
   | { mode: 'polling'; source: PollingSource }
   | { mode: 'push'; source: PushSource };
 
-export const projectGroup = z.object({ projectKey: id,
+const projectGroupFields = { projectKey: id,
+  autoPr: repositoryConfig.shape.autoPr.unwrap().default({ enabled: false }),
   repositories: z.array(repositoryConfig).default([]),
-  repoKeys: z.array(id).optional(), // legacy configuration is accepted during migration
+  repoKeys: z.array(id).optional(), // repository keys are also used by in-memory routing callers
   searchRoot: id.refine(isAbsolute, 'Project search root must be absolute').optional(),
-  defaultRepoKey: id.optional(), verification: z.union([z.boolean(), groupVerification]).default(false),
+  defaultRepoKey: id.optional(), verification: z.union([z.literal(false), groupVerification]).default(false),
   functionalVerificationUrl: z.string().url().refine(value => {
     const url = new URL(value);
     return url.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(url.hostname) &&
       !url.username && !url.password && !url.search && !url.hash;
-  }, 'Functional verification must use a local HTTP URL without credentials').optional() }).strict()
+  }, 'Functional verification must use a local HTTP URL without credentials').optional() };
+const resolvedProjectGroup = z.object(projectGroupFields).strict()
   .refine(value => !value.repoKeys || !value.repositories.length, 'repoKeys cannot accompany nested repositories')
   .transform(value => ({ ...value,
     repoKeys: value.repositories.length ? value.repositories.map(repo => repo.repoKey) : value.repoKeys ?? [] }))
@@ -32,9 +34,7 @@ export const projectGroup = z.object({ projectKey: id,
     if (value.functionalVerificationUrl && !value.verification)
       context.addIssue({ code: 'custom', path: ['verification'],
         message: 'Functional verification requires project group verification' });
-    if (typeof value.verification === 'object') {
-      if (value.verification.type === 'maven' && value.verification.scope === 'group' && !value.searchRoot)
-        context.addIssue({ code: 'custom', path: ['searchRoot'], message: 'Maven group verification requires searchRoot' });
+    if (typeof value.verification === 'object' && value.verification.enabled) {
       if (!value.repositories.length || value.repositories.some(repo => !repo.localPath))
         context.addIssue({ code: 'custom', path: ['repositories'],
           message: 'Group verification requires nested repositories with localPath' });
@@ -46,6 +46,27 @@ export const projectGroup = z.object({ projectKey: id,
       context.addIssue({ code: 'custom', path: ['searchRoot'],
         message: `Project group ${value.projectKey} sets defaultRepoKey without searchRoot` });
   });
+// Shared connection settings are expanded once; runtime callers receive complete repositories.
+export const projectGroup = z.object({ ...projectGroupFields,
+  provider: repositoryConfig.shape.provider.optional(),
+  hostUrl: repositoryConfig.shape.hostUrl.optional(),
+  targetBranch: repositoryConfig.shape.targetBranch.optional(),
+  credentialsRef: repositoryConfig.shape.credentialsRef.optional(),
+  repositories: z.array(repositoryConfig.omit({ autoPr: true }).partial({
+    provider: true, hostUrl: true, targetBranch: true, credentialsRef: true,
+  }).strict()).default([]),
+}).strict().transform(({ provider, hostUrl, targetBranch, credentialsRef, ...group }, context) => {
+  const result = resolvedProjectGroup.safeParse({ ...group,
+    repositories: group.repositories.map(repo => ({ provider, hostUrl, targetBranch, credentialsRef, ...repo, autoPr: group.autoPr })),
+  });
+  if (!result.success) {
+    for (const issue of result.error.issues)
+      context.issues.push({ code: 'custom', path: issue.path, message: issue.message, input: group });
+    return z.NEVER;
+  }
+  return result.data;
+});
+
 export const devopsSourceConfig = z.object({
   businessProjectId: z.number().int().positive(), pageSize: z.number().int().positive().optional(),
 }).strict();
@@ -70,6 +91,7 @@ export const platformFields = { repositories: z.array(repositoryConfig).default(
       value => value.reservedHumanResume < value.maxConcurrentRuns, 'Resume reservation must leave a normal slot'), policyRef: id };
 export const platformConfig = z.object(platformFields)
   .superRefine((value, context) => {
+    if (context.issues.length) return;
     const repositories = [...value.repositories, ...value.projectGroups.flatMap(group => group.repositories)];
     const groups = new Map(value.projectGroups.map(group => [group.projectKey, group.repoKeys]));
     const devopsProjects = value.sources.filter(source => source.kind === 'devops-defect')
@@ -94,22 +116,21 @@ export const platformConfig = z.object(platformFields)
       ({ ...repo, credentialGroupKey: group.projectKey })))] }));
 export type PlatformConfig = z.infer<typeof platformConfig>;
 export function configuredGroupVerifier(group: PlatformConfig['projectGroups'][number]) {
-  if (typeof group.verification !== 'object' || !group.repositories.length) return undefined;
+  if (typeof group.verification !== 'object' || !group.verification.enabled || !group.repositories.length) return undefined;
   const verification = group.verification;
-  const verifier = groupVerifier(verification);
-  if (verifier.buildFile && !group.searchRoot) return undefined;
+  const isFile = (path: string) => {
+    try { return statSync(path).isFile(); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+  };
   try {
-    if ((!verifier.buildFile || statSync(resolve(group.searchRoot!, verifier.buildFile)).isFile()) &&
-        group.repositories.every(repo => repo.localPath && statSync(resolve(repo.localPath)).isDirectory() &&
-        (verification.type !== 'maven' || verification.scope === 'group' ||
-          statSync(resolve(repo.localPath, verification.buildFile)).isFile()))) return verifier;
+    if (!group.repositories.every(repo => repo.localPath && statSync(resolve(repo.localPath)).isDirectory()))
+      return undefined;
+    const groupBuild = verification.type === 'maven' && Boolean(group.searchRoot &&
+      isFile(resolve(group.searchRoot, verification.buildFile)));
+    if (verification.type === 'maven' && !groupBuild &&
+        !group.repositories.every(repo => isFile(resolve(repo.localPath!, verification.buildFile)))) return undefined;
+    return groupVerifier(verification, groupBuild);
   } catch { return undefined; }
-  return undefined;
-}
-export function configuredLocalVerification(repo: PlatformConfig['repositories'][number],
-  agentVerifyEnabled: boolean): boolean {
-  return Boolean(repo.localPath && repo.localChecks.length &&
-    (repo.verify?.mode === 'platform' || agentVerifyEnabled));
 }
 export function stage5PreflightRepositories(config: PlatformConfig,
   environment: NodeJS.ProcessEnv = process.env): PlatformConfig['repositories'] {

@@ -9,7 +9,7 @@ import { TasksPage } from './pages/tasks';
 import { SettingsPage } from './pages/settings';
 import { cx } from '@/utils/cx';
 
-type Config = { actorId: string; repoKeys: string[]; unverifiedRepoKeys?: string[]; stage5WritesEnabled?: boolean; manualCloneRoot?: string; projectGroups: {
+type Config = { actorId: string; repoKeys: string[]; unverifiedRepoKeys?: string[]; writableRepoKeys?: string[]; manualCloneRoot?: string; projectGroups: {
   projectKey: string; repoKeys: string[]; defaultRepoKey?: string }[]; roles: string[] };
 export default function App() {
   const [hash, setHash] = useState(location.hash || '#/');
@@ -27,7 +27,7 @@ export default function App() {
   const segments = hash.replace(/^#\//, '').split('/');
   const section = segments[0] === 'tasks' ? 'tasks' : segments[0] === 'new' ? 'new' : segments[0] === 'settings' ? 'settings' : 'overview';
   const page = segments[0] === 'tasks' && segments[1] ? <TaskDetailPage key={segments[1]} id={decodeURIComponent(segments[1])}
-    actorId={config.actorId} roles={config.roles} stage5WritesEnabled={config.stage5WritesEnabled === true}
+    actorId={config.actorId} roles={config.roles} writableRepoKeys={config.writableRepoKeys ?? []}
     manualCloneRoot={config.manualCloneRoot} initialTab={segments[2] === 'actions' ? 'actions' : 'overview'} />
     : segments[0] === 'tasks' ? <TasksPage repoKeys={config.repoKeys} canDelete={config.roles.includes('command')} />
     : segments[0] === 'events' && segments[1] ? <EventPage id={decodeURIComponent(segments[1])} repoKeys={config.repoKeys}

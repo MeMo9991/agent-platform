@@ -18,7 +18,8 @@ export function isBlockingReview(review: { verdict: 'pass' | 'block';
 
 export function decideAgentEvent(task: Task, run: Run, event: AgentEvent, hasPendingInput = false,
   previousReviewBlocks = 0, verificationConfigured = true,
-  developmentChecksRequired = verificationConfigured, functionalVerificationConfigured = false): WorkflowDecision {
+  developmentChecksRequired = verificationConfigured, functionalVerificationConfigured = false,
+  verificationDisabled = false): WorkflowDecision {
   if (run.taskId !== task.id || event.runId !== run.id || run.iteration !== task.iteration || run.status !== 'running')
     throw new Error('Agent event does not match the active Task and Run');
   if (event.kind === 'progress') return task.state === 'queued'
@@ -67,6 +68,7 @@ export function decideAgentEvent(task: Task, run: Run, event: AgentEvent, hasPen
   if (run.stage === 'investigate') return task.mandate.allowedActions.includes('edit')
     ? { state: 'developing', queueStage: 'develop' }
     : { state: 'waiting_human', needsScopeApproval: true };
+  if (run.stage === 'develop' && verificationDisabled) return { state: 'reviewing', queueStage: 'review' };
   if (run.stage === 'develop') return verificationConfigured
     ? { state: 'verifying', queueStage: 'verify' }
     : { state: 'waiting_human', needsManualDeliveryApproval: true,

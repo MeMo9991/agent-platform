@@ -13,7 +13,6 @@ export const executionAttestation = z.object({ verified: z.literal(true), runId:
 export const groupManifest = z.object({ projectKey: id, buildFile: id,
   buildFileSha256: z.string().regex(/^[a-f0-9]{64}$/), buildFileRef: id,
   changedModules: z.array(id).min(1).optional(),
-  changedTests: z.array(id).optional(),
   inputs: z.array(z.object({ repoKey: id, directory: id,
     sha: z.string().regex(/^[a-f0-9]{40}$/) })).min(1) });
 export type GroupManifest = z.infer<typeof groupManifest>;

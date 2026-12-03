@@ -8,23 +8,27 @@ export function qoderPatPath(): string {
     resolve(homedir(), '.config/agent-platform/qodercn.pat'));
 }
 
+function agentPatPath(kind: string): string {
+  return kind === 'qoder' ? qoderPatPath() : resolve(dirname(qoderPatPath()), `agent-${encodeURIComponent(kind)}.pat`);
+}
+
 function validatePat(token: string): string {
-  if (!/^[\x21-\x7e]{1,4096}$/.test(token)) throw new Error('Invalid QoderCN PAT');
+  if (!/^[\x21-\x7e]{1,4096}$/.test(token)) throw new Error('Invalid Agent PAT');
   return token;
 }
 
-export function readQoderPat(): string | undefined {
-  const path = qoderPatPath();
+export function readAgentPat(kind: string): string | undefined {
+  const path = agentPatPath(kind);
   const info = lstatSync(path, { throwIfNoEntry: false });
-  if (!info) return process.env.QODERCN_PERSONAL_ACCESS_TOKEN || undefined;
+  if (!info) return kind === 'qoder' ? process.env.QODERCN_PERSONAL_ACCESS_TOKEN || undefined : undefined;
   if (!info.isFile() || (info.mode & 0o777) !== 0o600 || info.uid !== process.getuid?.())
-    throw new Error('QoderCN PAT file must be owned by the current user and mode 0600');
+    throw new Error('Agent PAT file must be owned by the current user and mode 0600');
   return validatePat(readFileSync(path, 'utf8'));
 }
 
-export function writeQoderPat(token: string): void {
+export function writeAgentPat(kind: string, token: string): void {
   validatePat(token);
-  const path = qoderPatPath();
+  const path = agentPatPath(kind);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = resolve(dirname(path), `.${randomUUID()}.tmp`);
   try {
@@ -32,3 +36,5 @@ export function writeQoderPat(token: string): void {
     renameSync(temporary, path);
   } finally { rmSync(temporary, { force: true }); }
 }
+
+export const readQoderPat = (): string | undefined => readAgentPat('qoder');

@@ -16,15 +16,16 @@ export function createDeliveryRuntime(options: {
   git: DeliveryGit;
   policyVersion: string;
   reviewPolicy?: ResolvedReview;
+  verificationDisabledRepos?: ReadonlySet<string>;
   writableRepos: ReadonlySet<string>;
   reposWithCredentials: () => readonly string[];
 }) {
   const { store, kernel, repositories, hosts, writableRepos } = options;
   const delivery = createStage5OpenChange(store, kernel.submitInput, repositories, hosts,
-    options.workspace, options.policyVersion, options.git, writableRepos, options.reviewPolicy);
+    options.workspace, options.policyVersion, options.git, writableRepos, options.reviewPolicy, options.verificationDisabledRepos);
   function readableRepositories(): ReadonlySet<string> {
     try {
-      return new Set(options.reposWithCredentials().filter(repoKey => hosts[repoKey]?.readRequiredChecks));
+      return new Set(options.reposWithCredentials().filter(repoKey => hosts[repoKey]?.readChange));
     } catch (error) {
       console.error('Could not check code-host read access', error);
       return new Set();
@@ -32,7 +33,8 @@ export function createDeliveryRuntime(options: {
   }
   let readableRepos = readableRepositories();
   const requests = createDeliveryRequests(store, kernel.submitInput, delivery,
-    { writableRepos, readableRepos: () => readableRepos },
+    { writableRepos, readableRepos: () => readableRepos,
+      autoPrEnabled: repoKey => Boolean(repositories[repoKey]?.autoPr?.enabled) },
     (taskId, error) => console.error(`Code-host preflight failed for Task ${taskId}`, error));
   kernel.registerInputGroup(requests.handlers);
 

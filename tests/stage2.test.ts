@@ -1,6 +1,9 @@
+import { stringify } from 'yaml';
+import { createConfigFixture } from './config-fixture.js';
+import { readConfigDocuments } from '../src/configuration/documents.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,8 +13,7 @@ import { createDefectSource, defectMetadataFields, normalizeDefect, parseDefectC
 import { createDefectApiReaders } from '../src/event/sources/devops/client.js';
 import { createDevopsAttachmentReader } from '../src/event/sources/devops/attachment.js';
 import { pollSource } from '../src/event/poll.js';
-import { startConfiguredSchedules } from '../src/bootstrap/schedules/start-schedules.js';
-import { loadScheduleConfig } from '../src/bootstrap/schedules/scheduler.js';
+import { createScheduledRuntime } from '../src/bootstrap/schedules/start-schedules.js';
 
 const config = { sourceId: 'devops-assigned', businessProjectId: 4655971863, pageSize: 2 };
 const item = (id: number) => ({ id, subject: `缺陷 ${id}`, businessProjectId: config.businessProjectId,
@@ -178,22 +180,20 @@ test('DevOps image redirects only to its attachment host without forwarding cred
 });
 
 test('configured DevOps task starts and reads list and detail through the registered handler', async () => {
-  const scheduled = { ...loadScheduleConfig('config/schedules.json').tasks[0]!, enabled: true, runOnStart: true };
+  const scheduled = { ...createConfigFixture().schedules[0]!, businessProjectId: config.businessProjectId, enabled: true, runOnStart: true };
   assert.equal(scheduled.intervalSeconds, 300);
   const directory = mkdtempSync(join(tmpdir(), 'agent-platform-runtime-'));
   const repoPath = join(directory, 'repo');
   mkdirSync(repoPath);
   execFileSync('git', ['init', '-q', repoPath]);
   execFileSync('git', ['-C', repoPath, 'remote', 'add', 'origin', 'https://github.com/MeMo9991/agent-platform.git']);
-  const platform = JSON.parse(readFileSync('config/platform.json', 'utf8'));
+  const platform = createConfigFixture().platform;
   const repo = platform.projectGroups[0].repositories.pop();
   repo.localPath = repoPath;
   platform.projectGroups[1] = { projectKey: 'devops-project-cloudbom', repositories: [repo],
     defaultRepoKey: 'agent-platform', searchRoot: directory };
-  const platformPath = join(directory, 'platform.json');
-  writeFileSync(platformPath, JSON.stringify(platform));
-  const schedulePath = join(directory, 'schedules.json');
-  writeFileSync(schedulePath, JSON.stringify({ tasks: [scheduled] }));
+  const local = join(directory, 'local.yaml');
+  writeFileSync(local, stringify({ platform, schedules: [scheduled] }));
   const paths: string[] = [];
   const request: typeof fetch = async (input, init) => {
     const path = String(input).split('/').at(-1)!;
@@ -204,9 +204,10 @@ test('configured DevOps task starts and reads list and detail through the regist
       data: { pageNum: 1, pageSize: 10, total: 1, list: [item(11406133)] } } : detail(11406133));
   };
   try {
-    const runtime = startConfiguredSchedules({ platform: platformPath, schedules: schedulePath,
-      database: join(directory, 'events.sqlite3') }, async () => ({ Authorization: 'Bearer test-only' }),
-    error => { throw error; }, request);
+    const configured = readConfigDocuments({ local });
+    const runtime = createScheduledRuntime(join(directory, 'events.sqlite3'), configured.platform, configured.schedules,
+      async () => ({ Authorization: 'Bearer test-only' }), error => { throw error; }, request);
+    runtime.start();
     await runtime.stop();
     assert.equal(paths.length, 3);
     assert.deepEqual(paths.slice(0, 2), ['list', 'query']);

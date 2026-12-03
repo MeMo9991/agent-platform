@@ -20,7 +20,7 @@ test('project repository selection uses verified local repos, then defaults to t
     writeFileSync(join(path, file), 'class Test {}');
     execFileSync('git', ['-C', path, 'add', file]);
     return repositoryConfig.parse({ repoKey, provider: 'gitlab', hostUrl: 'https://git.example',
-      projectRef: repoKey, targetBranch: 'master', requiredChecks: [], credentialsRef: 'unconfigured', localPath: path });
+      projectRef: repoKey, targetBranch: 'master', credentialsRef: 'unconfigured', localPath: path });
   };
   try {
     const repos = [makeRepo('bommgmt', 'BomService.java'), makeRepo('partmgmt', 'PartService.java'),

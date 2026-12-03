@@ -13,12 +13,13 @@ import { createEventLoopWithFinder as createEventLoop } from './kernel-fixture.j
 import { planRoute } from '../src/agent/kernel/task-loop.js';
 import { createKernelCoordinator } from '../src/agent/kernel/coordinator.js';
 import { startLocalApi } from '../src/api/local.js';
+import { repositoryConfig } from '../src/repository-ci/model.js';
 import type { CodeHost } from '../src/repository-ci/model.js';
 
 const repo = { repoKey: 'agent-platform', provider: 'github' as const, hostUrl: 'https://github.com',
-  projectRef: 'team/repo', targetBranch: 'main', requiredChecks: ['verify'],
+  projectRef: 'team/repo', targetBranch: 'main',
   credentialsRef: 'env:TEST_TOKEN', localChecks: [],
-  autoPr: { enabled: true, allowedPrefixes: ['src/', 'tests/', 'web/src/'] as Array<'src/' | 'tests/' | 'web/src/'> } };
+  autoPr: { enabled: true } };
 const event = { id: 'event', sourceId: 'manual:agent-platform', externalId: '1', revision: '1',
   kind: 'manual_task', title: '修改 src/feature.ts', body: '修改 src/feature.ts',
   repoKey: 'agent-platform', attachments: [], metaData: {},
@@ -37,10 +38,14 @@ test('automatic development requires explicit code-change intent and the first t
   assert.equal(autoPrMandate({ ...event, sourceId: 'manual:other', repoKey: 'other' },
     { ...repo, repoKey: 'other' }, 'v1')?.authority.kind, 'auto_pr');
   assert.equal(autoPrMandate(event, { ...repo, autoPr: { ...repo.autoPr, enabled: false } }, 'v1'), undefined);
-  assert.equal(autoPrPathsAllowed(['src/feature.ts', 'tests/feature.test.ts'], repo), true);
-  for (const path of ['README.md', 'src/auth.ts', 'src/authorization/gate.ts',
-    'src/security/check.ts', 'src/release.ts', '.github/workflows/verify.yml'])
-    assert.equal(autoPrPathsAllowed([path], repo), false, path);
+  assert.equal(autoPrPathsAllowed(['src/feature.ts', 'tests/feature.test.ts']), true);
+  assert.equal(autoPrPathsAllowed(['README.md', 'docs/guide.md', 'packages/app/index.ts']), true);
+  assert.equal(autoPrPathsAllowed([]), false);
+  assert.equal(repositoryConfig.safeParse({ ...repo, autoPr: { enabled: true, allowedPrefixes: ['src/'] } }).success, false);
+  for (const path of ['src/auth.ts', 'src/authorization/gate.ts',
+    'src/security/check.ts', 'src/release.ts', '.github/workflows/verify.yml', '.gitlab-ci.yml',
+    '../outside.ts', '/tmp/outside.ts', 'src/../outside.ts', 'src//invalid.ts', 'src/./invalid.ts', 'src\\outside.ts'])
+    assert.equal(autoPrPathsAllowed([path]), false, path);
   assert.equal(autoPrDiffAllowed('+const apiKey = "fixture";\n'), false);
   assert.equal(autoPrDiffAllowed('+export const feature = 2;\n'), true);
 });
@@ -159,9 +164,9 @@ for (const authority of ['legacy', 'automatic', 'manual'] as const) test(`verifi
     let pushes = 0;
     const customTitle = authority === 'manual' ? 'BOM-11480050 修复增量计算路线' : undefined;
     const host: CodeHost = { repoKey: repo.repoKey, provider: 'github',
-      async readTarget() { return targetSha; }, async readChecks() { return []; },
+      async readTarget() { return targetSha; },
       async readBranch() { return undefined; },
-      async readRequiredChecks() { return ['verify']; }, async findChangeByBranch() { return undefined; },
+      async findChangeByBranch() { return undefined; },
       async openChange(input) {
         assert.equal(input.title, customTitle ?? fixture.title);
         assert.equal(input.sourceSha, sourceSha);

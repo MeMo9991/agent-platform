@@ -60,15 +60,23 @@ test('scheduled delivery is independent of source and skips rejected or started 
     };
     const onError = (_taskId: string, error: unknown) => { throw error; };
     const writable = new Set<string>();
+    let autoPrEnabled = false;
     const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
     const requests = createDeliveryRequests(store, coordinator.submitInput, delivery,
-      { readableRepos: () => writable, writableRepos: writable }, onError);
+      { autoPrEnabled: () => autoPrEnabled, readableRepos: () => writable, writableRepos: writable }, onError);
     coordinator.registerInputGroup(requests.handlers);
     requests.schedule(at);
     coordinator.processPending();
     assert.equal(await requests.processNext(), false);
     assert.deepEqual(calls, []);
     writable.add('repo');
+    requests.schedule(new Date(Date.parse(at) - 2 * deliveryScheduleIntervalMs).toISOString());
+    coordinator.processPending();
+    assert.equal(await requests.processNext(), false);
+    assert.throws(() => requests.requestDelivery('task', version, 'prepare', 'owner'), /disabled.*manually/);
+    assert.throws(() => requests.requestDelivery('task', version, 'open', 'owner'), /disabled.*manually/);
+    assert.deepEqual(calls, []);
+    autoPrEnabled = true;
     const slotStart = Math.floor(Date.parse(at) / deliveryScheduleIntervalMs) * deliveryScheduleIntervalMs + deliveryScheduleIntervalMs;
     const scheduledAt = new Date(slotStart).toISOString();
     assert.throws(() => coordinator.submitInput(createInput('delivery_scheduled', { scheduledAt }, 'test')),
@@ -81,6 +89,11 @@ test('scheduled delivery is independent of source and skips rejected or started 
     assert.equal(await requests.processNext(), true);
     assert.equal(await requests.processNext(), false);
     assert.deepEqual(calls, ['prepare', 'submit']);
+    store.enqueueDeliveryWork({ id: 'disabled-pending', taskId: 'task', expectedVersion: version, operation: 'scheduled_open' });
+    autoPrEnabled = false;
+    await assert.rejects(requests.processNext(), /disabled.*manually/);
+    assert.deepEqual(calls, ['prepare', 'submit']);
+    autoPrEnabled = true;
     requests.schedule(new Date(Date.parse(scheduledAt) + 30_000).toISOString());
     coordinator.processPending();
     const interrupted = store.claimDeliveryWork()!;
@@ -107,8 +120,8 @@ test('scheduled delivery is independent of source and skips rejected or started 
     store.saveRecord({ id: 'later-approved', taskId: 'task', kind: 'approval_request', status: 'approved', request, at });
     assert.equal(eligible(), true);
     const repo = { repoKey: 'repo', provider: 'gitlab', hostUrl: 'https://gitlab.example', projectRef: 'team/repo',
-      targetBranch: 'main', credentialsRef: 'env:TEST_TOKEN', requiredChecks: [], localChecks: [],
-      autoPr: { enabled: true, allowedPrefixes: [] } };
+      targetBranch: 'main', credentialsRef: 'env:TEST_TOKEN', localChecks: [],
+      autoPr: { enabled: true } };
     const deliveryKernel = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
     const runtime = createDeliveryRuntime({ store, kernel: deliveryKernel, repositories: { repo }, hosts: {},
       workspace: { async prepare() { throw new Error('No clone expected'); }, async verifyAfterChecks() {} },
@@ -141,9 +154,9 @@ test('scheduled observation keeps running with read access and external writes d
     const unexpected = async (): Promise<never> => { throw new Error('Only read-only status is expected'); };
     const requests = createDeliveryRequests(store, coordinator.submitInput, {
       async status(taskId) { observed.push(taskId); return { subjectSha: sha, targetSha: sha, changeId: '1',
-        state: 'open', gate: 'ready', requiredChecks: [], checks: [], ready: true }; },
+        state: 'open', gate: 'ready', ready: true }; },
       prepare: unexpected, submitOpen: unexpected, reconcileOpen: unexpected, prepareMerge: unexpected, observeManualMerge: unexpected,
-    }, { readableRepos: () => readableRepos, writableRepos: new Set() },
+    }, { autoPrEnabled: () => true, readableRepos: () => readableRepos, writableRepos: new Set() },
     (_taskId, error) => { throw error; });
     coordinator.registerInputGroup(requests.handlers);
     requests.schedule(at);
@@ -197,10 +210,9 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
     store.saveRecord({ id: 'review-record', taskId: 'task', runId: 'review', kind: 'review',
       iteration: 1, subjectSha: sourceSha, verdict: 'pass', findings: [], at });
     const repo = { repoKey: 'repo', provider: 'github' as const, hostUrl: 'https://github.com',
-      projectRef: 'team/repo', targetBranch: 'main', requiredChecks: ['verify'],
-      credentialsRef: 'env:TEST_TOKEN', localChecks: [] };
+      projectRef: 'team/repo', targetBranch: 'main',
+      credentialsRef: 'env:TEST_TOKEN', localChecks: [], autoPr: { enabled: true }, sensitivePaths: ['private/'] };
     let currentTarget = target;
-    let platformRequired = ['verify'];
     let existingChange: Awaited<ReturnType<NonNullable<CodeHost['findChangeByBranch']>>>;
     let pushedSha: string | undefined;
     let failCreate = false;
@@ -209,8 +221,8 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
     let hostReads = 0;
     const approvalIntents: unknown[] = [];
     const host: CodeHost = { repoKey: 'repo', provider: 'github',
-      async readTarget() { return currentTarget; }, async readChecks() { return []; },
-      async readRequiredChecks() { return platformRequired; },
+      async readTarget() { return currentTarget; },
+
       async findChangeByBranch() { return existingChange; },
       async readBranch() { return pushedSha; },
       async approveChange() {
@@ -222,8 +234,7 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
         sourceSha, targetSha: currentTarget }; return existingChange; },
       async readChange(change) { hostReads++; return { change: { ...change, sourceSha: snapshotSource, targetSha: currentTarget },
         state: 'open', sourceSha: snapshotSource, targetSha: currentTarget, gate: 'ready',
-        checks: [{ repoKey: 'repo', commitSha: sourceSha, name: 'verify',
-          status: 'completed', conclusion: 'success' }], observedAt: observedAt ?? new Date().toISOString() }; },
+        observedAt: observedAt ?? new Date().toISOString() }; },
       async merge() { throw new Error('No merge expected'); } };
     let pushes = 0;
     const writableRepos = new Set(['other-repo']);
@@ -250,18 +261,15 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_record WHERE kind='approval_request'").get()?.n, 0);
     assert.equal(pushes, 0);
     targetDiffValid = true;
-    repo.requiredChecks = [];
-    platformRequired = [];
     const request = await service.prepare('task', version());
     assert.equal(request.kind, 'action_request');
-    repo.requiredChecks = ['verify'];
-    platformRequired = ['verify'];
     assert.equal(request.sourceSha, sourceSha);
     assert.equal(request.targetSha, target);
     assert.equal(store.getTask('task')?.state, 'waiting_human');
     await coordinator.onSignal({ kind: 'human_response', response: { kind: 'approval_decision',
       value: { requestId: request.requestId!, decision: 'approve', actor: { kind: 'human', id: 'owner' },
         at, idempotencyKey: 'approve' } } });
+    repo.sensitivePaths = ['protected/'];
     const rebound = await service.prepare('task', version());
     assert.equal(rebound.kind, 'action_request', 'Repository policy changes require a fresh bound approval');
     await coordinator.onSignal({ kind: 'human_response', response: { kind: 'approval_decision',
@@ -276,7 +284,7 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
     writableRepos.add(repo.repoKey);
     const createRequests = () => {
       const requests = createDeliveryRequests(store, coordinator.submitInput, service,
-        { readableRepos: () => writableRepos, writableRepos },
+        { autoPrEnabled: () => true, readableRepos: () => writableRepos, writableRepos },
         (_taskId, error) => { throw error; });
       coordinator.registerInputGroup(requests.handlers);
       return requests;
@@ -285,7 +293,7 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
     const credentialFile = join(directory, 'credential');
     const api = await startLocalApi(store, coordinator, { credentialFile, actorId: 'owner', roles: ['command'],
       dashboard: { actorId: 'owner', repoKeys: ['repo'], imageDirectory: directory, attachmentReaders: {},
-        requestDelivery: requests.requestDelivery, stage5WritesEnabled: true } });
+        requestDelivery: requests.requestDelivery, writableRepoKeys: ['repo'] } });
     try {
       const taskUrl = `http://127.0.0.1:${api.port}/api/tasks/task`;
       const headers = { authorization: `Bearer ${readFileSync(credentialFile, 'utf8')}`, 'content-type': 'application/json' };
@@ -396,14 +404,7 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
       assert.equal(hostReads, readsBefore + 1);
     } finally { await ciApi.stop(); }
     observedAt = undefined;
-    repo.requiredChecks = [];
-    platformRequired = [];
     assert.equal((await service.status('task')).ready, true);
-    repo.requiredChecks = ['verify'];
-    platformRequired = ['verify'];
-    platformRequired = ['verify', 'security'];
-    assert.equal((await service.status('task')).ready, false);
-    platformRequired = ['verify'];
     const mergeScope = await service.prepareMerge('task', version());
     assert.equal(mergeScope.kind, 'scope_request');
     await coordinator.onSignal({ kind: 'human_response', response: { kind: 'approval_decision',
@@ -535,23 +536,23 @@ test('PR/MR reconciliation through the API uses read access and only accepts the
       status: 'uncertain', idempotencyKey: 'open', at, request: { repoKey: 'repo', sourceSha, targetSha,
         sourceBranch: 'agent-platform/task', targetBranch: 'main', policyVersion: 'v1' } });
     const repo = { repoKey: 'repo', provider: 'github' as const, hostUrl: 'https://github.com',
-      projectRef: 'team/repo', targetBranch: 'main', requiredChecks: ['verify'],
+      projectRef: 'team/repo', targetBranch: 'main',
       credentialsRef: 'env:TEST_TOKEN', localChecks: [] };
     const change = { id: '42', provider: 'github', repoKey: 'repo', sourceSha, targetSha };
     let found: typeof change | undefined;
     const neverCalled = async (): Promise<never> => { throw new Error('Unexpected external action'); };
-    const host: CodeHost = { repoKey: 'repo', provider: 'github', readChecks: neverCalled,
+    const host: CodeHost = { repoKey: 'repo', provider: 'github',
       openChange: neverCalled, approveChange: neverCalled, merge: neverCalled,
       async findChangeByBranch(branch) { assert.equal(branch, 'agent-platform/task'); return found; },
       async readChange(change) { return { change, state: 'open', sourceSha, targetSha,
-        gate: 'ready', checks: [], observedAt: at }; } };
+        gate: 'ready', observedAt: at }; } };
     const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
     const writableRepos = new Set<string>();
     const service = createStage5OpenChange(store, coordinator.submitInput, { repo }, { repo: host },
       { prepare: neverCalled }, 'v1', { readDiff: neverCalled, pushBranch: neverCalled, fetchTarget: neverCalled, verifyTargetDiff: neverCalled }, writableRepos);
     const readableRepos = new Set(['repo']);
     const requests = createDeliveryRequests(store, coordinator.submitInput, service,
-      { readableRepos: () => readableRepos, writableRepos }, (_taskId, error) => { throw error; });
+      { autoPrEnabled: () => true, readableRepos: () => readableRepos, writableRepos }, (_taskId, error) => { throw error; });
     coordinator.registerInputGroup(requests.handlers);
     assert.equal(await service.reconcileOpen('task'), 'uncertain');
     found = { ...change, targetSha: 'c'.repeat(40) };
@@ -561,7 +562,7 @@ test('PR/MR reconciliation through the API uses read access and only accepts the
     const credentialFile = join(directory, 'credential');
     const api = await startLocalApi(store, coordinator, { credentialFile, actorId: 'owner', roles: ['command'],
       dashboard: { actorId: 'owner', repoKeys: ['repo'], imageDirectory: directory, attachmentReaders: {},
-        requestDelivery: requests.requestDelivery, stage5WritesEnabled: false } });
+        requestDelivery: requests.requestDelivery, writableRepoKeys: [] } });
     try {
       const response = await fetch(`http://127.0.0.1:${api.port}/api/tasks/task/open-change/reconcile`, {
         method: 'POST', headers: { authorization: `Bearer ${readFileSync(credentialFile, 'utf8')}`, 'content-type': 'application/json' },
@@ -691,18 +692,18 @@ test('manual merge advances only after the platform proves the approved target p
       request: { repoKey: 'repo', targetBranch: 'main', sourceSha, targetSha,
         changeId: '42', policyVersion: 'v1' } });
     const repo = { repoKey: 'repo', provider: 'github' as const, hostUrl: 'https://github.com',
-      projectRef: 'team/repo', targetBranch: 'main', requiredChecks: ['verify'],
+      projectRef: 'team/repo', targetBranch: 'main',
       credentialsRef: 'env:TEST_TOKEN', localChecks: [] };
     let parent = 'd'.repeat(40);
-    const host: CodeHost = { repoKey: 'repo', provider: 'github', async readChecks() { return []; },
+    const host: CodeHost = { repoKey: 'repo', provider: 'github',
       async openChange() { throw new Error('No write expected'); }, async merge() { throw new Error('No merge expected'); },
       async readChange(change) { return { change, state: 'merged', sourceSha,
-        targetSha: mergedSha, mergedSha, preMergeTargetSha: parent, checks: [], gate: 'ready', observedAt: at }; } };
+        targetSha: mergedSha, mergedSha, preMergeTargetSha: parent, gate: 'ready', observedAt: at }; } };
     const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo'], {}, () => false);
     const service = createStage5OpenChange(store, coordinator.submitInput, { repo }, { repo: host },
       { async prepare() { throw new Error('No clone expected'); } }, 'v1', gitDelivery, new Set());
     const requests = createDeliveryRequests(store, coordinator.submitInput, service,
-      { readableRepos: () => new Set(['repo']), writableRepos: new Set() },
+      { autoPrEnabled: () => true, readableRepos: () => new Set(['repo']), writableRepos: new Set() },
       (_taskId, error) => { throw error; });
     coordinator.registerInputGroup(requests.handlers);
     requests.requestDelivery('task', store.taskVersion('task')!, 'merge_observe', 'owner');

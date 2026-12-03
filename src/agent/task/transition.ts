@@ -6,7 +6,7 @@ const next: Partial<Record<TaskState, TaskState[]>> = {
   new: ['triaged', 'cancelled', 'closed'], triaged: ['queued', 'waiting_human', 'cancelled', 'closed'],
   queued: ['investigating', 'developing', 'verifying', 'reviewing', 'waiting_human', 'paused', 'blocked', 'cancelled', 'closed'],
   investigating: ['developing', 'waiting_human', 'blocked', 'failed', 'cancelled', 'closed'],
-  developing: ['verifying', 'waiting_human', 'blocked', 'failed', 'cancelled', 'closed'],
+  developing: ['verifying', 'reviewing', 'waiting_human', 'blocked', 'failed', 'cancelled', 'closed'],
   verifying: ['reviewing', 'developing', 'waiting_human', 'blocked', 'failed', 'closed'],
   reviewing: ['ready_to_merge', 'developing', 'waiting_human', 'blocked', 'closed'],
   ready_to_merge: ['merging', 'waiting_human', 'blocked', 'closed'],

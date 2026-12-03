@@ -1,9 +1,4 @@
-import { readFileSync } from 'node:fs';
 import { scheduleConfig, type ScheduleConfig, type TaskHandler } from '../../configuration/schedules.js';
-
-export function loadScheduleConfig(path: string): ScheduleConfig {
-  return scheduleConfig.parse(JSON.parse(readFileSync(path, 'utf8')));
-}
 
 export function startSchedules(config: ScheduleConfig, handlers: Readonly<Record<string, TaskHandler | undefined>>,
   onError: (taskId: string, error: unknown) => void): () => Promise<void> {

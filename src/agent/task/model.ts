@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { actorRef, evidenceRef, id, timestamp } from '../../shared/model.js';
-import { checkResult } from '../../repository-ci/model.js';
 
 export const action = z.enum(['investigate', 'edit', 'open_pr', 'merge', 'release', 'rollback']);
 export const mandate = z.object({ sourceEventId: id, repoKey: id, goal: id, allowedActions: z.array(action),
@@ -86,7 +85,6 @@ export const taskRecord = z.discriminatedUnion('kind', [
   recordBase.extend({ kind: z.literal('group_verification'), subjectSha: id,
     projectKey: id, buildFile: id, buildFileSha256: id, buildFileRef: id,
     changedModules: z.array(id).min(1).optional(),
-    changedTests: z.array(id).optional(),
     inputs: z.array(z.object({ repoKey: id, directory: id, sha: id })) }),
   recordBase.extend({ kind: z.literal('functional_verification'), runId: id,
     subjectSha: z.string().regex(/^[a-f0-9]{40}$/), verdict: z.enum(['pass', 'fail', 'unverifiable']),
@@ -94,8 +92,7 @@ export const taskRecord = z.discriminatedUnion('kind', [
   recordBase.extend({ kind: z.literal('ci'), subjectSha: id, targetSha: id,
     changeId: id, state: z.enum(['open', 'merged', 'closed', 'unknown']),
     mergedSha: id.optional(), preMergeTargetSha: id.optional(), mergeVerified: z.boolean().optional(),
-    gate: z.enum(['ready', 'blocked', 'unknown']), ready: z.boolean(),
-    requiredChecks: z.array(id), checks: z.array(checkResult) }),
+    gate: z.enum(['ready', 'blocked', 'unknown']), ready: z.boolean() }),
   recordBase.extend({ kind: z.literal('external_approval'), subjectSha: id, changeId: id, effectId: id,
     targetSha: id.optional(), status: z.enum(['pending', 'confirmed', 'uncertain', 'skipped']) }),
   recordBase.extend({ kind: z.literal('review'), iteration: z.number().int().positive().optional(),
