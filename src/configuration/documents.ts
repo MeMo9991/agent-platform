@@ -23,8 +23,7 @@ const localConfig = z.strictObject({
 });
 
 const defaultInteraction = {
-  actorId: 'local-owner', roles: ['answer', 'route', 'approve', 'reopen', 'submit', 'command', 'configure'],
-  credentialFile: '~/.config/agent-platform/local-api.token', port: 8765,
+  actorId: 'local-owner', port: 8765,
 };
 
 export function readOptionalFile(path: string): string | undefined {

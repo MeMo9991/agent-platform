@@ -69,8 +69,6 @@ test('write sandbox on the current account cannot read platform credentials or w
         temporaryPath: temporary, qoderConfigPath: qoderConfig,
         qoderLinkDirectory: qoderLink, homePath: home, mode: 'write' });
       writeFileSync(profilePath, profile);
-      const localToken = resolve(home, '.config/agent-platform/local-api.token');
-      if (existsSync(localToken)) assert.notEqual(run('/bin/cat', [localToken]), 0);
       const qoderSettings = resolve(qoderConfig, 'settings.json');
       if (existsSync(qoderSettings)) {
         assert.notEqual(run('/bin/cat', [qoderSettings]), 0);
@@ -103,7 +101,6 @@ test('write attestation binds human edit scope and launches Qoder with only its 
     execFileSync('git', ['-C', clone, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
       'commit', '-qm', 'base']);
     writeFileSync(join(home, '.qoder-cn', 'settings.json'), '{}');
-    writeFileSync(join(home, '.config', 'agent-platform', 'local-api.token'), 'fixture-local-only');
     writeFileSync(qoder, `#!/bin/sh
 [ "$1" = --config-dir ] || exit 29
 [ -f "$2/settings.json" ] || exit 30
@@ -112,7 +109,6 @@ test('write attestation binds human edit scope and launches Qoder with only its 
 [ "$QODERCN_PERSONAL_ACCESS_TOKEN" = fixture-only ] || exit 21
 [ -z "$AGENT_PLATFORM_GITHUB_TOKEN" ] || exit 22
 /bin/cat "${home}/.qoder-cn/settings.json" >/dev/null 2>&1 && exit 23
-/bin/cat "${home}/.config/agent-platform/local-api.token" >/dev/null 2>&1 && exit 26
 /bin/cat "${home}/.config/agent-platform/qodercn.pat" >/dev/null 2>&1 && exit 32
 /usr/bin/touch "${outside}/escape" 2>/dev/null && exit 24
 printf 'after\n' > "$PWD/file.txt" || exit 25

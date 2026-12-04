@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
@@ -10,7 +10,7 @@ import { startLocalApi } from '../src/api/local.js';
 import { createWorkerManager } from '../src/agent/worker/manager.js';
 import { investigationMandate } from '../src/authorization/model.js';
 
-test('local API binds human identity and validates current approval and answer', async () => {
+test('local API records its audit actor without authentication and validates approval and answer', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'agent-platform-api-'));
   const store = new SqliteStore(':memory:', { sample: [] });
   let api: Awaited<ReturnType<typeof startLocalApi>> | undefined;
@@ -30,16 +30,14 @@ test('local API binds human identity and validates current approval and answer',
         authority: { kind: 'human_approval', approvalRef: 'approval-1' } } });
     const coordinator = createKernelCoordinator(store, { sample: 'agent-platform' }, 'p1', 'fixture',
       'qoder', ['agent-platform']);
-    api = await startLocalApi(store, coordinator, { credentialFile: join(directory, 'credential'), actorId: 'local-owner',
-      roles: ['approve', 'answer', 'route'] });
+    api = await startLocalApi(store, coordinator, { actorId: 'local-owner' });
     const url = `http://127.0.0.1:${api.port}/approvals`;
-    const credential = readFileSync(join(directory, 'credential'), 'utf8');
-    assert.equal(statSync(join(directory, 'credential')).mode & 0o077, 0);
+
     const reviewEvent = store.accept({ sourceId: 'sample', externalId: 'review', revision: '1', kind: 'bug',
       title: 'Other repository', body: 'Unknown', repoKey: 'other-repo', attachments: [], metaData: {} });
     coordinator.processPending();
     const routeResponse = await fetch(`http://127.0.0.1:${api.port}/routes`, { method: 'POST',
-      headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ choice: 'ignored', eventId: reviewEvent.eventId,
         idempotencyKey: 'route-review-1', reason: 'Out of scope' }) });
     assert.equal(routeResponse.status, 200);
@@ -52,15 +50,14 @@ test('local API binds human identity and validates current approval and answer',
     coordinator.processPending();
     assert.equal(store.get(relatedEvent.eventId)?.status, 'needs_human');
     const relatedResponse = await fetch(`http://127.0.0.1:${api.port}/routes`, { method: 'POST',
-      headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ choice: 'new_task', eventId: relatedEvent.eventId, repoKey: 'agent-platform',
         parentTaskId: taskId, idempotencyKey: 'route-related-1', reason: 'Investigate separately' }) });
     assert.equal(relatedResponse.status, 200);
     const relatedTaskId = (await relatedResponse.json() as { taskId: string }).taskId;
     assert.equal(store.getTask(relatedTaskId)?.parentTaskId, taskId);
-    const send = (body: unknown, token = credential) => fetch(url, { method: 'POST', headers: {
-      authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
-    assert.equal((await send({ requestId: 'approval-1', decision: 'approve', idempotencyKey: 'k1' }, 'wrong')).status, 401);
+    const send = (body: unknown) => fetch(url, { method: 'POST', headers: {
+      'content-type': 'application/json' }, body: JSON.stringify(body) });
     assert.equal((await send({ requestId: 'approval-1', decision: 'approve', idempotencyKey: 'k1',
       actor: { kind: 'human', id: 'attacker' } })).status, 409);
     assert.equal((await send({ requestId: 'approval-1', decision: 'approve', idempotencyKey: 'k1' })).status, 200);
@@ -80,7 +77,7 @@ test('local API binds human identity and validates current approval and answer',
     const answerUrl = `http://127.0.0.1:${api.port}/answers`;
     const answerBody = { questionId: 'q1', content: 'Yes', idempotencyKey: 'answer-1' };
     const postAnswer = (value: unknown) => fetch(answerUrl, { method: 'POST',
-      headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' }, body: JSON.stringify(value) });
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify(value) });
     assert.equal((await postAnswer(answerBody)).status, 409);
     store.replaceRun({ ...store.getRun(developId)!, questionTerminationVerified: true }, 'waiting_human');
     assert.equal((await postAnswer(answerBody)).status, 200);
@@ -166,19 +163,17 @@ for (const conclusionFails of [false, true]) test(`local API reopens a closed Ta
       targetKey: 'related-issue', mode: 'handle' });
     const coordinator = createKernelCoordinator(store, { sample: 'agent-platform' }, 'p1', 'fixture',
       'qoder', ['agent-platform']);
-    api = await startLocalApi(store, coordinator, { credentialFile: join(directory, 'credential'),
-      actorId: 'local-owner', roles: ['reopen', 'approve'] });
-    const credential = readFileSync(join(directory, 'credential'), 'utf8');
+    api = await startLocalApi(store, coordinator, { actorId: 'local-owner' });
+
     const inbox = async () => (await (await fetch(`http://127.0.0.1:${api!.port}/inbox`, {
-      headers: { authorization: `Bearer ${credential}` } })).json() as { requests: Array<{ id: string }> }).requests;
+      headers: { } })).json() as { requests: Array<{ id: string }> }).requests;
     assert.deepEqual((await inbox()).map(item => item.id), ['related-scope-request']);
-    const post = (body: unknown, token = credential) => fetch(`http://127.0.0.1:${api!.port}/tasks/reopen`, {
-      method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    const post = (body: unknown) => fetch(`http://127.0.0.1:${api!.port}/tasks/reopen`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body) });
     const decision = { taskId: 'old-task', relatedTaskId: 'related-task', evidenceRunId: 'evidence-run',
       evidenceRecordId: 'evidence-report', finding: 'original_defect_reproduced', reviewedSha,
       expectedIteration: 1, expectedUpdatedAt: at, idempotencyKey: 'reopen-1', reason: 'Reviewed reproduction' };
-    assert.equal((await post(decision, 'wrong')).status, 401);
     assert.equal((await post({ ...decision, actor: { kind: 'human', id: 'attacker' } })).status, 409);
     assert.equal((await post({ ...decision, evidenceRecordId: 'old-release' })).status, 409);
     assert.equal((await post({ ...decision, reviewedSha: 'c'.repeat(40) })).status, 409);
@@ -218,7 +213,7 @@ for (const conclusionFails of [false, true]) test(`local API reopens a closed Ta
     }
     assert.deepEqual(await inbox(), []);
     const staleApproval = await fetch(`http://127.0.0.1:${api.port}/approvals`, { method: 'POST',
-      headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ requestId: 'related-scope-request', decision: 'approve',
         idempotencyKey: 'late-approval' }) });
     assert.equal(staleApproval.status, 409);

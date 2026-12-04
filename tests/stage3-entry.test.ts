@@ -120,7 +120,7 @@ test('an unreachable code host disables external delivery without taking down th
     const config = join(directory, 'config');
     mkdirSync(config);
     writeFileSync(join(config, 'local.yaml'), JSON.stringify({
-      platform: { interaction: { port, credentialFile: join(directory, 'local.token') },
+      platform: { interaction: { port },
         projectGroups: [{ projectKey: 'unreachable-project', autoPr: { enabled: true },
           repositories: [{ repoKey: 'unreachable-host', provider: 'gitlab', hostUrl: 'https://git.example',
             projectRef: 'team/app', targetBranch: 'main', credentialsRef: 'env:FIXTURE_GITLAB_TOKEN' }] }],

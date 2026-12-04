@@ -7,7 +7,7 @@ import { submitWorkerReport, createKernelCoordinator } from './kernel-fixture.js
 import { startLocalApi } from '../src/api/local.js';
 import { submitLocalTaskCommand } from '../src/agent/kernel/task-control.js';
 import { parseReviewOutput } from '../src/agent/worker/manager.js';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -280,25 +280,24 @@ test('review resolution API binds the approver identity and current Task version
     assert.equal(store.countReviewBlocks('task', 1), 3);
     assert.equal(store.latestReviewedSha('task'), undefined);
     const reviewId = store.latestReview('task')!.id;
-    api = await startLocalApi(store, coordinator, { credentialFile: join(directory, 'credential'),
-      actorId: 'local-owner', roles: ['approve', 'command'], dashboard: { actorId: 'local-owner',
+    api = await startLocalApi(store, coordinator, { actorId: 'local-owner', dashboard: { actorId: 'local-owner',
         repoKeys: ['repo'], imageDirectory: directory, attachmentReaders: {},
         requestDelivery() { writes++; return 'queued'; } } });
-    const token = readFileSync(join(directory, 'credential'), 'utf8');
+
     const blockedWrite = await fetch(`http://127.0.0.1:${api.port}/api/tasks/task/open-change/execute`,
-      { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      { method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ expectedVersion: 1 }) });
     assert.equal(blockedWrite.status, 409);
     assert.equal(writes, 0);
     const url = `http://127.0.0.1:${api.port}/api/tasks/task/review-resolutions`;
     const send = (value: unknown) => fetch(url, { method: 'POST', headers: {
-      authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(value) });
+      'content-type': 'application/json' }, body: JSON.stringify(value) });
     const input = { expectedVersion: Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('task')?.version),
       reviewRecordId: reviewId, findingIndex: 0, subjectSha: 'a'.repeat(40),
       disposition: 'false_positive', reason: 'Verified cited line', idempotencyKey: 'decision' };
     assert.equal((await send(input)).status, 409);
     const publish = (value: unknown) => fetch(`http://127.0.0.1:${api!.port}/api/tasks/task/review-findings`,
-      { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      { method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify(value) });
     const publication = { expectedVersion: input.expectedVersion, reviewRecordId: reviewId,
       findingIndex: 0, subjectSha: input.subjectSha, file: 'src/a.ts', severity: 'high',
@@ -306,8 +305,7 @@ test('review resolution API binds the approver identity and current Task version
     assert.equal((await publish({ ...publication, findingIndex: 1 })).status, 409);
     assert.equal((await publish({ ...publication, subjectSha: 'b'.repeat(40) })).status, 409);
     assert.equal((await publish(publication)).status, 200);
-    const detail = await fetch(`http://127.0.0.1:${api.port}/api/tasks/task`,
-      { headers: { authorization: `Bearer ${token}` } }).then(response => response.json()) as { records: Record<string, unknown>[] };
+    const detail = await fetch(`http://127.0.0.1:${api.port}/api/tasks/task`).then(response => response.json()) as { records: Record<string, unknown>[] };
     assert.equal(detail.records.find(record => record.id === reviewId)?.findings, undefined);
     const shown = detail.records.find(record => record.kind === 'review_finding_publication');
     assert.equal(shown?.reviewRecordId, reviewId);
@@ -392,10 +390,9 @@ test('approval API saves a custom PR title and binds idempotent retries to that 
     store.saveApprovalRequest({ kind: 'action', id: 'request', taskId: 'task', action: 'open_pr',
       sourceSha, reviewRecordId: 'review', targetBranch: 'main', targetSha, policyVersion: 'v1' });
     const coordinator = createKernelCoordinator(store, {}, 'v1', 'fixture', 'qoder', ['repo']);
-    const credentialFile = join(directory, 'token');
-    server = await startLocalApi(store, coordinator, { credentialFile, actorId: 'owner', roles: ['approve'],
-      dashboard: { actorId: 'owner', repoKeys: ['repo'], imageDirectory: join(directory, 'images') } });
-    const headers = { authorization: `Bearer ${readFileSync(credentialFile, 'utf8').trim()}`, 'content-type': 'application/json' };
+
+    server = await startLocalApi(store, coordinator, { actorId: 'owner', dashboard: { actorId: 'owner', repoKeys: ['repo'], imageDirectory: join(directory, 'images') } });
+    const headers = { 'content-type': 'application/json' };
     const version = store.taskVersion('task');
     const send = (decision: string, changeTitle: string) => fetch(`http://127.0.0.1:${server!.port}/api/tasks/task/approvals`, {
       method: 'POST', headers, body: JSON.stringify({ expectedVersion: version,

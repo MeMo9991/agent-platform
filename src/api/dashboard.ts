@@ -246,7 +246,7 @@ export type DashboardOptions = { actorId: string; repoKeys: readonly string[];
   writableRepoKeys?: readonly string[] };
 
 export async function handleDashboard(request: IncomingMessage, response: ServerResponse, store: SqliteStore,
-  coordinator: KernelCoordinator, options: DashboardOptions, roles: readonly string[]): Promise<boolean> {
+  coordinator: KernelCoordinator, options: DashboardOptions): Promise<boolean> {
   const url = new URL(request.url ?? '/', 'http://127.0.0.1');
   const path = url.pathname;
   if (!path.startsWith('/api/')) return false;
@@ -256,18 +256,17 @@ export async function handleDashboard(request: IncomingMessage, response: Server
         unverifiedRepoKeys: options.unverifiedRepoKeys ?? [],
         projectGroups: Object.entries(options.projectGroups ?? {}).map(([projectKey, group]) =>
           ({ projectKey, repoKeys: group.repoKeys, defaultRepoKey: group.defaultRepoKey })),
-        roles,
-        manualCloneRoot: roles.includes('command') ? options.manualCloneRoot : undefined,
+        manualCloneRoot: options.manualCloneRoot,
         writableRepoKeys: options.writableRepoKeys ?? [] }); return true;
     }
     if (path === '/api/settings' && request.method === 'GET') {
-      if (!roles.includes('configure') || !options.settingsPaths) throw new Error('Configure role required');
+      if (!options.settingsPaths) throw new Error('Settings are unavailable');
       send(response, 200, readSettings(options.settingsPaths, { active: options.settingsSnapshot,
         externalDevopsAuth: options.externalDevopsAuth })); return true;
     }
     const settingMatch = /^\/api\/settings\/([^/]+)$/.exec(path);
     if (settingMatch && request.method === 'PUT') {
-      if (!roles.includes('configure') || !options.settingsPaths) throw new Error('Configure role required');
+      if (!options.settingsPaths) throw new Error('Settings are unavailable');
       const group = settingsGroup.safeParse(settingMatch[1]);
       if (!group.success) {
         send(response, 405, { error: 'Edit the local configuration files and restart the service' }); return true;
@@ -369,9 +368,6 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     }
     const reviewDraftMatch = /^\/api\/tasks\/([^/]+)\/reviews\/([^/]+)\/draft-findings$/.exec(path);
     if (request.method === 'GET' && reviewDraftMatch) {
-      if (!roles.includes('command') && !roles.includes('approve')) {
-        send(response, 403, { error: 'Review role required' }); return true;
-      }
       const taskId = decodeURIComponent(reviewDraftMatch[1]!);
       const review = store.getRecord(decodeURIComponent(reviewDraftMatch[2]!));
       if (!review || review.kind !== 'review' || review.taskId !== taskId) {
@@ -387,9 +383,6 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     }
     const developmentDiffMatch = /^\/api\/tasks\/([^/]+)\/developments\/([^/]+)\/diff$/.exec(path);
     if (request.method === 'GET' && developmentDiffMatch) {
-      if (!roles.includes('command') && !roles.includes('approve')) {
-        send(response, 403, { error: 'Review role required' }); return true;
-      }
       const taskId = decodeURIComponent(developmentDiffMatch[1]!);
       const record = store.getRecord(decodeURIComponent(developmentDiffMatch[2]!));
       if (!record || record.kind !== 'development' || record.taskId !== taskId) {
@@ -441,7 +434,6 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     }
     const conclusionMatch = /^\/api\/tasks\/([^/]+)\/runs\/([^/]+)\/conclusion$/.exec(path);
     if (request.method === 'GET' && conclusionMatch) {
-      if (!roles.includes('command') && !roles.includes('approve')) throw new Error('Worker conclusion inspection role required');
       const taskId = decodeURIComponent(conclusionMatch[1]!);
       const run = store.getRun(decodeURIComponent(conclusionMatch[2]!));
       if (!run || run.taskId !== taskId || !['investigate', 'develop'].includes(run.stage) ||
@@ -455,7 +447,6 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     }
     const taskMatch = /^\/api\/tasks\/([^/]+)$/.exec(path);
     if (request.method === 'DELETE' && taskMatch) {
-      if (!roles.includes('command')) { send(response, 403, { error: 'Command role required' }); return true; }
       const deleted = deleteTask(store, coordinator.submitInput, decodeURIComponent(taskMatch[1]!), options.actorId);
       send(response, deleted ? 200 : 404, deleted ? { ok: true } : { error: 'Task not found' }); return true;
     }
@@ -482,16 +473,16 @@ export async function handleDashboard(request: IncomingMessage, response: Server
           if (failed) reason = `Fixed-SHA check ${failed.command} ${failed.result} ` +
             `(exit ${failed.exitCode ?? 'unknown'}); inspect its check log`;
         }
-        const hasConclusion = Boolean(options.readWorkerConclusion && (roles.includes('command') || roles.includes('approve')) &&
+        const hasConclusion = Boolean(options.readWorkerConclusion &&
           ['investigate', 'develop'].includes(String(run.stage)) && run.status === 'succeeded' && run.sessionId && run.resultRef);
         return { ...safeRun(run), reason, ...(hasConclusion ? { hasConclusion: true } : {}) };
       });
       const events = store.db.prepare('SELECT DISTINCT event_id FROM task_record WHERE task_id=? AND event_id IS NOT NULL UNION SELECT origin_event_id FROM task WHERE id=? AND origin_event_id IS NOT NULL')
         .all(id, id).map(row => safeEvent(store, String(row.event_id ?? row.origin_event_id), options.sourceRepoKeys));
-      const stop = roles.includes('command') ? store.latestStopCommand(id) : undefined;
-      const deliveryWork = roles.includes('command') ? store.latestDeliveryWork(id) : undefined;
-      const merge = roles.includes('command') ? store.latestDeliveryWork(id, 'merge') : undefined;
-      const ciWork = roles.includes('command') ? store.latestDeliveryWork(id, 'ci') : undefined;
+      const stop = store.latestStopCommand(id);
+      const deliveryWork = store.latestDeliveryWork(id);
+      const merge = store.latestDeliveryWork(id, 'merge');
+      const ciWork = store.latestDeliveryWork(id, 'ci');
       const mergeIntent = merge?.result === 'manual_ready' ? store.latestDeliveryEffect(id, 'merge')?.request : undefined;
       const mergeWork = merge && { ...merge, changeId: mergeIntent?.changeId, targetSha: mergeIntent?.targetSha };
       send(response, 200, { task, runs, records, events, deliveryWork, mergeWork, ciWork,
@@ -509,13 +500,11 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     if (request.method === 'POST' && reviewMatch) {
       const taskId = decodeURIComponent(reviewMatch[1]!);
       const input = contentReviewRequest.parse(await readBody(request, 16_384));
-      if (!roles.includes(input.targetKind === 'question' ? 'answer' : 'command')) throw new Error('Role not permitted');
       const duplicate = publishContentReview(coordinator.submitInput, { ...input, taskId, actor: { kind: 'human', id: options.actorId } });
       send(response, 200, { ok: true, duplicate }); return true;
     }
     const findingMatch = /^\/api\/tasks\/([^/]+)\/review-findings$/.exec(path);
     if (request.method === 'POST' && findingMatch) {
-      if (!roles.includes('command')) throw new Error('Command role required');
       const taskId = decodeURIComponent(findingMatch[1]!);
       const input = reviewFindingRequest.parse(await readBody(request, 16_384));
       const duplicate = publishReviewFinding(coordinator.submitInput, { ...input, taskId, actor: { kind: 'human', id: options.actorId } });
@@ -523,19 +512,15 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     }
     const routeMatch = /^\/api\/events\/([^/]+)\/routes$/.exec(path);
     if (request.method === 'POST' && routeMatch) {
-      if (!roles.includes('route')) throw new Error('Route role required');
       const eventId = decodeURIComponent(routeMatch[1]!);
       const value = routeReviewDecision.parse({ ...(await readBody(request, 65_536) as Record<string, unknown>),
         eventId, actor: { kind: 'human', id: options.actorId }, at: new Date().toISOString() });
-      if (value.choice === 'new_task' && value.approveInvestigation && !roles.includes('approve'))
-        throw new Error('Approve role required');
       await coordinator.onSignal({ kind: 'human_response', response: { kind: 'route_decision', value } });
       const event = safeEvent(store, eventId, options.sourceRepoKeys);
       send(response, 200, { ok: true, event, taskId: event?.taskId });
       return true;
     }
     if (request.method === 'POST' && path === '/api/events/ignore') {
-      if (!roles.includes('route')) throw new Error('Route role required');
       const input = z.object({ eventIds: z.array(id).min(1).max(100),
         reason: z.string().trim().min(1).max(500), batchKey: id }).strict()
         .parse(await readBody(request, 65_536));
@@ -574,7 +559,6 @@ export async function handleDashboard(request: IncomingMessage, response: Server
       response.end(bytes); return true;
     }
     if (request.method === 'POST' && path === '/api/events') {
-      if (!roles.includes('submit')) throw new Error('Submission role required');
       const input = submit.parse(await readBody(request));
       const group = input.projectKey ? options.projectGroups?.[input.projectKey] : undefined;
       if (input.projectKey && !group) throw new Error('Project group is not authorized');
@@ -614,8 +598,6 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     if (request.method === 'POST' && actionMatch) {
       const taskId = decodeURIComponent(actionMatch[1]!);
       const input = decision.parse(await readBody(request, 65_536));
-      const role = actionMatch[2] === 'answers' ? 'answer' : 'approve';
-      if (!roles.includes(role)) throw new Error('Role not permitted');
       const actor = { kind: 'human' as const, id: options.actorId };
       const key = typeof input.value.idempotencyKey === 'string' ? input.value.idempotencyKey : undefined;
       if (key) {
@@ -639,7 +621,6 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     }
     const resolutionMatch = /^\/api\/tasks\/([^/]+)\/review-resolutions$/.exec(path);
     if (request.method === 'POST' && resolutionMatch) {
-      if (!roles.includes('approve')) throw new Error('Approve role required');
       const taskId = decodeURIComponent(resolutionMatch[1]!);
       const input = z.object({ expectedVersion: z.number().int().positive(), reviewRecordId: z.string().min(1),
         findingIndex: z.number().int().nonnegative(), subjectSha: z.string().regex(/^[a-f0-9]{40}$/),
@@ -651,7 +632,7 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     }
     const openChangeMatch = /^\/api\/tasks\/([^/]+)\/open-change\/prepare$/.exec(path);
     if (request.method === 'POST' && openChangeMatch) {
-      if (!roles.includes('command') || !options.requestDelivery)
+      if (!options.requestDelivery)
         throw new Error('Code-host action is unavailable');
       const taskId = decodeURIComponent(openChangeMatch[1]!);
       const input = z.object({ expectedVersion: z.number().int().positive() }).strict()
@@ -661,7 +642,6 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     }
     const openResolveMatch = /^\/api\/tasks\/([^/]+)\/open-change\/abandon$/.exec(path);
     if (request.method === 'POST' && openResolveMatch) {
-      if (!roles.includes('command')) throw new Error('Command role required');
       const taskId = decodeURIComponent(openResolveMatch[1]!);
       const input = resolveOpenRequest.parse(await readBody(request, 65_536));
       submitDeliveryCommand(coordinator.submitInput, { ...input, kind: 'open_abandon', taskId,
@@ -671,7 +651,7 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     const openExecuteMatch = /^\/api\/tasks\/([^/]+)\/open-change\/(execute|reconcile)$/.exec(path);
     if (request.method === 'POST' && openExecuteMatch) {
       const operation = openExecuteMatch[2] === 'execute' ? 'open' : 'open_reconcile';
-      if (!roles.includes('command') || !options.requestDelivery)
+      if (!options.requestDelivery)
         throw new Error('Code-host action is unavailable');
       const taskId = decodeURIComponent(openExecuteMatch[1]!);
       if (operation === 'open' && !options.writableRepoKeys?.includes(store.getTask(taskId)?.repoKey ?? ''))
@@ -690,7 +670,7 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     }
     const hostRefreshMatch = /^\/api\/tasks\/([^/]+)\/code-host\/refresh$/.exec(path);
     if (request.method === 'POST' && hostRefreshMatch) {
-      if (!roles.includes('command') || !options.requestDelivery)
+      if (!options.requestDelivery)
         throw new Error('Code-host refresh is unavailable');
       const taskId = decodeURIComponent(hostRefreshMatch[1]!);
       const input = z.object({ expectedVersion: z.number().int().positive() }).strict()
@@ -700,7 +680,7 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     }
     const mergePrepareMatch = /^\/api\/tasks\/([^/]+)\/merge\/prepare$/.exec(path);
     if (request.method === 'POST' && mergePrepareMatch) {
-      if (!roles.includes('command') || !options.requestDelivery)
+      if (!options.requestDelivery)
         throw new Error('Merge preflight is unavailable');
       const taskId = decodeURIComponent(mergePrepareMatch[1]!);
       const input = z.object({ expectedVersion: z.number().int().positive() }).strict()
@@ -710,7 +690,7 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     }
     const mergeReceiptMatch = /^\/api\/tasks\/([^/]+)\/merge\/observe$/.exec(path);
     if (request.method === 'POST' && mergeReceiptMatch) {
-      if (!roles.includes('command') || !options.requestDelivery)
+      if (!options.requestDelivery)
         throw new Error('Merge receipt observation is unavailable');
       const taskId = decodeURIComponent(mergeReceiptMatch[1]!);
       const input = z.object({ expectedVersion: z.number().int().positive() }).strict()
@@ -720,7 +700,6 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     }
     const commandMatch = /^\/api\/tasks\/([^/]+)\/commands$/.exec(path);
     if (request.method === 'POST' && commandMatch) {
-      if (!roles.includes('command')) throw new Error('Command role required');
       const input = taskCommand.parse({ ...(await readBody(request, 65_536) as Record<string, unknown>),
         taskId: decodeURIComponent(commandMatch[1]!) });
       if (input.kind === 'takeover') { send(response, 410, { error: 'Human takeover is no longer available' }); return true; }
@@ -736,7 +715,6 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     }
     const takeoverMatch = /^\/api\/tasks\/([^/]+)\/takeover-result$/.exec(path);
     if (request.method === 'POST' && takeoverMatch) {
-      if (!roles.includes('command')) throw new Error('Command role required');
       const input = taskCommand.parse({ ...(await readBody(request, 65_536) as Record<string, unknown>),
         kind: 'takeover_result', taskId: decodeURIComponent(takeoverMatch[1]!) });
       if (input.kind !== 'takeover_result') throw new Error('Invalid takeover command');

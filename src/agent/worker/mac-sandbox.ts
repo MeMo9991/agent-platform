@@ -144,8 +144,7 @@ export async function createMacQoderRuntime(input: { cloneRoot: string; profileR
           env: { HOME: temporary, TMPDIR: temporary, PATH: '/usr/bin:/bin' } }).status;
       try {
         outside = await mkdtemp('/private/tmp/agent-platform-boundary-probe-');
-        const protectedFiles = [resolve(home, '.config/agent-platform/local-api.token'),
-          resolve(qoderConfig, 'settings.json'), qoderPatPath()].filter(existsSync);
+        const protectedFiles = [resolve(qoderConfig, 'settings.json'), qoderPatPath()].filter(existsSync);
         if (!protectedFiles.length || protectedFiles.some(path => probe('/bin/cat', path) === 0) ||
             probe('/usr/bin/touch', resolve(outside, 'denied')) === 0 ||
             probe('/usr/bin/touch', allowed) !== 0)

@@ -10,7 +10,7 @@ import { Table, TableHeader, TableColumn, TableBody, TableRow, TableCell } from 
 import { ScrollFade, useScrollFade } from '@/components/foundations/scroll-fade/scroll-fade';
 import type { Task } from '../shared/types';
 
-export function TasksPage({ repoKeys, canDelete }: { repoKeys: string[]; canDelete: boolean }) {
+export function TasksPage({ repoKeys }: { repoKeys: string[] }) {
   const [state, setState] = useState('');
   const [repoKey, setRepoKey] = useState('');
   const [sourceId, setSourceId] = useState('');
@@ -76,7 +76,7 @@ export function TasksPage({ repoKeys, canDelete }: { repoKeys: string[]; canDele
         <TableCell>{new Date(task.updatedAt).toLocaleString()}</TableCell>
         <TableCell><Button variant="ghost" size="xs" iconOnly leadingIcon={RiDeleteBinLine}
           className="text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary"
-          disabled={!canDelete || deleting === task.id} onClick={() => deleteTask(task.id)}
+          disabled={deleting === task.id} onClick={() => deleteTask(task.id)}
           aria-label={`删除任务 ${task.title}`} title="删除任务" /></TableCell>
       </TableRow>)}</TableBody></Table></div>
         <ScrollFade progress={tableFade.progress} /></div>

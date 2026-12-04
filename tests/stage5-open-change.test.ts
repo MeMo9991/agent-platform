@@ -2,7 +2,7 @@ import { createInput } from '../src/event/message.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
@@ -290,13 +290,12 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
       return requests;
     };
     const requests = createRuntime();
-    const credentialFile = join(directory, 'credential');
-    const api = await startLocalApi(store, coordinator, { credentialFile, actorId: 'owner', roles: ['command'],
-      dashboard: { actorId: 'owner', repoKeys: ['repo'], imageDirectory: directory, attachmentReaders: {},
+
+    const api = await startLocalApi(store, coordinator, { actorId: 'owner', dashboard: { actorId: 'owner', repoKeys: ['repo'], imageDirectory: directory, attachmentReaders: {},
         requestDelivery: requests.requestDelivery, writableRepoKeys: ['repo'] } });
     try {
       const taskUrl = `http://127.0.0.1:${api.port}/api/tasks/task`;
-      const headers = { authorization: `Bearer ${readFileSync(credentialFile, 'utf8')}`, 'content-type': 'application/json' };
+      const headers = { 'content-type': 'application/json' };
       const [response, repeated] = await Promise.all([
         fetch(`${taskUrl}/open-change/execute`, { headers, method: 'POST',
           body: JSON.stringify({ expectedVersion: version() }) }),
@@ -374,12 +373,11 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
     observedAt = new Date(firstObservation + 250).toISOString();
     await assert.rejects(service.status('task'), /older than the latest snapshot/);
     assert.equal(store.latestCi('task')?.ready, true);
-    const ciApi = await startLocalApi(store, coordinator, { credentialFile, actorId: 'owner', roles: ['command'],
-      dashboard: { actorId: 'owner', repoKeys: ['repo'], imageDirectory: directory, attachmentReaders: {},
+    const ciApi = await startLocalApi(store, coordinator, { actorId: 'owner', dashboard: { actorId: 'owner', repoKeys: ['repo'], imageDirectory: directory, attachmentReaders: {},
         requestDelivery: approvalRuntime.requestDelivery } });
     try {
       const taskUrl = `http://127.0.0.1:${ciApi.port}/api/tasks/task`;
-      const headers = { authorization: `Bearer ${readFileSync(credentialFile, 'utf8')}`, 'content-type': 'application/json' };
+      const headers = { 'content-type': 'application/json' };
       const readsBefore = hostReads;
       const lastObservation = store.latestCi('task')!.at;
       observedAt = new Date(firstObservation + 750).toISOString();
@@ -559,13 +557,12 @@ test('PR/MR reconciliation through the API uses read access and only accepts the
     await assert.rejects(service.reconcileOpen('task'), /differs from approved source or target/);
     assert.equal(store.latestDeliveryEffect('task', 'open_pr')?.status, 'uncertain');
     found = change;
-    const credentialFile = join(directory, 'credential');
-    const api = await startLocalApi(store, coordinator, { credentialFile, actorId: 'owner', roles: ['command'],
-      dashboard: { actorId: 'owner', repoKeys: ['repo'], imageDirectory: directory, attachmentReaders: {},
+
+    const api = await startLocalApi(store, coordinator, { actorId: 'owner', dashboard: { actorId: 'owner', repoKeys: ['repo'], imageDirectory: directory, attachmentReaders: {},
         requestDelivery: requests.requestDelivery, writableRepoKeys: [] } });
     try {
       const response = await fetch(`http://127.0.0.1:${api.port}/api/tasks/task/open-change/reconcile`, {
-        method: 'POST', headers: { authorization: `Bearer ${readFileSync(credentialFile, 'utf8')}`, 'content-type': 'application/json' },
+        method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ expectedVersion: store.taskVersion('task') }),
       });
       assert.equal(response.status, 202);
@@ -580,7 +577,7 @@ test('PR/MR reconciliation through the API uses read access and only accepts the
       store.saveRecord(next);
       await assert.rejects(service.reconcileOpen('task', 'effect'), /intent has changed/);
       const base = `http://127.0.0.1:${api.port}/api/tasks/task/open-change`;
-      const headers = { authorization: `Bearer ${readFileSync(credentialFile, 'utf8')}`, 'content-type': 'application/json' };
+      const headers = { 'content-type': 'application/json' };
       const expectedVersion = store.taskVersion('task')!;
       const body = { effectId: next.id, expectedVersion, reason: 'Remote PR was closed', evidence: 'PR #43 audit timeline' };
       const stale = await fetch(`${base}/abandon`, { method: 'POST', headers,
