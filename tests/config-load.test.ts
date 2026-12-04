@@ -11,7 +11,7 @@ test('new instances can load defaults without creating configuration or runtime 
   const root = mkdtempSync(join(tmpdir(), 'agent-platform-config-'));
   try {
     const loaded = loadConfiguration(root, {});
-    assert.equal(loaded.platform.interaction?.port, 8765);
+    assert.deepEqual(loaded.platform.interaction, { actorId: 'local-owner', port: 8765 });
     assert.deepEqual(loaded.platform.agents, []);
     assert.deepEqual(loaded.platform.projectGroups, []);
     assert.deepEqual(loaded.schedules.tasks, []);

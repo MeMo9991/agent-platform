@@ -174,8 +174,8 @@ function DevelopmentDiff({ record }: { record: RecordItem }) {
     </div>}</>;
 }
 
-function ReviewStageDetails({ review, records, nextRun, canInspect }: { review: RecordItem;
-  records: RecordItem[]; nextRun?: Run; canInspect: boolean }) {
+function ReviewStageDetails({ review, records, nextRun }: { review: RecordItem;
+  records: RecordItem[]; nextRun?: Run }) {
   const [drafts, setDrafts] = useState<ReviewFinding[]>();
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -198,7 +198,7 @@ function ReviewStageDetails({ review, records, nextRun, canInspect }: { review: 
       const resolved = records.some(record => record.kind === 'review_resolution' &&
         record.reviewRecordId === review.id && record.findingIndex === index);
       return <details className="task-review-finding" key={index}
-        onToggle={event => { if (event.currentTarget.open && !published && canInspect && !drafts && !loading) void inspect(); }}>
+        onToggle={event => { if (event.currentTarget.open && !published && !drafts && !loading) void inspect(); }}>
         <summary>意见 #{index + 1}</summary>
         {published ? <PublishedFinding finding={published} /> : drafts?.[index]
           ? <><p className="muted">Agent 原始意见，仅供人工核对；发布记录才是正式审查意见。</p><dl className="task-run-meta">
@@ -375,9 +375,9 @@ function Commands({ detail, actorId, onDone }: { detail: Detail; actorId: string
   </div>;
 }
 
-export function TaskDetailPage({ id, actorId, roles, writableRepoKeys, manualCloneRoot = '.runtime/clones',
+export function TaskDetailPage({ id, actorId, writableRepoKeys, manualCloneRoot = '.runtime/clones',
   initialTab = 'overview' }: {
-  id: string; actorId: string; roles: string[]; writableRepoKeys: string[]; manualCloneRoot?: string;
+  id: string; actorId: string; writableRepoKeys: string[]; manualCloneRoot?: string;
   initialTab?: 'overview' | 'actions';
 }) {
   const [detail, setDetail] = useState<Detail>();
@@ -465,7 +465,7 @@ export function TaskDetailPage({ id, actorId, roles, writableRepoKeys, manualClo
     detail.task.mandate.authority.kind !== 'auto_pr');
   const retryOpen = Boolean(detail?.task.state === 'ready_to_merge' && prEffect &&
     !prEffect.dispatchStatus && ['pending', 'uncertain'].includes(prEffect.status ?? ''));
-  const canOpenChange = (manualPrReady || retryOpen) && roles.includes('command') && writableRepoKeys.includes(detail?.task.repoKey ?? '') &&
+  const canOpenChange = (manualPrReady || retryOpen) && writableRepoKeys.includes(detail?.task.repoKey ?? '') &&
     !prEffect?.receipt?.changeId && prEffect?.status !== 'done' && prApproval?.status !== 'open';
   const showPrApprovalStage = latestReview?.verdict === 'pass' &&
     (manualPrReady || prScopeApproval || detail?.task.mandate.authority.kind === 'auto_pr' || prApproval || prEffect || reviewedCi);
@@ -500,7 +500,7 @@ export function TaskDetailPage({ id, actorId, roles, writableRepoKeys, manualClo
     : mergeWork?.result === 'pending' ? '平台尚未确认合并' : '';
   return <div className="stack detail-page"><div className="task-back-actions"><a className="back-link" href={initialTab === 'actions' ? '#/' : '#/tasks'}>
       {initialTab === 'actions' ? '← 返回待办总览' : '← 返回任务列表'}</a>
-    {detail && roles.includes('command') && <Commands detail={detail} actorId={actorId} onDone={() => setRevision(value => value + 1)} />}</div>
+    {detail && <Commands detail={detail} actorId={actorId} onDone={() => setRevision(value => value + 1)} />}</div>
     {error && <p role="alert" className="error">{error}</p>}
     {(hostResult || ciRefreshStatus) && <div role="status">{hostResult || ciRefreshStatus}</div>}
     {!detail && !error && <p>正在加载…</p>}
@@ -526,9 +526,7 @@ export function TaskDetailPage({ id, actorId, roles, writableRepoKeys, manualClo
         <TabPanel id="actions" shouldForceMount className="stack task-tab-panel">
       <Card><h2>待决定事项</h2>{openDecisions.length
         ? openDecisions.map(item =>
-          (item.kind === 'question' ? roles.includes('answer') : roles.includes('approve'))
-            ? <HumanAction key={item.id} taskId={id} version={detail.task.version} record={item} onDone={() => setRevision(value => value + 1)} />
-            : <p key={item.id}>{item.prompt ?? item.request?.kind} · 当前操作者无决定权限</p>)
+          <HumanAction key={item.id} taskId={id} version={detail.task.version} record={item} onDone={() => setRevision(value => value + 1)} />)
         : <p className="muted">暂无待决定事项</p>}</Card>
       {handledApprovals.length > 0 && <Card><h2>已处理审批</h2>
         {handledApprovals.map(item => <div className="run-row task-run" key={item.id}>
@@ -560,17 +558,13 @@ export function TaskDetailPage({ id, actorId, roles, writableRepoKeys, manualClo
             record.subjectSha === pendingReview.subjectSha);
           return <div className="run-row" key={index}><h3>意见 #{index + 1}</h3>
             {published && <PublishedFinding finding={published} />}
-            {published ? roles.includes('approve')
-              ? <ReviewResolution taskId={id} version={detail.task.version} review={pendingReview} index={index}
+            {published ? <ReviewResolution taskId={id} version={detail.task.version} review={pendingReview} index={index}
                   onDone={() => setRevision(value => value + 1)} />
-              : <p className="muted">等待有审批权限的人处理</p>
-              : roles.includes('command')
-                ? <ReviewFindingPublication taskId={id} version={detail.task.version} review={pendingReview} index={index}
-                    onDone={() => setRevision(value => value + 1)} />
-                : <p className="muted">意见内容待人工核对发布</p>}
+              : <ReviewFindingPublication taskId={id} version={detail.task.version} review={pendingReview} index={index}
+                    onDone={() => setRevision(value => value + 1)} />}
           </div>;
         })}</Card>}
-      {roles.includes('command') && (reviewedCi?.ready && detail.task.state === 'ready_to_merge' || pendingMergeReceipt || mergeWork) &&
+      {(reviewedCi?.ready && detail.task.state === 'ready_to_merge' || pendingMergeReceipt || mergeWork) &&
         <Card><h2>人工合并</h2><div className="actions task-host-actions">
           {reviewedCi?.ready && detail.task.state === 'ready_to_merge' &&
             <Button disabled={hostBusy || mergeActive} onClick={() => void submitMerge('prepare')}>发起合并审批</Button>}
@@ -596,10 +590,9 @@ export function TaskDetailPage({ id, actorId, roles, writableRepoKeys, manualClo
         <div className="task-run-outputs">
         {run.hasConclusion && ['investigate', 'develop'].includes(run.stage) && <WorkerConclusion taskId={id} runId={run.id} />}
         {development?.diff?.available && !development.diff.truncated &&
-          (roles.includes('command') || roles.includes('approve')) && <DevelopmentDiff record={development} />}
+          <DevelopmentDiff record={development} />}
         </div>
-        {review && <ReviewStageDetails review={review} records={detail.records} nextRun={detail.runs[index + 1]}
-          canInspect={roles.includes('command') || roles.includes('approve')} />}
+        {review && <ReviewStageDetails review={review} records={detail.records} nextRun={detail.runs[index + 1]} />}
       </div>; }) : <p className="muted">尚无运行</p>}
         {showPrApprovalStage && <div className="run-row task-run"><div className="task-run-heading task-pr-heading">
           <strong>提交 PR 审批</strong><span role="status"><Chip color={prEffect?.status === 'done' ? 'lime'
@@ -609,7 +602,7 @@ export function TaskDetailPage({ id, actorId, roles, writableRepoKeys, manualClo
             onClick={() => void openChange(retryOpen || prApproval?.status === 'approved')}>
             {retryOpen ? '核对并继续交付' : prApproval?.status === 'approved' ? '创建 PR/MR' : '发起 PR/MR 审批'}
           </Button>}
-          {showPrDelivery && roles.includes('command') && prEffect?.status === 'done' &&
+          {showPrDelivery && prEffect?.status === 'done' &&
             <Button variant="secondary" size="xs" iconOnly leadingIcon={RiRefreshLine} className="task-quiet-icon-button"
               aria-label="刷新平台检查" title="刷新平台检查"
               disabled={hostBusy || ciActive} onClick={() => void refreshCodeHost()} />}</div>

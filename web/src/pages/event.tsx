@@ -36,8 +36,8 @@ function Image({ path, number }: { path: string; number: number }) {
     <figcaption>附件 {number}</figcaption>
   </figure>;
 }
-export function EventPage({ id, repoKeys, unverifiedRepoKeys, canRoute, canApprove }: { id: string; repoKeys: string[];
-  unverifiedRepoKeys: string[]; canRoute: boolean; canApprove: boolean }) {
+export function EventPage({ id, repoKeys, unverifiedRepoKeys }: { id: string; repoKeys: string[];
+  unverifiedRepoKeys: string[] }) {
   const [event, setEvent] = useState<Event>();
   const [choice, setChoice] = useState<(typeof routeChoices)[number]['value']>('new_task');
   const [ignoreReason, setIgnoreReason] = useState('');
@@ -48,9 +48,9 @@ export function EventPage({ id, repoKeys, unverifiedRepoKeys, canRoute, canAppro
   const [result, setResult] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [decisionKey, setDecisionKey] = useState(() => crypto.randomUUID());
-  const approveInvestigation = choice === 'new_task' && canApprove && event?.investigationApprovalRequired === true;
+  const approveInvestigation = choice === 'new_task' && event?.investigationApprovalRequired === true;
   const submitLabel = choice === 'ignored' ? '确认忽略' : choice === 'existing_task' ? '确认关联'
-    : approveInvestigation ? '建立任务并批准调查' : event?.investigationApprovalRequired ? '建立任务并送审' : '建立任务';
+    : approveInvestigation ? '建立任务并批准调查' : '建立任务';
   const allowedRepoKeys = event?.allowedRepoKeys ?? repoKeys;
   const selectedRepoKey = allowedRepoKeys.includes(repoKey) ? repoKey
     : event?.repoKey && allowedRepoKeys.includes(event.repoKey) ? event.repoKey : allowedRepoKeys[0] ?? '';
@@ -77,8 +77,7 @@ export function EventPage({ id, repoKeys, unverifiedRepoKeys, canRoute, canAppro
           ...(choice === 'existing_task' ? { taskId } : choice === 'new_task' ? { repoKey: selectedRepoKey,
             ...(parentTaskId ? { parentTaskId } : {}), ...(approveInvestigation ? { approveInvestigation } : {}) } : {}) } });
       setResult(choice === 'ignored' ? '已忽略事件' :
-        approveInvestigation ? '已建立任务并批准调查' : choice === 'new_task' && event?.investigationApprovalRequired
-          ? '已建立任务，等待调查审批' : value.taskId ? `已关联任务 ${value.taskId}` : '路由决定已受理');
+        approveInvestigation ? '已建立任务并批准调查' : value.taskId ? `已关联任务 ${value.taskId}` : '路由决定已受理');
       if (value.event) setEvent(value.event);
       setDecisionKey(crypto.randomUUID());
     } catch (cause) { setError(String(cause)); }
@@ -116,7 +115,7 @@ export function EventPage({ id, repoKeys, unverifiedRepoKeys, canRoute, canAppro
             <Image key={image.imageUrl} path={image.imageUrl} number={index + 1} />)}</div>
         </div>}
       </Card>
-      {event.status === 'needs_human' && canRoute && <Card className="event-review-panel">
+      {event.status === 'needs_human' && <Card className="event-review-panel">
         <h2>路由复核</h2>
         {reason && <p className="event-review-reason">{routeReasons[reason] ?? reason}</p>}
         {event.routing?.candidates.map(item => <p key={item.taskId}>候选任务：<a href={`#/tasks/${encodeURIComponent(item.taskId)}`}>{item.taskId}</a></p>)}

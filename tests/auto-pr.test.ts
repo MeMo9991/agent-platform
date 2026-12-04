@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteStore } from '../src/storage/sqlite/store.js';
@@ -96,13 +96,12 @@ test('submission API accepts code-change text without a selector and rejects a f
     source => autoPrMandate(source, repo, 'v1'));
   let server: Awaited<ReturnType<typeof startLocalApi>> | undefined;
   try {
-    server = await startLocalApi(store, coordinator, { credentialFile: join(directory, 'token'),
-      actorId: 'owner', roles: ['submit'], dashboard: { actorId: 'owner', repoKeys: [repo.repoKey],
+    server = await startLocalApi(store, coordinator, { actorId: 'owner', dashboard: { actorId: 'owner', repoKeys: [repo.repoKey],
         imageDirectory: join(directory, 'images'), attachmentReaders: {} } });
-    const token = readFileSync(join(directory, 'token'), 'utf8');
+
     const submit = async (body: object) => {
       const response = await fetch(`http://127.0.0.1:${server!.port}/api/events`, {
-        method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ repoKey: repo.repoKey, body: event.body, idempotencyKey: crypto.randomUUID(), ...body }) });
       return response.status;
     };

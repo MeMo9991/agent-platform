@@ -261,8 +261,6 @@ const api = platform.interaction ? await startLocalApi(runtime.store, coordinato
         localChecks: Object.fromEntries(platform.repositories.map(repo => [repo.repoKey, repo.localChecks])),
         policyVersion: platform.policyRef },
       workerCapacity: platform.budget.maxConcurrentRuns },
-    credentialFile: platform.interaction.credentialFile.startsWith('~/')
-      ? resolve(homedir(), platform.interaction.credentialFile.slice(2)) : resolve(platform.interaction.credentialFile),
   }) : undefined;
 if (api) shutdown.add('inputs', api.stop);
 processPendingInputs();

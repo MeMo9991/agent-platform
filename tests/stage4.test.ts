@@ -58,9 +58,8 @@ test('task detail explains a stored verify check failure', async () => {
       command: 'mvn', args: ['verify'], timeoutMs: 1000, startedAt: at, endedAt: at,
       result: 'failed', exitCode: 1, logRef: join(directory, 'check.log'), terminationConfirmed: true, at });
     const coordinator = createKernelCoordinator(store, {}, 'p1', 'manual', 'qoder', ['repo']);
-    server = await startLocalApi(store, coordinator, { credentialFile: join(directory, 'token'),
-      actorId: 'owner', roles: ['command'], dashboard: { actorId: 'owner', repoKeys: ['repo'] } });
-    assert.equal((await fetch(`http://127.0.0.1:${server.port}/inbox`)).status, 401);
+    server = await startLocalApi(store, coordinator, { actorId: 'owner', dashboard: { actorId: 'owner', repoKeys: ['repo'] } });
+    assert.equal((await fetch(`http://127.0.0.1:${server.port}/inbox`)).status, 200);
     assert.equal((await fetch(`http://127.0.0.1:${server.port}/api/config`,
       { headers: { origin: `http://127.0.0.1:${server.port}` } })).status, 200);
     const response = await fetch(`http://127.0.0.1:${server.port}/api/tasks/task`);
@@ -93,15 +92,13 @@ test('stage four accepts one image task, routes it and versions commands', async
     'qoder', ['repo'], createTaskCandidateFinder(store));
   let server: Awaited<ReturnType<typeof startLocalApi>> | undefined;
   try {
-    server = await startLocalApi(store, coordinator, { credentialFile: join(directory, 'token'),
-      actorId: 'owner', roles: ['route', 'submit', 'command'], dashboard: { actorId: 'owner',
+    server = await startLocalApi(store, coordinator, { actorId: 'owner', dashboard: { actorId: 'owner',
         repoKeys: ['repo'], imageDirectory: images,
         attachmentReaders: { 'manual:repo': createManualAttachmentReader('manual:repo', images) } } });
-    const token = readFileSync(join(directory, 'token'), 'utf8');
+
     const request = async (path: string, body?: unknown) => {
       const response = await fetch(`http://127.0.0.1:${server!.port}${path}`, {
-        method: body ? 'POST' : 'GET', headers: { authorization: `Bearer ${token}`,
-          ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
+        method: body ? 'POST' : 'GET', headers: { ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
       return { status: response.status, body: await response.json() as Record<string, any> };
     };
     const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO/a6p0AAAAASUVORK5CYII=';
@@ -126,8 +123,7 @@ test('stage four accepts one image task, routes it and versions commands', async
     assert.equal(detail.status, 200);
     assert.ok(detail.body.task.version >= 2);
     assert.equal(JSON.stringify(detail.body).includes(directory), false);
-    const image = await fetch(`http://127.0.0.1:${server.port}/api/events/${first.body.eventId}/images/${detail.body.events[0].attachments[0].id}`,
-      { headers: { authorization: `Bearer ${token}` } });
+    const image = await fetch(`http://127.0.0.1:${server.port}/api/events/${first.body.eventId}/images/${detail.body.events[0].attachments[0].id}`);
     assert.equal(image.status, 200);
     assert.equal(image.headers.get('content-type'), 'image/png');
     assert.equal((await fetch(`http://127.0.0.1:${server.port}/api/events/${first.body.eventId}/images/${detail.body.events[0].attachments[0].id}`)).status, 200);
@@ -160,33 +156,24 @@ test('stage four accepts one image task, routes it and versions commands', async
   } finally { await server?.stop(); store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('an answer-only operator cannot submit or command through the dashboard', async () => {
-  const directory = mkdtempSync(join(tmpdir(), 'agent-platform-stage4-role-'));
+test('dashboard has no roles and retains record validation without authentication', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'agent-platform-api-validation-'));
   const store = new SqliteStore(':memory:');
   const coordinator = createKernelCoordinator(store, {}, 'p1', 'test', 'qoder', ['repo'], createTaskCandidateFinder(store));
-  let server: Awaited<ReturnType<typeof startLocalApi>> | undefined;
+  const server = await startLocalApi(store, coordinator, { actorId: 'owner',
+    dashboard: { actorId: 'owner', repoKeys: ['repo'], imageDirectory: join(directory, 'images'), attachmentReaders: {} } });
   try {
-    server = await startLocalApi(store, coordinator, { credentialFile: join(directory, 'token'),
-      actorId: 'owner', roles: ['answer'], dashboard: { actorId: 'owner', repoKeys: ['repo'],
-        imageDirectory: join(directory, 'images'), attachmentReaders: {} } });
-    const headers = { 'content-type': 'application/json' };
     const base = `http://127.0.0.1:${server.port}`;
-    const config = await (await fetch(`${base}/api/config`, { headers })).json();
-    assert.deepEqual(config.roles, ['answer']);
-    assert.equal((await fetch(`${base}/api/events`, { method: 'POST', headers,
-      body: JSON.stringify({ repoKey: 'repo', body: 'work', idempotencyKey: 'one' }) })).status, 409);
-    assert.equal((await fetch(`${base}/api/tasks/any/commands`, { method: 'POST', headers,
-      body: JSON.stringify({ kind: 'cancel', expectedVersion: 1, idempotencyKey: 'one', reason: 'test' }) })).status, 409);
-    assert.equal((await fetch(`${base}/api/tasks/any`, { method: 'DELETE', headers })).status, 403);
-    assert.equal((await fetch(`${base}/api/tasks/any/content-reviews`, { method: 'POST', headers,
-      body: JSON.stringify({ expectedVersion: 1, targetKind: 'result', targetId: 'run',
-        text: '未经授权的结论', idempotencyKey: 'review-one' }) })).status, 400);
-    assert.equal((await fetch(`${base}/api/tasks/any/review-findings`, { method: 'POST', headers,
-      body: JSON.stringify({}) })).status, 409);
-    assert.equal((await fetch(`${base}/api/tasks/any/reviews/any/draft-findings`, { headers })).status, 403);
-    assert.equal((await fetch(`${base}/api/tasks/any/developments/any/diff`, { headers })).status, 403);
-    assert.equal(store.db.prepare('SELECT count(*) AS n FROM source_event').get()?.n, 0);
-  } finally { await server?.stop(); store.close(); rmSync(directory, { recursive: true, force: true }); }
+    const config = await (await fetch(`${base}/api/config`)).json();
+    assert.equal('roles' in config, false);
+    assert.equal((await fetch(`${base}/inbox`)).status, 200);
+    assert.equal((await fetch(`${base}/api/tasks/any`, { method: 'DELETE' })).status, 404);
+    assert.equal((await fetch(`${base}/api/tasks/any/reviews/any/draft-findings`)).status, 404);
+    assert.equal((await fetch(`${base}/api/tasks/any/developments/any/diff`)).status, 404);
+    assert.equal((await fetch(`${base}/missing`, { method: 'POST', body: '{}' })).status, 404);
+    assert.equal((await fetch(`${base}/inbox`, { headers: { origin: 'https://example.com' } })).status, 403);
+    assert.equal((await fetch(`${base}/api/settings`)).status, 409);
+  } finally { await server.stop(); store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
 test('historical development preview includes all changes since the first task base', async () => {
@@ -223,11 +210,9 @@ test('historical development preview includes all changes since the first task b
         diffRef, postCheckVerified: true, at });
     }
     const coordinator = createKernelCoordinator(store, {}, 'p1', 'manual', 'qoder', ['repo']);
-    server = await startLocalApi(store, coordinator, { credentialFile: join(directory, 'token'),
-      actorId: 'owner', roles: ['command'], dashboard: { actorId: 'owner', repoKeys: ['repo'],
+    server = await startLocalApi(store, coordinator, { actorId: 'owner', dashboard: { actorId: 'owner', repoKeys: ['repo'],
         evidenceRoot: directory } });
-    const response = await fetch(`http://127.0.0.1:${server.port}/api/tasks/task/developments/develop-two/diff`,
-      { headers: { authorization: `Bearer ${readFileSync(join(directory, 'token'), 'utf8')}` } });
+    const response = await fetch(`http://127.0.0.1:${server.port}/api/tasks/task/developments/develop-two/diff`);
     assert.equal(response.status, 200);
     const preview = await response.json() as { content: string; baseSha: string; commitSha: string };
     assert.equal(preview.baseSha, base);
@@ -246,11 +231,9 @@ test('automatically routed submission exposes its Task through the event link', 
     'qoder', ['repo'], createTaskCandidateFinder(store));
   let server: Awaited<ReturnType<typeof startLocalApi>> | undefined;
   try {
-    server = await startLocalApi(store, coordinator, { credentialFile: join(directory, 'token'),
-      actorId: 'owner', roles: ['submit', 'command'], dashboard: { actorId: 'owner', repoKeys: ['repo'],
+    server = await startLocalApi(store, coordinator, { actorId: 'owner', dashboard: { actorId: 'owner', repoKeys: ['repo'],
         imageDirectory: join(directory, 'images'), attachmentReaders: {} } });
-    const headers = { authorization: `Bearer ${readFileSync(join(directory, 'token'), 'utf8')}`,
-      'content-type': 'application/json' };
+    const headers = { 'content-type': 'application/json' };
     const base = `http://127.0.0.1:${server.port}`;
     const submission = { repoKey: 'repo', body: '调查独立的服务启动错误并给出修复建议', idempotencyKey: 'automatic-1' };
     const first = await (await fetch(`${base}/api/events`, { method: 'POST', headers,
@@ -293,11 +276,9 @@ test('human route can create a related Task from a closed candidate', async () =
     'qoder', ['repo'], createTaskCandidateFinder(store));
   let server: Awaited<ReturnType<typeof startLocalApi>> | undefined;
   try {
-    server = await startLocalApi(store, coordinator, { credentialFile: join(directory, 'token'),
-      actorId: 'owner', roles: ['submit', 'route'], dashboard: { actorId: 'owner', repoKeys: ['repo'],
+    server = await startLocalApi(store, coordinator, { actorId: 'owner', dashboard: { actorId: 'owner', repoKeys: ['repo'],
         imageDirectory: join(directory, 'images'), attachmentReaders: {} } });
-    const headers = { authorization: `Bearer ${readFileSync(join(directory, 'token'), 'utf8')}`,
-      'content-type': 'application/json' };
+    const headers = { 'content-type': 'application/json' };
     const base = `http://127.0.0.1:${server.port}`;
     const accepted = await (await fetch(`${base}/api/events`, { method: 'POST', headers,
       body: JSON.stringify({ repoKey: 'repo', body: '数据库启动故障调查，发现新的相关症状', idempotencyKey: 'related' }) })).json();
@@ -313,7 +294,7 @@ test('human route can create a related Task from a closed candidate', async () =
   } finally { await server?.stop(); store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('scheduled human routing can approve investigation once and requires both roles', async () => {
+test('scheduled human routing optionally approves investigation once without API roles', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'agent-platform-route-approval-'));
   const sourceId = 'scheduled';
   const store = new SqliteStore(':memory:', { [sourceId]: [] });
@@ -324,8 +305,7 @@ test('scheduled human routing can approve investigation once and requires both r
   try {
     for (const canApprove of [false, true]) {
       const server = await startLocalApi(store, coordinator, {
-        credentialFile: join(directory, 'token'), actorId: 'owner',
-        roles: canApprove ? ['route', 'approve'] : ['route'],
+        actorId: 'owner',
         dashboard: { actorId: 'owner', repoKeys: ['repo'], investigationApprovalSources: sources,
           imageDirectory: join(directory, 'images'), attachmentReaders: {} },
       });
@@ -334,8 +314,7 @@ test('scheduled human routing can approve investigation once and requires both r
           kind: 'bug', title: 'Scheduled defect', body: '', attachments: [], metaData: {} });
         coordinator.processPending();
         const base = `http://127.0.0.1:${server.port}`;
-        const headers = { authorization: `Bearer ${readFileSync(join(directory, 'token'), 'utf8')}`,
-          'content-type': 'application/json' };
+        const headers = { 'content-type': 'application/json' };
         const event = await (await fetch(`${base}/api/events/${eventId}`, { headers })).json();
         assert.equal(event.investigationApprovalRequired, true);
         const decision = { eventId, choice: 'new_task', repoKey: 'repo', reason: 'Human routing',
@@ -343,13 +322,6 @@ test('scheduled human routing can approve investigation once and requires both r
         const route = (path: string, approveInvestigation: boolean) =>
           fetch(`${base}${path}`, { method: 'POST', headers, body: JSON.stringify({ ...decision, approveInvestigation }) });
         const path = `/api/events/${eventId}/routes`;
-        if (!canApprove) {
-          assert.equal((await route('/routes', true)).status, 403);
-          const forbidden = await route(path, true);
-          assert.equal(forbidden.ok, false);
-          assert.equal((await forbidden.json()).error, 'Approve role required');
-          assert.equal(store.get(eventId)?.status, 'needs_human');
-        }
         const response = await route(path, canApprove);
         assert.equal(response.status, 200);
         const { taskId } = await response.json();
@@ -412,11 +384,9 @@ test('task detail exposes sanitized questions, withholds other unreviewed text a
     store.saveRecord({ id: 'review-secret', taskId: 'task', kind: 'review', subjectSha: 'b'.repeat(40),
       verdict: 'block', findings: [{ file: '/Users/test/private.js', severity: 'high',
         evidence: 'token: Bearer sensitive-review-value', impact: 'Sensitive output' }], at });
-    server = await startLocalApi(store, coordinator, { credentialFile: join(directory, 'token'),
-      actorId: 'owner', roles: ['answer', 'command'], dashboard: { actorId: 'owner', repoKeys: ['repo'],
+    server = await startLocalApi(store, coordinator, { actorId: 'owner', dashboard: { actorId: 'owner', repoKeys: ['repo'],
         imageDirectory: join(directory, 'images'), attachmentReaders: {}, evidenceRoot: directory } });
-    const response = await fetch(`http://127.0.0.1:${server.port}/api/tasks/task`,
-      { headers: { authorization: `Bearer ${readFileSync(join(directory, 'token'), 'utf8')}` } });
+    const response = await fetch(`http://127.0.0.1:${server.port}/api/tasks/task`);
     assert.equal(response.status, 200);
     const detail = await response.json() as Record<string, any>;
     assert.equal(detail.runs[0].conclusion, undefined);
@@ -427,8 +397,7 @@ test('task detail exposes sanitized questions, withholds other unreviewed text a
     assert.doesNotMatch(JSON.stringify(detail), /\/Users\/test|demo-secret|super-secret|progress-secret|question-secret|error-secret|check-secret|sensitive-review-value/);
     assert.equal(detail.records.find((item: any) => item.id === 'review-secret').findingCount, 1);
     assert.equal(detail.records.find((item: any) => item.id === 'review-secret').findings, undefined);
-    const draftResponse = await fetch(`http://127.0.0.1:${server.port}/api/tasks/task/reviews/review-secret/draft-findings`,
-      { headers: { authorization: `Bearer ${readFileSync(join(directory, 'token'), 'utf8')}` } });
+    const draftResponse = await fetch(`http://127.0.0.1:${server.port}/api/tasks/task/reviews/review-secret/draft-findings`);
     assert.equal(draftResponse.status, 200);
     const draft = await draftResponse.json() as { findings: { evidence: string }[] };
     assert.equal(draft.findings.length, 1);
@@ -439,29 +408,23 @@ test('task detail exposes sanitized questions, withholds other unreviewed text a
     assert.equal(detail.records.find((item: any) => item.id === 'development').diff.sha256,
       createHash('sha256').update(readFileSync(diff)).digest('hex'));
     assert.equal(detail.records.find((item: any) => item.id === 'unrelated').diff.available, false);
-    const preview = await fetch(`http://127.0.0.1:${server.port}/api/tasks/task/developments/development/diff`,
-      { headers: { authorization: `Bearer ${readFileSync(join(directory, 'token'), 'utf8')}` } });
+    const preview = await fetch(`http://127.0.0.1:${server.port}/api/tasks/task/developments/development/diff`);
     assert.equal(preview.status, 200);
     assert.equal((await preview.json() as { content: string }).content, readFileSync(diff, 'utf8'));
-    const wrongTask = await fetch(`http://127.0.0.1:${server.port}/api/tasks/other/developments/development/diff`,
-      { headers: { authorization: `Bearer ${readFileSync(join(directory, 'token'), 'utf8')}` } });
+    const wrongTask = await fetch(`http://127.0.0.1:${server.port}/api/tasks/other/developments/development/diff`);
     assert.equal(wrongTask.status, 404);
-    const invalidEvidence = await fetch(`http://127.0.0.1:${server.port}/api/tasks/task/developments/unrelated/diff`,
-      { headers: { authorization: `Bearer ${readFileSync(join(directory, 'token'), 'utf8')}` } });
+    const invalidEvidence = await fetch(`http://127.0.0.1:${server.port}/api/tasks/task/developments/unrelated/diff`);
     assert.equal(invalidEvidence.status, 404);
     assert.equal(detail.records.find((item: any) => item.id === 'check').result, 'passed');
     assert.equal(detail.records.find((item: any) => item.id === 'check').log.recordId, 'check');
-    const inbox = await fetch(`http://127.0.0.1:${server.port}/api/inbox`,
-      { headers: { authorization: `Bearer ${readFileSync(join(directory, 'token'), 'utf8')}` } });
+    const inbox = await fetch(`http://127.0.0.1:${server.port}/api/inbox`);
     assert.equal(inbox.status, 200);
     assert.doesNotMatch(JSON.stringify(await inbox.json()), /question-secret/);
     for (const path of ['/inbox', '/tasks/task', '/events/event']) {
-      const legacy = await fetch(`http://127.0.0.1:${server.port}${path}`,
-        { headers: { authorization: `Bearer ${readFileSync(join(directory, 'token'), 'utf8')}` } });
+      const legacy = await fetch(`http://127.0.0.1:${server.port}${path}`);
       assert.doesNotMatch(await legacy.text(), /\/Users\/test|demo-secret|super-secret|progress-secret|question-secret|error-secret|check-secret|"resultRef"|"workspaceRef"/);
     }
-    const headers = { authorization: `Bearer ${readFileSync(join(directory, 'token'), 'utf8')}`,
-      'content-type': 'application/json' };
+    const headers = { 'content-type': 'application/json' };
     const review = async (targetKind: 'question', targetId: string, text: string) => {
       const response = await fetch(`http://127.0.0.1:${server!.port}/api/tasks/task/content-reviews`,
         { method: 'POST', headers, body: JSON.stringify({ expectedVersion: detail.task.version,
@@ -526,8 +489,7 @@ test('inbox separates human requests, active runs, abnormal stops and completed 
       status: 'open', request: { kind: 'scope_change' }, at });
     store.saveRecord({ id: 'failure', taskId: 'abnormal', runId: 'run-abnormal', kind: 'agent_report',
       status: 'failed', summary: 'Preflight failed', at });
-    server = await startLocalApi(store, coordinator, { credentialFile: join(directory, 'token'),
-      actorId: 'owner', roles: ['route'], dashboard: { actorId: 'owner', repoKeys: ['repo'],
+    server = await startLocalApi(store, coordinator, { actorId: 'owner', dashboard: { actorId: 'owner', repoKeys: ['repo'],
         imageDirectory: join(directory, 'images'), attachmentReaders: {} } });
     const response = await fetch(`http://127.0.0.1:${server.port}/api/inbox`);
     assert.equal(response.status, 200);
@@ -723,14 +685,12 @@ test('human committed code needs verified diff and isolated passing checks befor
     assert.equal(store.getTask(prior.taskId)?.state, 'paused');
     git(clone.path, 'checkout', '--', 'file.txt');
     mutate = false;
-    const api = await startLocalApi(store, coordinator, { credentialFile: join(directory, 'token'),
-      actorId: 'owner', roles: ['command'], dashboard: { actorId: 'owner', repoKeys: ['repo'],
+    const api = await startLocalApi(store, coordinator, { actorId: 'owner', dashboard: { actorId: 'owner', repoKeys: ['repo'],
         imageDirectory: join(directory, 'images'), attachmentReaders: {}, takeoverEvidence: ports } });
     let result: { version: number };
     try {
       const response = await fetch(`http://127.0.0.1:${api.port}/api/tasks/${prior.taskId}/takeover-result`, {
-        method: 'POST', headers: { authorization: `Bearer ${readFileSync(join(directory, 'token'), 'utf8')}`,
-          'content-type': 'application/json' }, body: JSON.stringify(input) });
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) });
       result = await response.json() as { version: number };
       assert.equal(response.status, 200, JSON.stringify(result));
     } finally { await api.stop(); }
@@ -759,14 +719,12 @@ test('dashboard ignores pending events in a batch and audits the reason', async 
   let server: Awaited<ReturnType<typeof startLocalApi>> | undefined;
   let guest: Awaited<ReturnType<typeof startLocalApi>> | undefined;
   try {
-    server = await startLocalApi(store, coordinator, { credentialFile: join(directory, 'token'),
-      actorId: 'owner', roles: ['route', 'submit'], dashboard });
-    guest = await startLocalApi(store, coordinator, { credentialFile: join(directory, 'guest-token'),
-      actorId: 'guest', roles: ['submit'], dashboard: { ...dashboard, actorId: 'guest' } });
-    const token = readFileSync(join(directory, 'token'), 'utf8');
+    server = await startLocalApi(store, coordinator, { actorId: 'owner', dashboard });
+    guest = await startLocalApi(store, coordinator, { actorId: 'guest', dashboard: { ...dashboard, actorId: 'guest' } });
+
     const post = async (path: string, body: unknown) => {
       const response = await fetch(`http://127.0.0.1:${server!.port}${path}`, { method: 'POST',
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body) });
       return { status: response.status, body: await response.json() as Record<string, any> };
     };
@@ -797,11 +755,11 @@ test('dashboard ignores pending events in a batch and audits the reason', async 
     assert.equal(conflict.status, 200);
     assert.equal(conflict.body.failed.length, 1);
     assert.match(String(conflict.body.failed[0].error), /Route review is no longer open/);
-    const denied = await fetch(`http://127.0.0.1:${guest.port}/api/events/ignore`, { method: 'POST',
-      headers: { authorization: `Bearer ${readFileSync(join(directory, 'guest-token'), 'utf8')}`,
-        'content-type': 'application/json' },
-      body: JSON.stringify({ eventIds: [first], reason: '无权限', batchKey: 'batch-3' }) });
-    assert.equal(denied.status, 409);
+    const closed = await fetch(`http://127.0.0.1:${guest.port}/api/events/ignore`, { method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ eventIds: [first], reason: '已结案事件', batchKey: 'batch-3' }) });
+    assert.equal(closed.status, 200);
+    assert.equal((await closed.json()).failed.length, 1);
     assert.equal(store.get(first)?.status, 'done');
   } finally {
     await server?.stop(); await guest?.stop(); store.close();

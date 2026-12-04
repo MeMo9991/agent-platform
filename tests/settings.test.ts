@@ -110,7 +110,6 @@ test('the settings view hides trust roots and credential paths', () => {
   platform.projectGroups[1].repositories.push({ repoKey: 'new-service', provider: 'gitlab', hostUrl: 'https://git.example',
     projectRef: 'team/new-service', targetBranch: 'master', localChecks: [],
     credentialsRef: 'unconfigured', localPath: '/private/secret/new-service' });
-  platform.interaction.credentialFile = '/private/secret/token';
   platform.projectGroups[0].searchRoot = '/private/secret/projects';
   platform.projectGroups[0].verification = { type: 'npm', enabled: false };
   platform.projectGroups[1].searchRoot = '/private/secret/cloudbom';
@@ -131,18 +130,17 @@ test('the settings view hides trust roots and credential paths', () => {
   }
 });
 
-test('settings API requires a separately configured role', async () => {
+test('settings API needs no authentication and still checks revisions', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'agent-platform-settings-api-'));
   const paths = { local: join(directory, 'local.yaml') };
   writeFileSync(paths.local, stringify(createConfigFixture()));
   const store = new SqliteStore(':memory:');
   const coordinator = createKernelCoordinator(store, {}, 'p1', 'test', 'qoder', ['agent-platform'], createTaskCandidateFinder(store));
-  const run = async (roles: Array<'answer' | 'configure'>) => {
-    const credentialFile = join(directory, `token-${roles.join('-')}`);
-    const server = await startLocalApi(store, coordinator, { credentialFile, actorId: 'owner', roles,
+  const run = async () => {
+    const server = await startLocalApi(store, coordinator, { actorId: 'owner',
       dashboard: { actorId: 'owner', repoKeys: ['agent-platform'], imageDirectory: join(directory, 'images'),
         attachmentReaders: {}, settingsPaths: paths } });
-    const headers = { authorization: `Bearer ${readFileSync(credentialFile, 'utf8')}`, 'content-type': 'application/json' };
+    const headers = { 'content-type': 'application/json' };
     const base = `http://127.0.0.1:${server.port}`;
     try {
       const get = await fetch(`${base}/api/settings`, { headers });
@@ -152,15 +150,11 @@ test('settings API requires a separately configured role', async () => {
     } finally { await server.stop(); }
   };
   try {
-    const denied = await run(['answer']);
-    assert.equal(denied.get.status, 409);
-    assert.equal(denied.put.status, 409);
-    const allowed = await run(['configure']);
+    const allowed = await run();
     assert.equal(allowed.get.status, 200);
-    assert.equal(allowed.put.status, 409); // stale revision still blocks an authorized writer
+    assert.equal(allowed.put.status, 409); // stale revision still blocks a write
     assert.ok(Array.isArray(allowed.body.projectGroups));
     assert.equal(allowed.body.groups, undefined);
-    assert.equal(JSON.stringify(allowed.body).includes('local-api.token'), false);
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
@@ -170,11 +164,10 @@ test('ordinary settings can only be edited through the file', async () => {
   writeFileSync(paths.local, stringify(createConfigFixture()));
   const store = new SqliteStore(':memory:');
   const coordinator = createKernelCoordinator(store, {}, 'p1', 'test', 'qoder', ['agent-platform'], createTaskCandidateFinder(store));
-  const credentialFile = join(directory, 'token');
-  const server = await startLocalApi(store, coordinator, { credentialFile, actorId: 'owner', roles: ['configure'],
-    dashboard: { actorId: 'owner', repoKeys: ['agent-platform'], imageDirectory: join(directory, 'images'),
+
+  const server = await startLocalApi(store, coordinator, { actorId: 'owner', dashboard: { actorId: 'owner', repoKeys: ['agent-platform'], imageDirectory: join(directory, 'images'),
       attachmentReaders: {}, settingsPaths: paths } });
-  const headers = { authorization: `Bearer ${readFileSync(credentialFile, 'utf8')}`, 'content-type': 'application/json' };
+  const headers = { 'content-type': 'application/json' };
   const base = `http://127.0.0.1:${server.port}`;
   try {
     const settings = await (await fetch(`${base}/api/settings`, { headers })).json() as Record<string, any>;

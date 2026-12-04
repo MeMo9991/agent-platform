@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -10,8 +10,7 @@ import { createKernelCoordinator } from './kernel-fixture.js';
 import { createQoderRunner, unavailableQoderLauncher } from '../src/agent/worker/agents/qoder.js';
 import type { Run } from '../src/agent/worker/model.js';
 
-for (const role of ['command', 'approve', 'answer'] as const)
-  test(`Worker conclusion lazy loading and access boundary for ${role}`, async () => {
+test('Worker conclusion lazy loading validates evidence without API authentication', async () => {
     const root = mkdtempSync(join(tmpdir(), 'worker-conclusion-'));
     const logs = join(root, 'logs');
     mkdirSync(logs);
@@ -40,29 +39,25 @@ for (const role of ['command', 'approve', 'answer'] as const)
         agentKind: 'qoder', priority: 0, attempt: 0, createdAt: at });
       const runner = createQoderRunner(unavailableQoderLauncher, logs);
       const coordinator = createKernelCoordinator(store, {}, 'p1', 'fixture', 'qoder', ['repo']);
-      const credentialFile = join(root, 'token');
-      server = await startLocalApi(store, coordinator, { credentialFile, actorId: 'owner', roles: [role],
-        dashboard: { actorId: 'owner', repoKeys: ['repo'], imageDirectory: join(root, 'images'), evidenceRoot: root,
+
+      server = await startLocalApi(store, coordinator, { actorId: 'owner', dashboard: { actorId: 'owner', repoKeys: ['repo'], imageDirectory: join(root, 'images'), evidenceRoot: root,
           readWorkerConclusion: (run: Run) => { reads++; return runner.resultSummary!(run.id, run.sessionId!, run.resultRef!); } } });
-      const headers = { authorization: `Bearer ${readFileSync(credentialFile, 'utf8').trim()}` };
+      const headers = { };
       const base = `http://127.0.0.1:${server.port}`;
       const detail = await (await fetch(`${base}/api/tasks/task`, { headers })).json();
       assert.equal(reads, 0);
       for (const run of detail.runs) {
-        assert.equal(Boolean(run.hasConclusion), role !== 'answer' && ['investigate', 'develop'].includes(run.stage) && run.status === 'succeeded');
+        assert.equal(Boolean(run.hasConclusion), ['investigate', 'develop'].includes(run.stage) && run.status === 'succeeded');
         assert.equal(run.resultRef, undefined);
         assert.equal(run.conclusion, undefined);
       }
       for (const stage of ['investigate', 'develop']) {
         const response = await fetch(`${base}/api/tasks/task/runs/${stage}/conclusion`, { headers });
-        assert.equal(response.status, role === 'answer' ? 409 : 200);
+        assert.equal(response.status, 200);
         const result = await response.json();
-        if (role !== 'answer') {
-          assert.match(result.content, new RegExp(`${stage} conclusion`));
-          assert.doesNotMatch(result.content, /private-secret|internal-private-thinking|\/Users\//);
-        }
+        assert.match(result.content, new RegExp(`${stage} conclusion`));
+        assert.doesNotMatch(result.content, /private-secret|internal-private-thinking|\/Users\//);
       }
-      if (role === 'answer') { assert.equal(reads, 0); return; }
       assert.equal(reads, 2);
       for (const path of ['/api/tasks/other/runs/investigate/conclusion',
         '/api/tasks/task/runs/verify/conclusion', '/api/tasks/task/runs/review/conclusion',
