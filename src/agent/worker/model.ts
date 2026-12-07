@@ -6,13 +6,16 @@ import type { WorkerOutputAdapter } from './output.js';
 
 export const runStage = z.enum(['investigate', 'develop', 'verify', 'functional_verify', 'review', 'release_prepare']);
 export const runStatus = z.enum(['queued', 'running', 'waiting_human', 'paused', 'succeeded', 'failed', 'cancelled', 'completed']);
-export const agentUsage = z.discriminatedUnion('kind', [z.object({ kind: z.literal('unknown') }), z.object({ kind: z.literal('actual'), inputTokens: z.number().nonnegative(), outputTokens: z.number().nonnegative() })]);
+export const agentUsage = z.discriminatedUnion('kind', [z.object({ kind: z.literal('unknown') }),
+  z.object({ kind: z.literal('actual'), inputTokens: z.number().nonnegative(), outputTokens: z.number().nonnegative() }),
+  z.object({ kind: z.literal('credits'), credits: z.number().finite().nonnegative() })]);
 export const executionAttestation = z.object({ verified: z.literal(true), runId: id,
   repoKey: id, workspacePath: id, mode: z.enum(['read', 'write']),
   adapterVersion: id, configDigest: id });
 export const groupManifest = z.object({ projectKey: id, buildFile: id,
   buildFileSha256: z.string().regex(/^[a-f0-9]{64}$/), buildFileRef: id,
   changedModules: z.array(id).min(1).optional(),
+  changedTests: z.array(id).optional(),
   inputs: z.array(z.object({ repoKey: id, directory: id,
     sha: z.string().regex(/^[a-f0-9]{40}$/) })).min(1) });
 export type GroupManifest = z.infer<typeof groupManifest>;
@@ -74,9 +77,9 @@ export const agentEvent = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('usage'), runId: id, usage: agentUsage }),
 ]);
 export const agentSnapshot = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('running'), runId: id }),
+  z.object({ kind: z.literal('running'), runId: id, usage: agentUsage.optional() }),
   z.object({ kind: z.literal('finished'), runId: id, exitCode: z.number().int(), resultRef: id.optional(),
-    error: z.string().max(2048).optional(),
+    error: z.string().max(2048).optional(), usage: agentUsage.optional(),
     development: developmentEvidence.optional(), verification: verificationEvidence.optional(),
     functionalVerification: functionalVerificationEvidence.optional(), review: reviewEvidence.optional() }),
   z.object({ kind: z.literal('unknown'), runId: id }),
@@ -104,6 +107,7 @@ export interface RunRepository { get(id: string): Run | undefined; save(value: R
 export interface RunScheduler { claim(workerId: string): Promise<Run | undefined> }
 export interface WorkspaceManager {
   prepare(run: Run): Promise<z.infer<typeof workspaceRef>>;
+  developmentCommitRequired?(run: Run): Promise<boolean>;
   verifyDevelopment?(run: Run, cumulativeBaseSha?: string): Promise<{
     baseSha: string; commitSha: string; diffRef: string; cumulativeDiffRef?: string; changedPaths?: string[]; diff?: string }>;
   verifyAfterChecks?(run: Run, commitSha: string): Promise<void>;

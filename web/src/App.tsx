@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { RiAddLine, RiDashboardLine, RiFileList2Line, RiSettings3Line, RiShieldKeyholeLine, RiSideBarLine } from '@remixicon/react';
+import { RiAddLine, RiDashboardLine, RiFileList2Line, RiSettings3Line, RiSideBarLine } from '@remixicon/react';
 import { Button } from '@/components/ui';
 import { api } from './app/api';
 import { ManualSubmit } from './features/manual-submit';
@@ -9,6 +9,7 @@ import { TaskDetailPage } from './pages/task-detail';
 import { TasksPage } from './pages/tasks';
 import { SettingsPage } from './pages/settings';
 import { cx } from '@/utils/cx';
+import beeIcon from './assets/bee-icon.png';
 
 type Config = { actorId: string; repoKeys: string[]; unverifiedRepoKeys?: string[]; writableRepoKeys?: string[]; manualCloneRoot?: string; projectGroups: {
   projectKey: string; repoKeys: string[]; defaultRepoKey?: string }[] };
@@ -43,7 +44,7 @@ export default function App() {
     { id: 'settings', href: '#/settings', label: '配置', icon: RiSettings3Line },
   ];
   return <div className={cx('workspace', sidebarHidden && 'sidebar-hidden')}><aside id="workspace-sidebar" className="sidebar" hidden={sidebarHidden}>
-    <a className="brand" href="#/"><span className="brand-mark"><RiShieldKeyholeLine aria-hidden /></span><span>Agent Platform<small>本机任务控制台</small></span></a>
+    <a className="brand" href="#/"><span className="brand-mark brand-mark-bee"><img src={beeIcon} alt="" width={36} height={36} /></span><span>Agent Platform<small>任务控制台</small></span></a>
     <div className="sidebar-menu"><div className="nav-label">工作区</div><nav aria-label="主导航">{navigation.map(item => <a key={item.id} href={item.href}
       aria-current={section === item.id ? 'page' : undefined}
       className={cx('nav-link', section === item.id && 'active')}><item.icon aria-hidden />{item.label}</a>)}</nav></div>

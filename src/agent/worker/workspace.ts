@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { GroupManifest, Run, WorkspaceManager } from './model.js';
-import { changedMavenModules } from './maven-modules.js';
+import { changedMavenModules, changedMavenTests } from './maven-modules.js';
 
 export type GroupWorkspaceConfig = { projectKey: string; searchRoot: string; buildFile: string;
   moduleSelection?: 'changed-maven';
@@ -35,6 +35,19 @@ export function createGitWorkspaceManager(repositories: Readonly<Record<string, 
   const clonesRoot = resolve(runtimeRoot, 'clones');
   async function git(cwd: string, ...args: string[]): Promise<string> {
     return (await exec('git', ['-C', cwd, ...args, ], { cwd })).stdout.trim();
+  }
+  async function developmentWorkspace(run: Run): Promise<{ path: string; head: string; baseSha: string }> {
+    const repo = repositories[repoForRun(run)];
+    const path = clonePath(run);
+    if (!repo || run.stage !== 'develop' || !run.workspaceRef || resolve(run.workspaceRef) !== path ||
+        !run.commitSha || !/^[a-f0-9]{40}$/.test(run.commitSha))
+      throw new Error('Development workspace or base SHA is unavailable');
+    if (await git(resolve(repo.path), 'remote', 'get-url', 'origin') !== repo.remote)
+      throw new Error('Configured repository origin changed');
+    await verifyClone(path, repo.remote);
+    const head = await git(path, 'rev-parse', 'HEAD');
+    await git(path, 'merge-base', '--is-ancestor', run.commitSha, head);
+    return { path, head, baseSha: run.commitSha };
   }
   async function copyWorkspace(source: string, path: string): Promise<void> {
     try { await lstat(path); throw new Error('Run clone path already exists'); }
@@ -96,13 +109,15 @@ export function createGitWorkspaceManager(repositories: Readonly<Record<string, 
       throw new Error('Group build file changed during snapshot');
     const changedModules = group.moduleSelection === 'changed-maven'
       ? await changedMavenModules(source, baseRefForRun?.(run) ?? '', run.commitSha!) : undefined;
+    const changedTests = changedModules
+      ? await changedMavenTests(source, baseRefForRun?.(run) ?? '', run.commitSha!) : undefined;
     const evidenceDir = resolve(runtimeRoot, 'evidence');
     await mkdir(evidenceDir, { recursive: true, mode: 0o700 });
     const buildFileRef = resolve(evidenceDir, `${randomUUID()}.pom`);
     await writeFile(buildFileRef, buildBytes, { mode: 0o600, flag: 'wx' });
     return { path, baseSha: run.commitSha!, groupManifest: {
       projectKey: group.projectKey, buildFile: group.buildFile, buildFileSha256, buildFileRef, inputs,
-      ...(changedModules ? { changedModules: changedModules.map(module => {
+      ...(changedModules ? { changedTests, changedModules: changedModules.map(module => {
         const directory = inputs.find(item => item.repoKey === repoForRun(run))!.directory;
         return module === '.' ? directory : `${directory}/${module}`;
       }) } : {}) } };
@@ -274,6 +289,9 @@ export function createGitWorkspaceManager(repositories: Readonly<Record<string, 
         .map(module => module === '.' ? owner.directory : `${owner.directory}/${module}`);
       if (modules.join('\0') !== manifest.changedModules.join('\0'))
         throw new Error('Changed Maven module selection no longer matches pinned commits');
+      const tests = await changedMavenTests(clonePath(run), baseRefForRun?.(run) ?? '', run.commitSha!);
+      if (tests.join('\0') !== (manifest.changedTests ?? []).join('\0'))
+        throw new Error('Changed Maven test selection no longer matches pinned commits');
     }
     const buildPath = resolve(path, manifest.buildFile);
     const evidenceDir = await realpath(resolve(runtimeRoot, 'evidence'));
@@ -284,28 +302,21 @@ export function createGitWorkspaceManager(repositories: Readonly<Record<string, 
         !(await realpath(buildPath)).startsWith(`${await realpath(path)}/`) ||
         createHash('sha256').update(await readFile(buildPath)).digest('hex') !== manifest.buildFileSha256)
       throw new Error('Group build file changed during checks');
+  }, async developmentCommitRequired(run) {
+    const { path } = await developmentWorkspace(run);
+    return Boolean(await git(path, 'status', '--porcelain=v1', '--untracked-files=all'));
   }, async verifyDevelopment(run, cumulativeBaseSha = run.commitSha) {
-    const repoKey = repoForRun(run);
-    const repo = repositories[repoKey];
-    const path = clonePath(run);
-    if (!repo || !run.workspaceRef || resolve(run.workspaceRef) !== path ||
-        !run.commitSha || !/^[a-f0-9]{40}$/.test(run.commitSha))
-      throw new Error('Development workspace or base SHA is unavailable');
-    const cwd = resolve(repo.path);
-    const remote = (await exec('git', ['remote', 'get-url', 'origin'], { cwd })).stdout.trim();
-    if (remote !== repo.remote) throw new Error('Configured repository origin changed');
-    await verifyClone(path, repo.remote);
-    const headBefore = (await exec('git', ['rev-parse', 'HEAD'], { cwd: path })).stdout.trim();
-    await exec('git', ['merge-base', '--is-ancestor', run.commitSha, headBefore], { cwd: path });
+    const { path, head: headBefore, baseSha } = await developmentWorkspace(run);
+    cumulativeBaseSha ??= baseSha;
     if ((await exec('git', ['status', '--porcelain=v1', '--untracked-files=all'], { cwd: path })).stdout.trim())
       throw new Error('Development worktree contains uncommitted changes');
     const commitSha = (await exec('git', ['rev-parse', 'HEAD'], { cwd: path })).stdout.trim();
-    if (!/^[a-f0-9]{40}$/.test(commitSha) || commitSha !== headBefore || commitSha === run.commitSha)
+    if (!/^[a-f0-9]{40}$/.test(commitSha) || commitSha !== headBefore || commitSha === baseSha)
       throw new Error('Development HEAD is missing, moved or unchanged');
-    const diff = (await exec('git', ['diff', '--binary', run.commitSha, commitSha],
+    const diff = (await exec('git', ['diff', '--binary', baseSha, commitSha],
       { cwd: path, maxBuffer: 10 * 1024 * 1024 })).stdout;
     if (!diff.trim()) throw new Error('Development commit has no diff');
-    const changedPaths = (await exec('git', ['diff', '--name-only', '--no-renames', run.commitSha, commitSha],
+    const changedPaths = (await exec('git', ['diff', '--name-only', '--no-renames', baseSha, commitSha],
       { cwd: path })).stdout.split('\n').map(item => item.trim()).filter(Boolean);
     if ((await exec('git', ['rev-parse', 'HEAD'], { cwd: path })).stdout.trim() !== commitSha)
       throw new Error('Development HEAD changed during verification');
@@ -314,7 +325,7 @@ export function createGitWorkspaceManager(repositories: Readonly<Record<string, 
     const diffRef = resolve(evidenceDir, `${randomUUID()}.patch`);
     await writeFile(diffRef, diff, { mode: 0o600, flag: 'wx' });
     let cumulativeDiffRef = diffRef;
-    if (cumulativeBaseSha !== run.commitSha) {
+    if (cumulativeBaseSha !== baseSha) {
       if (!cumulativeBaseSha || !/^[a-f0-9]{40}$/.test(cumulativeBaseSha)) throw new Error('Cumulative diff base SHA is invalid');
       await exec('git', ['merge-base', '--is-ancestor', cumulativeBaseSha, commitSha], { cwd: path });
       const cumulative = (await exec('git', ['diff', '--binary', cumulativeBaseSha, commitSha],
@@ -322,7 +333,7 @@ export function createGitWorkspaceManager(repositories: Readonly<Record<string, 
       cumulativeDiffRef = resolve(evidenceDir, `${randomUUID()}.patch`);
       await writeFile(cumulativeDiffRef, cumulative, { mode: 0o600, flag: 'wx' });
     }
-    return { baseSha: run.commitSha, commitSha, diffRef, cumulativeDiffRef, changedPaths, diff };
+    return { baseSha, commitSha, diffRef, cumulativeDiffRef, changedPaths, diff };
   }, async verifyAfterChecks(run, commitSha) {
     const repo = repositories[repoForRun(run)];
     const path = clonePath(run);

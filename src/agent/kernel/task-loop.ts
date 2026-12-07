@@ -69,7 +69,8 @@ export function decideHumanRoute(value: z.infer<typeof routeReviewDecision>, eve
   owner: Task | undefined, allowedRepos: readonly string[], policyVersion: string): RouteDecision {
   if (value.choice === 'ignored') return { kind: 'ignored', reason: value.reason };
   if (value.choice === 'new_task') {
-    if (!allowedRepos.includes(value.repoKey) || (event.repoKey && event.repoKey !== value.repoKey))
+    if (!allowedRepos.includes(value.repoKey) ||
+        (event.repoKey && event.repoKey !== value.repoKey && event.metaData.repositorySelection !== 'default'))
       throw new Error('Repository is not permitted for this event');
     if (value.parentTaskId && (!owner || owner.id !== value.parentTaskId || owner.repoKey !== value.repoKey))
       throw new Error('Related Task must exist in the selected repository');

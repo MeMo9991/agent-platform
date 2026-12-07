@@ -121,6 +121,7 @@ export class SqliteStore implements EventRepository {
           this.db.prepare('UPDATE source_event SET attachments_json=? WHERE id=? AND attachments_json<>?')
             .run(attachments, eventId, attachments);
         }
+        if (source.kind === 'devops-defect') this.coalesceUnroutedDevopsEvents(value.sourceId, value.externalId);
         return { eventId, duplicate: true };
       }
       this.db.prepare(`INSERT INTO source_event
@@ -129,8 +130,36 @@ export class SqliteStore implements EventRepository {
         value.kind, value.title, value.body, value.threadKey ?? null, value.objectKey ?? null, value.repoKey ?? null,
         value.url ?? null, value.occurredAt ?? null, JSON.stringify(value.attachments), JSON.stringify(value.metaData),
         'pending', new Date().toISOString());
+      if (source.kind === 'devops-defect') this.coalesceUnroutedDevopsEvents(value.sourceId, value.externalId);
       this.enqueueInput(sourceEventMessage.create({ eventId }, value.sourceId));
       return { eventId, duplicate: false };
+    });
+  }
+  coalesceUnroutedDevopsEvents(sourceId?: string, externalId?: string): number {
+    return this.transaction(() => {
+      const rows = this.db.prepare(`SELECT e.id FROM source_event e JOIN event_source s ON s.id=e.source_id
+        WHERE s.kind='devops-defect' AND e.status IN ('pending','routing','needs_human')
+          AND (? IS NULL OR e.source_id=?) AND (? IS NULL OR e.external_id=?)
+          AND json_extract(e.routing_data,'$.taskId') IS NULL
+          AND NOT EXISTS (SELECT 1 FROM task t WHERE t.origin_event_id=e.id)
+          AND NOT EXISTS (SELECT 1 FROM task_record r WHERE r.event_id=e.id AND r.kind='event_link')
+        ORDER BY COALESCE(julianday(json_extract(e.meta_data,'$.gmtModified')),julianday(e.received_at)) DESC,
+          e.received_at DESC,e.rowid DESC`).all(sourceId ?? null, sourceId ?? null, externalId ?? null, externalId ?? null);
+      const latest = new Map<string, string>();
+      let superseded = 0;
+      for (const row of rows) {
+        const event = this.get(String(row.id))!;
+        const project = associationFor(event)?.scope ?? event.metaData.businessProjectId;
+        if (project === undefined) continue;
+        const key = JSON.stringify([event.sourceId, String(project), event.externalId]);
+        const newer = latest.get(key);
+        if (!newer) { latest.set(key, event.id); continue; }
+        this.db.prepare("UPDATE source_event SET status='done',lease_until=NULL,routing_data=? WHERE id=?")
+          .run(JSON.stringify({ ...event.routingData, kind: 'ignored', supersededBy: newer,
+            reason: 'DevOps work item updated; route the latest snapshot' }), event.id);
+        superseded++;
+      }
+      return superseded;
     });
   }
   get(id: string): SourceEvent | undefined {
@@ -582,6 +611,10 @@ export class SqliteStore implements EventRepository {
     return this.db.prepare("SELECT id FROM run WHERE status='running' AND worker_id=?")
       .all(workerId).map(row => String(row.id));
   }
+  usageRecoveryRunIds(): string[] {
+    return this.db.prepare('SELECT id FROM run WHERE session_id IS NOT NULL')
+      .all().map(row => String(row.id));
+  }
   workerEventLinks(taskId: string) {
     return this.db.prepare(`SELECT event_id,status FROM task_record WHERE task_id=? AND kind='event_link'
       AND status IN ('pending','delivered','handled') ORDER BY at,id`).all(taskId)
@@ -723,27 +756,12 @@ export class SqliteStore implements EventRepository {
     return Boolean(this.db.prepare(`SELECT 1 FROM task_record WHERE task_id=? AND kind='effect'
       AND status IN ('pending','uncertain') AND json_extract(payload_json,'$.action')='merge' LIMIT 1`).get(taskId));
   }
-  hasReviewResolutionKey(key: string): boolean {
-    return Boolean(this.db.prepare("SELECT 1 FROM task_record WHERE kind='review_resolution' AND idempotency_key=?").get(key));
-  }
   publishedContentReview(taskId: string, targetKind: string, targetId: string) {
     const row = this.db.prepare(`SELECT id FROM task_record WHERE kind='content_review' AND task_id=?
       AND json_extract(payload_json,'$.targetKind')=? AND json_extract(payload_json,'$.targetId')=? LIMIT 1`)
       .get(taskId, targetKind, targetId);
     const record = row && this.getRecord(String(row.id));
     return record?.kind === 'content_review' ? record : undefined;
-  }
-  publishedFindingIdForKey(key: string): string | undefined {
-    const row = this.db.prepare(`SELECT id FROM task_record WHERE kind='review_finding_publication'
-      AND idempotency_key=? LIMIT 1`).get(key);
-    return row && String(row.id);
-  }
-  publishedFinding(taskId: string, reviewRecordId: string, index: number) {
-    const row = this.db.prepare(`SELECT id FROM task_record WHERE task_id=? AND kind='review_finding_publication'
-      AND json_extract(payload_json,'$.reviewRecordId')=? AND json_extract(payload_json,'$.findingIndex')=? LIMIT 1`)
-      .get(taskId, reviewRecordId, index);
-    const record = row && this.getRecord(String(row.id));
-    return record?.kind === 'review_finding_publication' ? record : undefined;
   }
   deleteInactiveTask(id: string): boolean {
     return this.transaction(() => {
@@ -846,53 +864,7 @@ export class SqliteStore implements EventRepository {
   }
   latestReviewedSha(taskId: string): string | undefined {
     const review = this.latestReview(taskId);
-    if (!review) return undefined;
-    if (!isBlockingReview(review)) return review.subjectSha;
-    if (!review.findings.length) return undefined;
-    const rows = this.db.prepare(`SELECT payload_json FROM task_record WHERE task_id=?
-      AND kind='review_resolution' AND json_extract(payload_json,'$.reviewRecordId')=?`)
-      .all(taskId, review.id);
-    const resolved = new Set(rows.map(row => {
-      const value = taskRecord.parse(JSON.parse(String(row.payload_json)));
-      return value.kind === 'review_resolution' ? value.findingIndex : -1;
-    }));
-    return review.findings.every((_, index) => resolved.has(index) &&
-      this.hasPublishedReviewFinding(taskId, review.id, review.subjectSha, index)) ? review.subjectSha : undefined;
-  }
-  hasPublishedReviewFinding(taskId: string, reviewRecordId: string, subjectSha: string, findingIndex: number): boolean {
-    return Boolean(this.db.prepare(`SELECT 1 FROM task_record WHERE task_id=? AND kind='review_finding_publication'
-      AND json_extract(payload_json,'$.reviewRecordId')=?
-      AND json_extract(payload_json,'$.subjectSha')=?
-      AND json_extract(payload_json,'$.findingIndex')=? LIMIT 1`)
-      .get(taskId, reviewRecordId, subjectSha, findingIndex));
-  }
-  saveReviewResolution(input: Extract<TaskRecord, { kind: 'review_resolution' }>): boolean {
-    const value = taskRecord.parse(input);
-    if (value.kind !== 'review_resolution') throw new Error('Review resolution is invalid');
-    return this.transaction(() => {
-      const prior = this.db.prepare("SELECT payload_json FROM task_record WHERE kind='review_resolution' AND idempotency_key=?")
-        .get(value.idempotencyKey);
-      if (prior) {
-        const record = taskRecord.parse(JSON.parse(String(prior.payload_json)));
-        if (record.kind === 'review_resolution' && record.taskId === value.taskId &&
-            record.reviewRecordId === value.reviewRecordId && record.findingIndex === value.findingIndex &&
-            record.disposition === value.disposition && record.reason === value.reason &&
-            record.actor.id === value.actor.id) return this.latestReviewedSha(value.taskId) === value.subjectSha;
-        throw new Error('Review resolution idempotency key conflicts');
-      }
-      const current = this.getTask(value.taskId);
-      const review = this.latestReview(value.taskId);
-      if (!current || current.state !== 'waiting_human' || !review || !isBlockingReview(review) ||
-          review.id !== value.reviewRecordId || review.subjectSha !== value.subjectSha ||
-          value.findingIndex >= review.findings.length ||
-          !this.hasPublishedReviewFinding(value.taskId, review.id, review.subjectSha, value.findingIndex) ||
-          this.db.prepare(`SELECT 1 FROM task_record WHERE task_id=? AND kind='review_resolution'
-            AND json_extract(payload_json,'$.reviewRecordId')=?
-            AND json_extract(payload_json,'$.findingIndex')=?`).get(value.taskId, value.reviewRecordId, value.findingIndex))
-        throw new Error('Review finding is stale or already resolved');
-      this.saveRecord(value);
-      return this.latestReviewedSha(value.taskId) === value.subjectSha;
-    });
+    return review && !isBlockingReview(review) ? review.subjectSha : undefined;
   }
   approvedPolicyEvidence(taskId: string): import('../../authorization/policy/model.js').PolicyApproval[] {
     return this.db.prepare(`SELECT r.payload_json FROM task_record r WHERE r.task_id=?
@@ -1084,9 +1056,9 @@ export class SqliteStore implements EventRepository {
     if (!current || current.status !== expectedStatus || current.taskId !== value.taskId ||
         current.iteration !== value.iteration || current.stage !== value.stage)
       throw new Error('Run changed or is missing');
-    const result = this.db.prepare(`UPDATE run SET status=?,attempt=?,lease_until=?,agent_kind=?,session_id=?,workspace_ref=?,
+    const result = this.db.prepare(`UPDATE run SET status=?,attempt=?,lease_until=?,agent_kind=?,model=?,session_id=?,workspace_ref=?,
       skill_ref=?,commit_sha=?,usage=?,result_ref=?,ended_at=?,payload_json=?,worker_id=?,queue_class=? WHERE id=? AND status=?`)
-      .run(value.status, value.attempt, value.leaseUntil ?? null, value.agentKind ?? null, value.sessionId ?? null,
+      .run(value.status, value.attempt, value.leaseUntil ?? null, value.agentKind ?? null, value.model ?? null, value.sessionId ?? null,
         value.workspaceRef ?? null, value.skillRef ? JSON.stringify(value.skillRef) : null, value.commitSha ?? null,
         value.usage ? JSON.stringify(value.usage) : null, value.resultRef ?? null, value.endedAt ?? null,
         JSON.stringify(value), value.workerId ?? null, value.queueClass ?? 'normal', value.id, expectedStatus);

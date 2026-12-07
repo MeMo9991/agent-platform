@@ -32,6 +32,7 @@ export interface DeliveryStore extends DeliveryDispatchStore {
   getRun(id: string): Run | undefined;
   hasPolicyWarning(taskId: string, ruleId: string, gate: string): boolean;
   verifiedDevelopment(taskId: string, sha: string): Extract<TaskRecord, { kind: 'development' }> | undefined;
+  firstDevelopmentBase(taskId: string): string | undefined;
   verificationChecks(taskId: string, iteration: number, sha: string): Extract<TaskRecord, { kind: 'check' }>[];
   get(id: string): SourceFact | undefined;
 }
@@ -113,11 +114,12 @@ export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmit
     if (!reviewRun || reviewRun.stage !== 'review' || reviewRun.status !== 'succeeded' ||
         reviewRun.iteration !== task.iteration || reviewRun.commitSha !== sourceSha)
       throw new Error('Independent review Run is incomplete');
-    if (!task.baseRef) throw new Error('Task has no reviewed base SHA');
-    const { changed, diff } = await git.readDiff(run.workspaceRef, task.baseRef, sourceSha);
+    const baseSha = store.firstDevelopmentBase(taskId) ?? task.baseRef;
+    if (!baseSha) throw new Error('Task has no reviewed base SHA');
+    const { changed, diff } = await git.readDiff(run.workspaceRef, baseSha, sourceSha);
     if (!changed.length) throw new Error('Development diff is empty');
     const targetSha = await host.readTarget(repo.targetBranch);
-    await git.verifyTargetDiff(repo, run.workspaceRef, task.baseRef, sourceSha, targetSha);
+    await git.verifyTargetDiff(repo, run.workspaceRef, baseSha, sourceSha, targetSha);
     return { task, repo, host, review, sourceSha, targetSha, changed, diff, checks, sourcePath: run.workspaceRef };
   }
   async function writableFacts(taskId: string) {

@@ -25,6 +25,9 @@ platform:
         enabled: false
         type: maven
         buildFile: CloudBom/pom.xml
+        # 可选测试 JVM 参数；${CACHE} 会替换为本次 Maven 依赖缓存路径。
+        # testJvmArgs:
+        #   - --add-opens=java.base/java.lang=ALL-UNNAMED
       # 功能验证本地程序url+端口 不配置不启动
       functionalVerificationUrl:
 

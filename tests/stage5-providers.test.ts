@@ -180,3 +180,120 @@ test('change reads ignore remote CI and branch rules while retaining conflicts a
     for (const host of [github, gitlab]) await assert.rejects(snapshot(host), /target changed/);
   } finally { delete process.env.AGENT_STAGE5_TEST_TOKEN; }
 });
+
+test('GitLab creates squash MRs with the approved title and rejects incompatible project settings', async () => {
+  const sourceSha = 'a'.repeat(40);
+  const targetSha = 'b'.repeat(40);
+  const title = 'Task<11503986> 工程配置ECN中增加显示工程配置表版本号';
+  let project = { squash_option: 'default_off', squash_commit_template: '%{title}' };
+  let squash = true;
+  let posts = 0;
+  process.env.AGENT_STAGE5_TEST_TOKEN = 'fixture-token';
+  try {
+    const host = createGitLabCodeHost({ repoKey: 'repo', provider: 'gitlab',
+      hostUrl: 'https://gitlab.example.test', projectRef: 'team/repo', targetBranch: 'main',
+      credentialsRef: 'env:AGENT_STAGE5_TEST_TOKEN', localChecks: [] }, async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (init?.method === 'POST') {
+        posts++;
+        assert.deepEqual(JSON.parse(String(init.body)), { source_branch: 'agent-platform/task',
+          target_branch: 'main', title, squash: true });
+        return Response.json({ iid: 42, sha: sourceSha, target_branch: 'main', squash });
+      }
+      if (path.endsWith('/branches/main')) return Response.json({ commit: { id: targetSha } });
+      if (path.includes('/branches/')) return Response.json({ commit: { id: sourceSha } });
+      assert.ok(path.endsWith('/projects/team%2Frepo'));
+      return Response.json(project);
+    });
+    const request = { sourceSha, targetSha, targetBranch: 'main', sourceBranch: 'agent-platform/task', title };
+    assert.equal((await host.openChange(request)).sourceSha, sourceSha);
+    project.squash_commit_template = '%{all_commits}';
+    await assert.rejects(host.openChange(request), /default.*title/);
+    project = { squash_option: 'never', squash_commit_template: '%{title}' };
+    await assert.rejects(host.openChange(request), /allow squash/);
+    assert.equal(posts, 1);
+    project = { squash_option: 'default_on', squash_commit_template: '' };
+    squash = false;
+    await assert.rejects(host.openChange(request), /squash mode/);
+  } finally { delete process.env.AGENT_STAGE5_TEST_TOKEN; }
+});
+
+for (const scenario of ['matching', 'line-offset', 'changed-content', 'changed-mode', 'truncated', 'timeout', 'wrong-head'] as const)
+  test(`GitLab squash after target advancement verifies the change patch: ${scenario}`, async () => {
+    const sourceSha = 'a'.repeat(40), targetSha = 'b'.repeat(40), squashSha = 'c'.repeat(40);
+    const mergedSha = 'd'.repeat(40), baseSha = 'e'.repeat(40);
+    process.env.AGENT_STAGE5_TEST_TOKEN = 'fixture-token';
+    try {
+      const host = createGitLabCodeHost({ repoKey: 'repo', provider: 'gitlab', hostUrl: 'https://gitlab.example.test',
+        projectRef: 'team/repo', targetBranch: 'main', credentialsRef: 'env:AGENT_STAGE5_TEST_TOKEN', localChecks: [] },
+      async input => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith('/merge_requests/42')) return Response.json({ iid: 42, state: 'merged',
+          source_branch: 'agent-platform/task', target_branch: 'main', sha: sourceSha,
+          merge_commit_sha: mergedSha, squash_commit_sha: squashSha,
+          diff_refs: { base_sha: baseSha, head_sha: scenario === 'wrong-head' ? baseSha : sourceSha } });
+        if (url.pathname.endsWith(`/commits/${mergedSha}`))
+          return Response.json({ parent_ids: [targetSha, squashSha] });
+        if (url.pathname.endsWith(`/commits/${squashSha}`)) return Response.json({ parent_ids: [targetSha] });
+        if (url.pathname.endsWith('/compare')) {
+          const from = url.searchParams.get('from'), to = url.searchParams.get('to');
+          if (from === sourceSha && to === squashSha)
+            return Response.json({ compare_timeout: false, diffs: [{ new_path: 'unrelated.java', diff: '+target work' }] });
+          assert.ok((from === baseSha && to === sourceSha) || (from === targetSha && to === squashSha));
+          const squashed = from === targetSha;
+          return Response.json({ compare_timeout: squashed && scenario === 'timeout', diffs: [{
+            old_path: 'src/fix.java', new_path: 'src/fix.java', a_mode: '100644',
+            b_mode: squashed && scenario === 'changed-mode' ? '100755' : '100644',
+            new_file: false, renamed_file: false, deleted_file: false,
+            too_large: squashed && scenario === 'truncated',
+            diff: squashed && scenario === 'changed-content' ? '@@ -1 +1 @@\n-before\n+unreviewed\n'
+              : squashed && scenario === 'line-offset' ? '@@ -20 +20 @@\n-before\n+reviewed\n'
+                : '@@ -1 +1 @@\n-before\n+reviewed\n',
+          }] });
+        }
+        assert.ok(url.pathname.endsWith('/branches/main'));
+        return Response.json({ commit: { id: mergedSha } });
+      });
+      const snapshot = await host.readChange({ provider: 'gitlab', repoKey: 'repo', id: '42', sourceSha, targetSha });
+      assert.equal(snapshot.preMergeTargetSha, ['matching', 'line-offset'].includes(scenario) ? targetSha : undefined);
+    } finally { delete process.env.AGENT_STAGE5_TEST_TOKEN; }
+  });
+
+for (const scenario of ['merge', 'fast-forward', 'different-content', 'timeout', 'missing-diffs',
+  'wrong-squash-parent', 'wrong-merge-parent', 'unlinked-squash'] as const)
+  test(`GitLab squash merge receipt verifies source content and target ancestry: ${scenario}`, async () => {
+    const sourceSha = 'a'.repeat(40);
+    const targetSha = 'b'.repeat(40);
+    const squashSha = 'c'.repeat(40);
+    const mergedSha = scenario === 'fast-forward' ? squashSha : 'd'.repeat(40);
+    const otherSha = 'e'.repeat(40);
+    process.env.AGENT_STAGE5_TEST_TOKEN = 'fixture-token';
+    try {
+      const host = createGitLabCodeHost({ repoKey: 'repo', provider: 'gitlab',
+        hostUrl: 'https://gitlab.example.test', projectRef: 'team/repo', targetBranch: 'main',
+        credentialsRef: 'env:AGENT_STAGE5_TEST_TOKEN', localChecks: [] }, async input => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith('/merge_requests/42')) return Response.json({ iid: 42, state: 'merged',
+          source_branch: 'agent-platform/task', target_branch: 'main', sha: sourceSha,
+          merge_commit_sha: mergedSha, squash_commit_sha: squashSha, detailed_merge_status: 'merged' });
+        if (url.pathname.endsWith(`/commits/${squashSha}`)) return Response.json({
+          parent_ids: [scenario === 'wrong-squash-parent' ? otherSha : targetSha] });
+        if (url.pathname.endsWith(`/commits/${mergedSha}`)) return Response.json({
+          parent_ids: [scenario === 'wrong-merge-parent' ? otherSha : targetSha,
+            scenario === 'unlinked-squash' ? sourceSha : squashSha] });
+        if (url.pathname.endsWith('/compare')) {
+          assert.equal(url.searchParams.get('from'), sourceSha);
+          assert.equal(url.searchParams.get('to'), squashSha);
+          assert.equal(url.searchParams.get('straight'), 'true');
+          return Response.json({ compare_timeout: scenario === 'timeout',
+            ...(scenario === 'missing-diffs' ? {} : { diffs: scenario === 'different-content' ? [{ diff: '+unreviewed' }] : [] }) });
+        }
+        assert.ok(url.pathname.endsWith('/branches/main'));
+        return Response.json({ commit: { id: otherSha } });
+      });
+      const snapshot = await host.readChange({ provider: 'gitlab', repoKey: 'repo', id: '42', sourceSha, targetSha });
+      assert.equal(snapshot.sourceSha, sourceSha);
+      assert.equal(snapshot.mergedSha, mergedSha);
+      assert.equal(snapshot.preMergeTargetSha, ['merge', 'fast-forward'].includes(scenario) ? targetSha : undefined);
+    } finally { delete process.env.AGENT_STAGE5_TEST_TOKEN; }
+  });

@@ -8,7 +8,7 @@ import { createGitWorkspaceManager } from '../src/agent/worker/workspace.js';
 import { platformConfig, projectGroup, configuredGroupVerifier } from '../src/configuration/config.js';
 import { groupVerifier } from '../src/agent/worker/group-verifiers.js';
 import { mavenVerifier } from '../src/agent/worker/verifiers/maven.js';
-import { changedMavenModules } from '../src/agent/worker/maven-modules.js';
+import { changedMavenModules, changedMavenTests } from '../src/agent/worker/maven-modules.js';
 
 function git(path: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd: path, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -47,26 +47,31 @@ test('group verification snapshots every repository and detects changed check in
     const runtime = join(root, 'runtime');
     const workspace = createGitWorkspaceManager(repos, runtime, () => 'a',
       run => run.stage === 'verify' ? join(runtime, 'clones', 'develop') : undefined,
-      undefined, undefined, { a: { projectKey: 'other-maven-project', searchRoot: root,
-        buildFile: 'build/pom.xml', repositories: repos } });
+      undefined, () => git(first.path, 'rev-parse', 'HEAD'), { a: { projectKey: 'other-maven-project', searchRoot: root,
+        buildFile: 'build/pom.xml', moduleSelection: 'changed-maven', repositories: repos } });
     const now = new Date().toISOString();
     const develop = { id: 'develop', taskId: 'task', iteration: 1, stage: 'develop' as const,
       status: 'running' as const, priority: 0, attempt: 0, createdAt: now };
     const base = await workspace.prepare(develop);
     writeFileSync(join(base.path, 'pom.xml'), '<project>changed</project>\n');
-    git(base.path, 'add', 'pom.xml');
+    mkdirSync(join(base.path, 'src/test/java/x'), { recursive: true });
+    writeFileSync(join(base.path, 'src/test/java/x/NewTest.java'), 'package x; class NewTest {}');
+    git(base.path, 'add', '.');
     git(base.path, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'change');
     const sha = git(base.path, 'rev-parse', 'HEAD');
     const verify = { ...develop, id: 'verify', stage: 'verify' as const, commitSha: sha };
     await workspace.prepare(verify);
     const copy = await workspace.prepareCheckCopy!(verify);
     assert.equal(copy.groupManifest?.inputs.length, 2);
+    assert.deepEqual(copy.groupManifest?.changedTests, ['x.NewTest']);
     assert.equal(copy.groupManifest?.inputs.find(item => item.repoKey === 'a')?.sha, sha);
     assert.equal(copy.groupManifest?.inputs.find(item => item.repoKey === 'b')?.sha,
       git(second.path, 'rev-parse', 'HEAD'));
     const running = { ...verify, workspaceRef: join(runtime, 'clones', 'verify'),
       checkWorkspaceRef: copy.path, groupManifest: copy.groupManifest };
     await workspace.verifyGroupCheckCopy!(running);
+    await assert.rejects(workspace.verifyGroupCheckCopy!({ ...running,
+      groupManifest: { ...copy.groupManifest!, changedTests: ['ForgedTest'] } }), /test selection/);
     writeFileSync(join(copy.path, 'service-b', 'pom.xml'), 'tampered\n');
     await assert.rejects(workspace.verifyGroupCheckCopy!(running), /changed during checks/);
     writeFileSync(join(copy.path, 'service-b', 'pom.xml'), '<project>b</project>\n');
@@ -96,7 +101,8 @@ test('repository Maven and npm verification are selected by type for arbitrary p
     assert.equal(projectGroup.safeParse({ ...base, verification: { type: 'maven', buildFile: '../pom.xml' } }).success, false);
     assert.equal(projectGroup.safeParse({ ...base, verification: { type: 'maven', scope: 'group' } }).success, false);
     assert.equal(projectGroup.safeParse({ ...base, verification: { type: 'npm', checks: [] } }).success, false);
-    assert.equal(projectGroup.safeParse({ ...base, verification: { type: 'maven', testJvmArgs: ['-Xmx1g'] } }).success, false);
+    assert.equal(projectGroup.safeParse({ ...base, verification: { type: 'maven', testJvmArgs: ['-Xmx1g'] } }).success, true);
+    assert.equal(projectGroup.safeParse({ ...base, verification: { type: 'maven', testJvmArgs: [''] } }).success, false);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -130,6 +136,35 @@ test('changed Maven modules come from pinned Git commits and reactor POMs', asyn
     git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'unknown module');
     await assert.rejects(changedMavenModules(root, domainSha, git(root, 'rev-parse', 'HEAD')),
       /outside the reactor/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('changed Maven tests include added and modified test classes but exclude deletions and helpers', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-platform-maven-tests-'));
+  try {
+    git(root, 'init');
+    const files = ['a/src/test/java/com/one/ServiceTest.java', 'a/src/test/java/com/one/DeletedTest.java'];
+    for (const file of files) {
+      mkdirSync(join(root, file, '..'), { recursive: true });
+      writeFileSync(join(root, file), 'class Test {}');
+    }
+    git(root, 'add', '.');
+    git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'base');
+    const base = git(root, 'rev-parse', 'HEAD');
+    rmSync(join(root, files[1]!));
+    for (const file of [files[0]!, 'b/src/test/java/com/two/ServiceTest.java',
+      'b/src/test/java/com/two/TestNew.java', 'b/src/test/java/com/two/Helper.java',
+      'b/src/main/java/com/two/ProductionTest.java']) {
+      mkdirSync(join(root, file, '..'), { recursive: true });
+      writeFileSync(join(root, file), 'class Test { int changed; }');
+    }
+    git(root, 'add', '.');
+    git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'tests');
+    const sha = git(root, 'rev-parse', 'HEAD');
+    assert.deepEqual(await changedMavenTests(root, base, sha),
+      ['com.one.ServiceTest', 'com.two.ServiceTest', 'com.two.TestNew']);
+    assert.deepEqual(await changedMavenTests(root, sha, sha), []);
+    await assert.rejects(changedMavenTests(root, 'invalid', sha), /pinned commits/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

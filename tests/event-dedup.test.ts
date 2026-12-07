@@ -7,6 +7,7 @@ import { createEventIngress } from '../src/event/ingress.js';
 import { createTaskCandidateFinder } from '../src/agent/router/candidate-finder.js';
 import { normalizeDefect, defectMetadataFields } from '../src/event/sources/devops/defects.js';
 import { createEventLoop, createKernelCoordinator } from './kernel-fixture.js';
+import { startLocalApi } from '../src/api/local.js';
 
 const sourceId = 'fixture';
 const event = { sourceId, externalId: 'A', objectKey: 'A', revision: '1', kind: 'bug',
@@ -97,4 +98,101 @@ test('DevOps feedback ignores modification clock but detects same-revision conte
     assert.deepEqual(store.accept(repeat), { eventId: first.eventId, duplicate: true });
     assert.throws(() => store.accept({ ...repeat, body: 'adapter forgot to advance revision' }), EventRevisionConflict);
   } finally { store.close(); }
+});
+
+test('unrouted DevOps updates leave one actionable snapshot and retain the old content', () => {
+  const store = new SqliteStore(':memory:', { [sourceId]: defectMetadataFields });
+  try {
+    store.registerSource(sourceId, 'devops-defect', 'fixture', true);
+    const raw = { id: 1, subject: '待路由缺陷', businessProjectId: 42, type: 'defect' as const, statusId: 3166016,
+      description: '', descriptionId: 'description', gmtCreated: '2026-11-01 10:00:00',
+      gmtModified: '2026-12-01 10:00:00', priority: 'HIGH', environment: 'test' };
+    const snapshot = (modified: string, body: string, project = 42) => normalizeDefect(
+      { ...raw, businessProjectId: project, gmtModified: modified }, { sourceId, businessProjectId: project },
+      { body, attachments: [] });
+    const first = store.accept(snapshot('2026-12-01 10:00:00', '描述\n评论一'));
+    const loop = createEventLoop(store, {}, 'p1', 'fixture', 'qoder');
+    loop.processOne();
+    assert.equal(store.get(first.eventId)?.status, 'needs_human');
+    const second = store.accept(snapshot('2026-12-01 11:00:00', '描述\n评论一\n评论二'));
+    assert.equal(store.get(first.eventId)?.status, 'done');
+    assert.equal(store.get(first.eventId)?.routingData?.supersededBy, second.eventId);
+    assert.equal(store.get(first.eventId)?.body, '描述\n评论一');
+    loop.processOne();
+    const coordinator = createKernelCoordinator(store, {}, 'p1', 'fixture', 'qoder', ['repo']);
+    assert.throws(() => coordinator.resolveHumanRoute({ choice: 'ignored', eventId: first.eventId,
+      actor: { kind: 'human', id: 'owner' }, at: new Date().toISOString(),
+      idempotencyKey: 'stale-decision', reason: '旧页面' }), /updated/);
+    const delayed = store.accept(snapshot('2026-12-01 10:30:00', '延迟送达的旧评论'));
+    assert.equal(store.get(delayed.eventId)?.status, 'done');
+    assert.equal(store.get(delayed.eventId)?.routingData?.supersededBy, second.eventId);
+    assert.equal(store.get(second.eventId)?.status, 'needs_human');
+    const otherProject = store.accept(snapshot('2026-12-01 12:00:00', '另一项目相同编号', 43));
+    assert.equal(store.get(otherProject.eventId)?.status, 'pending');
+    assert.equal(store.get(second.eventId)?.status, 'needs_human');
+    assert.equal(store.db.prepare("SELECT count(*) AS n FROM source_event WHERE status IN ('pending','needs_human')").get()?.n, 2);
+    assert.deepEqual(store.accept(snapshot('2026-12-01 11:00:00', '描述\n评论一\n评论二')),
+      { eventId: second.eventId, duplicate: true });
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM source_event').get()?.n, 4);
+    store.db.prepare("UPDATE source_event SET status='needs_human',routing_data=NULL WHERE id=?").run(first.eventId);
+    assert.equal(store.coalesceUnroutedDevopsEvents(), 1);
+    assert.equal(store.get(first.eventId)?.routingData?.supersededBy, second.eventId);
+    assert.equal(store.coalesceUnroutedDevopsEvents(), 0);
+  } finally { store.close(); }
+});
+
+test('DevOps updates after routing remain followups on the existing task', () => {
+  const store = new SqliteStore(':memory:', { [sourceId]: defectMetadataFields });
+  try {
+    store.registerSource(sourceId, 'devops-defect', 'fixture', true);
+    const raw = { id: 2, subject: '路线保存异常', businessProjectId: 42, type: 'defect' as const, statusId: 3166016,
+      description: '', descriptionId: 'description', gmtCreated: '2026-11-01 10:00:00',
+      gmtModified: '2026-12-01 10:00:00', priority: 'HIGH', environment: 'test' };
+    const normalized = normalizeDefect(raw, { sourceId, businessProjectId: 42 },
+      { body: '保存时报错', attachments: [] }, { repoKey: 'repo', reason: 'repository-name' });
+    const first = store.accept(normalized);
+    const loop = createEventLoop(store, { [sourceId]: 'repo' }, 'p1', 'fixture', 'qoder');
+    loop.processOne();
+    const taskId = store.db.prepare('SELECT id FROM task WHERE origin_event_id=?').get(first.eventId)?.id;
+    assert.ok(taskId);
+    const update = store.accept(normalizeDefect({ ...raw, gmtModified: '2026-12-01 11:00:00' },
+      { sourceId, businessProjectId: 42 }, { body: '保存时报错\n评论：补充重现步骤', attachments: [] },
+      { repoKey: 'repo', reason: 'repository-name' }));
+    assert.equal(store.get(first.eventId)?.routingData?.supersededBy, undefined);
+    loop.processOne();
+    assert.equal(store.get(update.eventId)?.routingData?.taskId, taskId);
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM task').get()?.n, 1);
+  } finally { store.close(); }
+});
+
+test('inbox exposes only the latest DevOps snapshot and old event pages link to it', async () => {
+  const store = new SqliteStore(':memory:', { [sourceId]: defectMetadataFields });
+  let server: Awaited<ReturnType<typeof startLocalApi>> | undefined;
+  try {
+    store.registerSource(sourceId, 'devops-defect', 'fixture', true);
+    const loop = createEventLoop(store, {}, 'p1', 'fixture', 'qoder');
+    const accept = (revision: string) => {
+      const result = store.accept({ ...event, revision, body: `描述\n评论版本 ${revision}`,
+        metaData: { businessProjectId: 42, gmtModified: `2026-12-01 10:0${revision}:00` } });
+      loop.processOne();
+      return result.eventId;
+    };
+    const first = accept('1');
+    accept('2');
+    const latest = accept('3');
+    server = await startLocalApi(store, createKernelCoordinator(store, {}, 'p1', 'fixture', 'qoder', ['repo']),
+      { actorId: 'owner', dashboard: { actorId: 'owner', repoKeys: ['repo'] } });
+    const root = `http://127.0.0.1:${server.port}`;
+    const inbox = await (await fetch(`${root}/api/inbox`)).json();
+    assert.deepEqual(inbox.events.map((item: { id: string }) => item.id), [latest]);
+    const old = await (await fetch(`${root}/api/events/${first}`)).json();
+    assert.equal(old.supersededBy, latest);
+    assert.equal(old.body, '描述\n评论版本 1');
+    const stale = await fetch(`${root}/api/events/${first}/routes`, { method: 'POST',
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ choice: 'ignored',
+        idempotencyKey: 'stale-http', reason: '基于旧页面的决定' }) });
+    assert.equal(stale.status, 409);
+    assert.match((await stale.json()).error, /updated/);
+    assert.equal(store.get(latest)?.status, 'needs_human');
+  } finally { await server?.stop(); store.close(); }
 });

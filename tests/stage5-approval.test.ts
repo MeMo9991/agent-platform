@@ -206,7 +206,7 @@ test('action approval cannot be requested without a passing review', () => {
   } finally { store.close(); }
 });
 
-test('blocking findings require a decision for every item and invalidate earlier action approval', () => {
+test('blocking findings invalidate action approval even with legacy human resolutions', () => {
   const store = new SqliteStore(':memory:');
   const at = new Date().toISOString();
   const sourceSha = 'a'.repeat(40);
@@ -240,17 +240,16 @@ test('blocking findings require a decision for every item and invalidate earlier
       reviewRecordId: 'review-block', findingIndex: 0, subjectSha: sourceSha,
       disposition: 'false_positive' as const, reason: 'Checked against the cited line',
       idempotencyKey: 'resolve-1', actor: { kind: 'human' as const, id: 'owner' }, at: later };
-    assert.equal(store.saveReviewResolution(resolution), false);
-    assert.throws(() => store.saveReviewResolution({ ...resolution, id: 'duplicate-index',
-      idempotencyKey: 'different' }), /already resolved/);
-    assert.equal(store.saveReviewResolution({ ...resolution, id: 'resolution-2', findingIndex: 1,
-      idempotencyKey: 'resolve-2', reason: 'Risk accepted for this SHA' }), true);
-    assert.equal(store.latestReviewedSha('task'), sourceSha);
+    store.saveRecord(resolution);
+    store.saveRecord({ ...resolution, id: 'resolution-2', findingIndex: 1,
+      idempotencyKey: 'resolve-2', reason: 'Risk accepted for this SHA' });
+    assert.equal(store.getRecord('resolution-1')?.kind, 'review_resolution');
+    assert.equal(store.latestReviewedSha('task'), undefined);
     assert.equal(store.hasActionApproval(input), false);
   } finally { store.close(); }
 });
 
-test('review resolution API binds the approver identity and current Task version', async () => {
+test('removed finding publication and resolution APIs cannot unblock review', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'stage5-review-'));
   const store = new SqliteStore(':memory:');
   let api: Awaited<ReturnType<typeof startLocalApi>> | undefined;
@@ -295,38 +294,23 @@ test('review resolution API binds the approver identity and current Task version
     const input = { expectedVersion: Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('task')?.version),
       reviewRecordId: reviewId, findingIndex: 0, subjectSha: 'a'.repeat(40),
       disposition: 'false_positive', reason: 'Verified cited line', idempotencyKey: 'decision' };
-    assert.equal((await send(input)).status, 409);
     const publish = (value: unknown) => fetch(`http://127.0.0.1:${api!.port}/api/tasks/task/review-findings`,
       { method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify(value) });
     const publication = { expectedVersion: input.expectedVersion, reviewRecordId: reviewId,
       findingIndex: 0, subjectSha: input.subjectSha, file: 'src/a.ts', severity: 'high',
       evidence: 'Confirmed regression', impact: 'Breaks current behavior', idempotencyKey: 'publish-one' };
-    assert.equal((await publish({ ...publication, findingIndex: 1 })).status, 409);
-    assert.equal((await publish({ ...publication, subjectSha: 'b'.repeat(40) })).status, 409);
-    assert.equal((await publish(publication)).status, 200);
-    const detail = await fetch(`http://127.0.0.1:${api.port}/api/tasks/task`).then(response => response.json()) as { records: Record<string, unknown>[] };
-    assert.equal(detail.records.find(record => record.id === reviewId)?.findings, undefined);
-    const shown = detail.records.find(record => record.kind === 'review_finding_publication');
-    assert.equal(shown?.reviewRecordId, reviewId);
-    assert.equal(shown?.findingIndex, 0);
-    assert.equal(shown?.subjectSha, input.subjectSha);
-    assert.equal(shown?.file, 'src/a.ts');
-    assert.equal(shown?.evidence, 'Confirmed regression');
-    assert.equal(shown?.impact, 'Breaks current behavior');
-    assert.equal((await publish({ ...publication, file: 'src/other.ts', idempotencyKey: 'publish-again' })).status, 409);
-    assert.equal((await send({ ...input, actor: { kind: 'human', id: 'attacker' } })).status, 400);
-    assert.equal((await send({ ...input, expectedVersion: input.expectedVersion - 1 })).status, 409);
-    assert.equal((await send(input)).status, 200);
-    assert.equal(store.getTask('task')?.state, 'ready_to_merge');
-    const saved = store.getRecord(String(store.db.prepare("SELECT id FROM task_record WHERE kind='review_resolution'").get()?.id));
-    assert.equal(saved?.kind === 'review_resolution' && saved.actor.id, 'local-owner');
-    store.saveTransition('task', 'waiting_human', 'Subsequent delivery approval', at, 'delivery-wait',
-      { kind: 'system', id: 'test' });
-    const versionBeforeReplay = store.taskVersion('task');
-    assert.equal((await send(input)).status, 200);
+    assert.equal((await publish(publication)).status, 404);
+    assert.equal((await send(input)).status, 404);
     assert.equal(store.getTask('task')?.state, 'waiting_human');
-    assert.equal(store.taskVersion('task'), versionBeforeReplay);
+    assert.equal(store.latestReviewedSha('task'), undefined);
+    assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_record WHERE kind IN ('review_finding_publication','review_resolution')").get()?.n, 0);
+    const detail = await fetch(`http://127.0.0.1:${api.port}/api/tasks/task`).then(response => response.json()) as { records: Record<string, unknown>[] };
+    assert.equal(detail.records.find(record => record.id === reviewId)?.findingCount, 1);
+    assert.equal(detail.records.find(record => record.id === reviewId)?.findings, undefined);
+    const draft = await fetch(`http://127.0.0.1:${api.port}/api/tasks/task/reviews/${reviewId}/draft-findings`);
+    assert.equal(draft.status, 200);
+    assert.equal((await draft.json() as { findings: { file: string }[] }).findings[0]?.file, 'src/a.ts');
   } finally { await api?.stop(); store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
@@ -345,10 +329,6 @@ test('empty blocking review requires human retry on the same SHA before merge re
     assert.equal(store.getTask('task')?.state, 'waiting_human');
     assert.equal(store.latestReviewedSha('task'), undefined);
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM run WHERE stage='develop'").get()?.n, 0);
-    assert.throws(() => store.saveReviewResolution({ id: 'fabricated', taskId: 'task',
-      kind: 'review_resolution', reviewRecordId: store.latestReview('task')!.id, findingIndex: 0,
-      subjectSha: sourceSha, disposition: 'false_positive', reason: 'No finding exists',
-      idempotencyKey: 'fabricated', actor: { kind: 'human', id: 'owner' }, at }), /stale/);
     const version = Number(store.db.prepare('SELECT version FROM task WHERE id=?').get('task')?.version);
     submitLocalTaskCommand(coordinator.submitInput, { actorId: 'owner', kind: 'retry', taskId: 'task', expectedVersion: version,
       reason: 'Review supplied no actionable finding', idempotencyKey: 'retry-empty-review' });

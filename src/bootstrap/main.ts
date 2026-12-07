@@ -213,6 +213,8 @@ const processPendingInputs = () => {
   catch (error) { console.error('Kernel inbox processing failed', error); }
 };
 // Recover persisted work before opening inputs or starting dispatch.
+const supersededEvents = runtime.store.coalesceUnroutedDevopsEvents();
+if (supersededEvents) console.log(`Consolidated ${supersededEvents} superseded unrouted DevOps snapshots`);
 recoverStopInbox(runtime.store);
 processPendingInputs();
 delivery.recover();

@@ -37,7 +37,7 @@ export function startLocalApi(store: SqliteStore, coordinator: KernelCoordinator
       try {
         const bytes = readFileSync(resolve('web/dist', filename));
         const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
-          '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' }[extname(filename)] ?? 'application/octet-stream';
+          '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' }[extname(filename)] ?? 'application/octet-stream';
         response.writeHead(200, { 'content-type': mime, 'x-content-type-options': 'nosniff', 'cache-control': 'no-store',
           'content-security-policy': "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'" });
         response.end(bytes); return;
