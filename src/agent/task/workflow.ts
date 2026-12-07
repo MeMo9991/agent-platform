@@ -32,7 +32,8 @@ export function decideAgentEvent(task: Task, run: Run, event: AgentEvent, hasPen
     return { state: 'blocked', reason: 'Successful Agent result has no verified result reference' };
   if (run.stage === 'develop') {
     const proof = event.development;
-    if (!proof || proof.baseSha !== task.baseRef || proof.commitSha === proof.baseSha ||
+    if (!proof) return { state: 'blocked', reason: event.error ?? 'Development evidence is missing' };
+    if (proof.baseSha !== task.baseRef || proof.commitSha === proof.baseSha ||
         !proof.postCheckVerified || (developmentChecksRequired && proof.checks.length === 0) ||
         proof.checks.some(check => check.result !== 'passed' || check.exitCode !== 0 || !check.terminationConfirmed))
       return { state: 'blocked', reason: 'Development lacks matching diff, commit SHA and passing local checks' };

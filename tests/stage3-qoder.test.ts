@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { createHash } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -207,7 +208,7 @@ test('Qoder confirms input only after assistant output and keeps an early exit p
   assert.equal(runner.capabilities().resume, 'unsupported');
   assert.equal(runner.capabilities().send, 'unsupported');
   assert.equal(runner.capabilities().attachments, 'supported');
-  assert.equal(runner.capabilities().usage, 'unverified');
+  assert.equal(runner.capabilities().usage, 'supported');
   try {
     const request = { taskId: 'task-1', runId: 'run-1', stage: 'investigate' as const,
       mandate: { sourceEventId: 'event-1', repoKey: 'agent-platform', goal: 'Investigate',
@@ -235,20 +236,35 @@ test('Qoder confirms input only after assistant output and keeps an early exit p
     child.stdout?.emit('data', JSON.stringify({ type: 'assistant', session_id: 'native-1',
       message: { content: [{ type: 'text', text: 'Investigating' }] } }) + '\n');
     assert.deepEqual(await starting, { sessionId: 'native-1', model: 'Auto' });
+    const reportCredits = (requestId: string, credits: unknown, sessionId = 'native-1') =>
+      child.stdout?.emit('data', JSON.stringify({ type: 'assistant', session_id: sessionId,
+        message: { id: requestId, usage: { request_id: requestId, credits } } }) + '\n');
+    reportCredits('request-1', 0.25);
+    reportCredits('request-1', 0.5);
+    reportCredits('request-2', 0.25);
+    reportCredits('other-session', 100, 'foreign-session');
+    reportCredits('invalid', -1);
+    reportCredits('invalid-string', '10');
+    const liveUsage = await runner.read('native-1');
+    assert.deepEqual(liveUsage.kind !== 'unknown' && liveUsage.usage, { kind: 'credits', credits: 0.75 });
+
     let cancellationConfirmed = false;
     const cancelling = runner.cancel('native-1').then(value => { cancellationConfirmed = true; return value; });
     await Promise.resolve();
     assert.equal(cancellationConfirmed, false);
     child.stdout?.emit('data', JSON.stringify({ type: 'result', subtype: 'success',
-      session_id: 'native-1', result: 'Investigated', is_error: false }) + '\n');
+      session_id: 'native-1', result: 'Investigated', is_error: false, total_credits: 1.5 }) + '\n');
     child.emit('close', 0);
     const finished = await runner.read('native-1');
     assert.equal(finished.kind, 'finished');
+    assert.deepEqual(finished.kind !== 'unknown' && finished.usage, { kind: 'credits', credits: 1.5 });
     assert.equal(finished.kind === 'finished' && finished.exitCode, 0);
     const resultRef = finished.kind === 'finished' ? finished.resultRef! : '';
     const restarted = createQoderRunner({ verified: true, launch() { throw new Error('unexpected launch'); } }, directory);
     assert.equal((await restarted.read('native-1')).kind, 'unknown');
-    assert.equal((await restarted.readDurable!('run-1', 'native-1')).kind, 'finished');
+    const restoredUsage = await restarted.readDurable!('run-1', 'native-1');
+    assert.equal(restoredUsage.kind, 'finished');
+    assert.deepEqual(restoredUsage.kind !== 'unknown' && restoredUsage.usage, { kind: 'credits', credits: 1.5 });
     assert.equal(await restarted.resultSummary!('run-1', 'native-1', resultRef), 'Investigated');
     assert.equal((await restarted.readDurable!('run-1', 'wrong-session')).kind, 'unknown');
     const savedLog = JSON.parse(readFileSync(resultRef, 'utf8'));
@@ -286,6 +302,26 @@ test('Qoder confirms input only after assistant output and keeps an early exit p
     resultOnly.emit('close', 0);
     assert.equal((await startingResult).sessionId, 'native-4');
     assert.equal((await restarted.readDurable!('run-1', 'native-4')).kind, 'finished');
+    let failedTerminated = false;
+    const failed = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() }) as ChildProcess;
+    const failedRunner = createQoderRunner({ verified: true,
+      launch() { return { process: failed, terminate: () => true, isTerminated: () => failedTerminated }; } }, directory);
+    const startingFailed = failedRunner.start(request);
+    failed.stdout?.emit('data', JSON.stringify({ type: 'assistant', session_id: 'native-failed' }) + '\n');
+    await startingFailed;
+    failed.stdout?.emit('data', JSON.stringify({ type: 'result', subtype: 'error_during_execution',
+      session_id: 'native-failed', is_error: true,
+      errors: ['Repeated tool execution was stopped. Change your prompt and continue.'] }) + '\n');
+    assert.equal((await failedRunner.read('native-failed')).kind, 'running');
+    const cancellingFailed = failedRunner.cancel('native-failed');
+    failedTerminated = true;
+    failed.emit('close', 1);
+    assert.deepEqual(await cancellingFailed, { kind: 'accepted' });
+    const failedSnapshot = await failedRunner.read('native-failed');
+    assert.equal(failedSnapshot.kind, 'finished');
+    assert.equal(failedSnapshot.kind === 'finished' && failedSnapshot.exitCode, -1);
+    assert.equal(failedSnapshot.kind === 'finished' && failedSnapshot.error,
+      'Repeated tool execution was stopped. Change your prompt and continue.');
     const orphan = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() }) as ChildProcess;
     const orphanRunner = createQoderRunner({ verified: true,
       launch() { return { process: orphan, terminate: () => true, isTerminated: () => false }; } }, directory);
@@ -300,5 +336,38 @@ test('Qoder confirms input only after assistant output and keeps an early exit p
     assert.equal((await orphanRunner.read('native-orphan')).kind, 'unknown');
     assert.deepEqual(await orphanRunner.cancel('native-orphan'), { kind: 'unsupported' });
     assert.equal((await orphanRunner.readDurable!('run-orphan', 'native-orphan')).kind, 'unknown');
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+
+test('Qoder durable credits include resumed sessions, preserve zero and ignore missing or invalid counters', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'qoder-credits-'));
+  try {
+    const writeLog = (runId: string, sessionId: string, credits: unknown) => {
+      const name = `${runId}-${createHash('sha256').update(sessionId).digest('hex')}.json`;
+      writeFileSync(join(directory, name), JSON.stringify({ runId, nativeSessionId: sessionId,
+        terminationConfirmed: true, closedAt: new Date().toISOString(), exitCode: 0,
+        stdout: JSON.stringify({ type: 'result', subtype: 'success', session_id: sessionId,
+          result: 'done', is_error: false, total_credits: credits, usage: { input_tokens: 0, output_tokens: 0 } }) + '\n' }));
+    };
+    writeLog('resumed', 'session-1', 1.25);
+    writeLog('resumed', 'session-2', 2.5);
+    writeLog('resumed', 'session-invalid', -10);
+    writeLog('zero', 'session-zero', 0);
+    writeLog('missing', 'session-missing', undefined);
+    writeLog('invalid', 'session-invalid', '4.2');
+    writeLog('foreign', 'session-foreign', 500);
+    writeFileSync(join(directory, 'resumed-fake.json'), JSON.stringify({ nativeSessionId: 'session-1' }));
+    const runner = createQoderRunner({ verified: true, launch() { throw new Error('Must not launch'); } }, directory);
+    for (const session of ['session-1', 'session-2']) {
+      const snapshot = await runner.readDurable!('resumed', session);
+      assert.deepEqual(snapshot.kind !== 'unknown' && snapshot.usage, { kind: 'credits', credits: 3.75 });
+    }
+    const zero = await runner.readDurable!('zero', 'session-zero');
+    assert.deepEqual(zero.kind !== 'unknown' && zero.usage, { kind: 'credits', credits: 0 });
+    for (const id of ['missing', 'invalid']) {
+      const snapshot = await runner.readDurable!(id, `session-${id}`);
+      assert.equal(snapshot.kind !== 'unknown' && snapshot.usage, undefined);
+    }
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });

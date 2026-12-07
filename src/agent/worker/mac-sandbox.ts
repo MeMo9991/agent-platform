@@ -188,7 +188,8 @@ export async function createMacQoderRuntime(input: { cloneRoot: string; profileR
       cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
       env: { HOME: saved.temporary, USER: process.env.USER ?? '', LANG: process.env.LANG ?? 'en_US.UTF-8',
         PATH: `${dirname(process.execPath)}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`,
-        TMPDIR: saved.temporary, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', ...extraEnv },
+        TMPDIR: saved.temporary, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', ...extraEnv,
+        JAVA_TOOL_OPTIONS: [extraEnv.JAVA_TOOL_OPTIONS, `-Djava.io.tmpdir=${saved.temporary}`].filter(Boolean).join(' ') },
     });
     let output = '';
     let exited = false;
@@ -283,6 +284,7 @@ export async function createMacQoderRuntime(input: { cloneRoot: string; profileR
       env: { HOME: saved.mode === 'write' ? saved.temporary : home,
         USER: process.env.USER ?? '', LANG: process.env.LANG ?? 'en_US.UTF-8',
         PATH: qoderLink + ':/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: saved.temporary,
+        JAVA_TOOL_OPTIONS: `-Djava.io.tmpdir=${saved.temporary}`,
         ...(saved.qoderPat ? { QODERCN_PERSONAL_ACCESS_TOKEN: saved.qoderPat } : {}) },
     });
     child.once('close', () => { saved.agentClosed = groupGone(child.pid); });

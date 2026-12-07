@@ -131,6 +131,7 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
       return store.transaction(() => {
         const event = store.get(value.eventId);
         if (!event) throw new Error('Event is missing');
+        if (event.routingData?.supersededBy) throw new Error('Event has been updated; open the latest version before routing');
         const audit = event.routingData;
         if (event.status !== 'needs_human') {
           const prior = audit?.humanDecision;

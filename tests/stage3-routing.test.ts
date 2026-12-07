@@ -155,6 +155,76 @@ test('project source routes only its selected repository and limits human choice
   } finally { store.close(); }
 });
 
+for (const binding of ['matching', 'other-task', 'other-repository']) {
+  test(`human routing corrects a default repository and checks Worker ownership (${binding})`, async () => {
+    const store = new SqliteStore(':memory:', { [sourceId]: ['repositorySelection'] });
+    try {
+      store.registerSource(sourceId, 'fixture', 'fixture', true);
+      const incoming = store.accept({ ...event, repoKey: 'bommgmt', metaData: { repositorySelection: 'default' } });
+      store.db.prepare("UPDATE source_event SET status='needs_human' WHERE id=?").run(incoming.eventId);
+      const coordinator = createKernelCoordinator(store, {}, 'p1', 'fixture', 'qoder',
+        ['bommgmt', 'prdmgmt', 'foreign-repo'], { [sourceId]: ['bommgmt', 'prdmgmt'] });
+      const decision = { choice: 'new_task' as const, eventId: incoming.eventId, repoKey: 'prdmgmt',
+        actor: { kind: 'human' as const, id: 'owner' }, at: new Date().toISOString(),
+        idempotencyKey: 'correct-default', reason: 'Correct default repository' };
+      assert.throws(() => coordinator.resolveHumanRoute({ ...decision, repoKey: 'foreign-repo',
+        idempotencyKey: 'outside-project' }), /Repository is not permitted/);
+      const taskId = coordinator.resolveHumanRoute(decision)!;
+      assert.equal(store.getTask(taskId)?.repoKey, 'prdmgmt');
+      assert.equal(store.get(incoming.eventId)?.repoKey, 'bommgmt');
+      assert.deepEqual(store.accept({ ...event, repoKey: 'bommgmt', metaData: { repositorySelection: 'default' } }),
+        { eventId: incoming.eventId, duplicate: true });
+      assert.deepEqual(store.get(incoming.eventId)?.routingData?.humanDecision, decision);
+      assert.equal(coordinator.resolveHumanRoute(decision), taskId);
+      assert.deepEqual(store.getTask(taskId)?.mandate.allowedActions, ['investigate']);
+      if (binding !== 'matching') {
+        const audit = store.get(incoming.eventId)!.routingData!;
+        const altered = binding === 'other-task' ? { ...audit, taskId: 'another-task' }
+          : { ...audit, humanDecision: { ...decision, repoKey: 'bommgmt' } };
+        store.db.prepare('UPDATE source_event SET routing_data=? WHERE id=?')
+          .run(JSON.stringify(altered), incoming.eventId);
+      }
+      let started = false;
+      const manager = createWorkerManager({ store, coordinator, enabledAgents: ['qoder'],
+        runners: { qoder: { capabilities: () => ({ start: 'supported' }),
+          async start(request) { started = true; assert.equal(request.repoKey, 'prdmgmt');
+            assert.equal(JSON.parse(request.input.prompt).events[0].eventId, incoming.eventId);
+            return { sessionId: 'corrected-session' }; },
+          async resume() { return { kind: 'unsupported' }; }, async send() { return { kind: 'unsupported' }; },
+          async read() { return { kind: 'unknown', runId: 'unused' }; }, async cancel() { return { kind: 'accepted' }; } } },
+        workspace: { async prepare() { return { repoKey: 'prdmgmt', path: '/tmp/isolated-test', baseSha: 'a'.repeat(40) }; } },
+        skills: { async load() { throw new Error('Must not load'); } },
+        boundary: { async attest(value) { return { verified: true, runId: value.runId,
+          repoKey: value.repoKey, workspacePath: value.workspacePath,
+          mode: 'read', adapterVersion: 'test', configDigest: 'test' }; } },
+        skillRepoPath: 'agent-platform', skillCommitSha: 'a'.repeat(40), maxRunMs: 60_000,
+        limits: { maxConcurrentRuns: 2, perRepoConcurrentRuns: 2, perAgentConcurrentRuns: 2, reservedHumanResume: 1 } });
+      assert.equal(await manager.tick(), true);
+      assert.equal(started, binding === 'matching');
+      assert.equal(store.getTask(taskId)?.state, binding === 'matching' ? 'investigating' : 'waiting_human');
+    } finally { store.close(); }
+  });
+}
+
+for (const selection of [undefined, 'repository-name', 'file-name']) {
+  test(`human routing preserves a fixed repository (${selection ?? 'unspecified'})`, () => {
+    const store = new SqliteStore(':memory:', { [sourceId]: ['repositorySelection'] });
+    try {
+      store.registerSource(sourceId, 'fixture', 'fixture', true);
+      const incoming = store.accept({ ...event,
+        metaData: selection ? { repositorySelection: selection } : {} });
+      store.db.prepare("UPDATE source_event SET status='needs_human' WHERE id=?").run(incoming.eventId);
+      const coordinator = createKernelCoordinator(store, {}, 'p1', 'fixture', 'qoder',
+        ['agent-platform', 'other-repo'], { [sourceId]: ['agent-platform', 'other-repo'] });
+      assert.throws(() => coordinator.resolveHumanRoute({ choice: 'new_task', eventId: incoming.eventId,
+        repoKey: 'other-repo', actor: { kind: 'human', id: 'owner' }, at: new Date().toISOString(),
+        idempotencyKey: 'fixed-repository', reason: 'Must not override fixed repository' }), /Repository is not permitted/);
+      assert.equal(store.get(incoming.eventId)?.repoKey, 'agent-platform');
+      assert.equal(store.db.prepare('SELECT count(*) AS n FROM task').get()?.n, 0);
+    } finally { store.close(); }
+  });
+}
+
 test('similar Chinese Bug text becomes an auditable candidate before another Task is created', () => {
   const store = new SqliteStore(':memory:', { [sourceId]: [] });
   try {
@@ -410,7 +480,8 @@ test('verified runner receives linked input once and only its explicit receipt h
           return { kind: 'accepted' }; },
         async read() { return wrongFinishedRun ? { kind: 'finished', runId: 'different-run', exitCode: 0,
           resultRef: 'wrong-result' } : { kind: 'running',
-          runId: String(store.db.prepare("SELECT id FROM run WHERE status='running'").get()?.id) }; },
+          runId: String(store.db.prepare("SELECT id FROM run WHERE status='running'").get()?.id),
+          usage: { kind: 'credits', credits: 0.5 } }; },
         async cancel() { return { kind: 'accepted' }; } } },
       workspace: { async prepare() { return { repoKey: 'agent-platform', path: '/tmp/isolated-test', baseSha: 'a'.repeat(40) }; } },
       skills: { async load(ref) { return { ref, content: 'Investigate safely' }; } },
@@ -423,9 +494,11 @@ test('verified runner receives linked input once and only its explicit receipt h
     const running = store.getRun(String(store.db.prepare('SELECT id FROM run').get()?.id));
     assert.equal(running?.execution?.adapterVersion, 'test');
     assert.equal(running?.model, 'Auto');
+    assert.equal(store.db.prepare('SELECT model FROM run WHERE id=?').get(running!.id)?.model, 'Auto');
     const followup = store.accept({ ...event, externalId: 'followup', revision: '2' });
     coordinator.processPending();
     await manager.poll();
+    assert.deepEqual(store.getRun(running!.id)?.usage, { kind: 'credits', credits: 0.5 });
     assert.deepEqual(sent, [followup.eventId]);
     assert.equal(store.db.prepare("SELECT status FROM task_record WHERE event_id=? AND kind='event_link'").get(followup.eventId)?.status, 'delivered');
     const runId = String(store.db.prepare('SELECT id FROM run').get()?.id);
@@ -781,7 +854,8 @@ for (const summaryFails of [false, true]) test(`new Run ${summaryFails ? 'blocks
   } finally { store.close(); }
 });
 
-for (const summaryFails of [false, true]) test(`related investigation ${summaryFails ? 'blocks an invalid parent conclusion' : 'hands off verified parent facts without its Mandate'}`, async () => {
+for (const mergeEvidence of ['none', 'observed', 'unverified', 'stale', 'receipt'] as const)
+for (const summaryFails of [false, true]) test(`related investigation ${summaryFails ? 'blocks an invalid parent conclusion' : 'hands off verified parent facts without its Mandate'} (${mergeEvidence})`, async () => {
   const store = new SqliteStore(':memory:', { [sourceId]: [] });
   try {
     const at = new Date().toISOString();
@@ -795,6 +869,18 @@ for (const summaryFails of [false, true]) test(`related investigation ${summaryF
       commitSha, createdAt: at, endedAt: at });
     store.saveRecord({ id: 'old-proof', taskId: 'old-task', runId: 'old-run', kind: 'development',
       baseSha, commitSha, diffRef: '/trusted/old.patch', postCheckVerified: true, at });
+    const mergedSha = 'c'.repeat(40);
+    store.saveRecord({ id: 'old-review', taskId: 'old-task', kind: 'review', iteration: 2,
+      subjectSha: commitSha, verdict: 'pass', findings: [], at });
+    if (mergeEvidence !== 'none') store.saveRecord({ id: 'old-ci', taskId: 'old-task', kind: 'ci',
+      subjectSha: mergeEvidence === 'stale' ? 'd'.repeat(40) : commitSha, targetSha: mergedSha,
+      changeId: '42', state: 'merged', mergedSha, preMergeTargetSha: baseSha,
+      mergeVerified: mergeEvidence === 'observed' || mergeEvidence === 'stale', gate: 'ready', ready: false, at });
+    if (mergeEvidence === 'receipt') store.saveRecord({ id: 'old-merge', taskId: 'old-task', kind: 'effect',
+      action: 'merge', idempotencyKey: 'old-merge', status: 'done', subjectSha: commitSha,
+      request: { repoKey: 'agent-platform', targetBranch: 'main', sourceSha: commitSha, targetSha: baseSha,
+        changeId: '42', policyVersion: 'p1' },
+      receipt: { changeId: '42', observedSourceSha: commitSha, observedTargetSha: baseSha, merged: true, mergedSha }, at });
     store.saveTask({ id: 'new-task', repoKey: 'agent-platform', title: 'Related defect', scope: 'New scope',
       mandate: investigationMandate('new-event', 'agent-platform', 'New investigation', 'p1', 'fixture'),
       state: 'queued', iteration: 1, priority: 0, parentTaskId: 'old-task', createdAt: at, updatedAt: at });
@@ -809,6 +895,7 @@ for (const summaryFails of [false, true]) test(`related investigation ${summaryF
           const facts = JSON.parse(request.input.kind === 'task' ? request.input.prompt : '{}');
           assert.deepEqual(facts.parentTaskFacts, { taskId: 'old-task', state: 'closed', iteration: 2,
             title: 'Old defect', scope: 'Old scope', baseSha,
+            ...(['observed', 'receipt'].includes(mergeEvidence) ? { mergedSha } : {}),
             previousResults: [{ runId: 'old-run', resultRef: '/trusted/old.json', commitSha,
               conclusion: { kind: 'unverified_agent_conclusion', text: 'The old issue was fixed in module A.' } }],
             developmentEvidence: [{ runId: 'old-run', baseSha, commitSha, diffRef: '/trusted/old.patch' }] });
@@ -1164,5 +1251,39 @@ test('kernel supplies investigation approval content and invalid route approvals
     assert.equal(store.getTask(plan.taskId!)?.state, 'waiting_human');
     assert.throws(() => store.commitRoute(eventId, plan, at), /not claimed/);
     assert.equal(store.db.prepare('SELECT count(*) AS n FROM task').get()?.n, 1);
+  } finally { store.close(); }
+});
+
+
+test('startup restores Qoder credits from durable logs without changing terminal Task or Run state', async () => {
+  const store = new SqliteStore(':memory:');
+  try {
+    const at = new Date().toISOString();
+    store.saveTask({ id: 'usage-task', repoKey: 'repo', title: 'Usage', scope: 'Usage', state: 'closed',
+      iteration: 2, priority: 0, createdAt: at, updatedAt: at,
+      mandate: investigationMandate('event', 'repo', 'Usage', 'p1', 'fixture') });
+    store.saveRun({ id: 'usage-run', taskId: 'usage-task', iteration: 1, stage: 'investigate', status: 'succeeded',
+      priority: 0, attempt: 1, agentKind: 'qoder', sessionId: 'usage-session', createdAt: at,
+      usage: { kind: 'credits', credits: 0.5 } });
+    const coordinator = createKernelCoordinator(store, {}, 'p1', 'fixture', 'qoder', ['repo']);
+    const manager = createWorkerManager({ store, coordinator, enabledAgents: [],
+      runners: { qoder: { capabilities: () => ({ usage: 'supported' }),
+        async start() { throw new Error('Must not start'); }, async resume() { return { kind: 'unsupported' }; },
+        async send() { return { kind: 'unsupported' }; }, async read() { throw new Error('Must not poll'); },
+        async readDurable(runId, sessionId) { assert.equal(sessionId, 'usage-session');
+          return { kind: 'finished', runId, exitCode: 0, usage: { kind: 'credits', credits: 2.5 } }; },
+        async cancel() { return { kind: 'unsupported' }; } } },
+      workspace: { async prepare() { throw new Error('Must not prepare'); } },
+      skills: { async load() { throw new Error('Must not load'); } },
+      boundary: { async attest() { throw new Error('Must not attest'); } },
+      skillRepoPath: 'fixture', skillCommitSha: 'a'.repeat(40), maxRunMs: 1000,
+      limits: { maxConcurrentRuns: 2, perRepoConcurrentRuns: 2, perAgentConcurrentRuns: 2, reservedHumanResume: 1 } });
+    const before = store.getTask('usage-task');
+    assert.equal(await manager.recover(), 0);
+    assert.equal(await manager.recover(), 0);
+    assert.deepEqual(store.getTask('usage-task'), before);
+    assert.equal(store.getRun('usage-run')?.status, 'succeeded');
+    assert.deepEqual(store.getRun('usage-run')?.usage, { kind: 'credits', credits: 2.5 });
+    assert.equal(JSON.parse(String(store.db.prepare("SELECT usage FROM run WHERE id='usage-run'").get()?.usage)).credits, 2.5);
   } finally { store.close(); }
 });

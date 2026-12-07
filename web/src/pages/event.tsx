@@ -80,7 +80,8 @@ export function EventPage({ id, repoKeys, unverifiedRepoKeys }: { id: string; re
         approveInvestigation ? '已建立任务并批准调查' : value.taskId ? `已关联任务 ${value.taskId}` : '路由决定已受理');
       if (value.event) setEvent(value.event);
       setDecisionKey(crypto.randomUUID());
-    } catch (cause) { setError(String(cause)); }
+    } catch (cause) { setError(String(cause).includes('Event has been updated')
+      ? '事项已有更新，请打开最新版本后再路由。' : String(cause)); }
     finally { setSubmitting(false); }
   }
   const reason = event?.routing?.reason;
@@ -89,7 +90,7 @@ export function EventPage({ id, repoKeys, unverifiedRepoKeys }: { id: string; re
     {error && <p role="alert" className="error">{error}</p>}
     {!event && !error && <p>正在加载…</p>}
     {event && <><header className="event-heading">
-      <Badge tone={event.status === 'needs_human' ? 'warn' : ''}>{event.status}</Badge>
+      <Badge tone={event.status === 'needs_human' ? 'warn' : ''}>{event.supersededBy ? '历史版本' : event.status}</Badge>
       <TooltipTrigger>
         <Focusable><h1>{event.title}</h1></Focusable>
         <Tooltip className="text-preview-tooltip" aria-hidden="true">{event.title}</Tooltip>
@@ -100,6 +101,8 @@ export function EventPage({ id, repoKeys, unverifiedRepoKeys }: { id: string; re
             event.repositorySelection === 'repository-name' ? '按仓库名匹配' : '按代码文件名匹配'}</small>}</span>
       </div>
     </header>
+    {event.supersededBy && <p role="status">此工作项已有更新，当前内容为历史版本。
+      <a href={`#/events/${encodeURIComponent(event.supersededBy)}`}>查看最新版本</a></p>}
     {result && <p role="status" className="event-review-result">{result}</p>}
     <div className="event-review-layout">
       <Card className="event-source">

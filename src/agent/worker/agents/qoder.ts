@@ -1,5 +1,5 @@
 import type { ChildProcess } from 'node:child_process';
-import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { agentModel, type AgentRunner } from '../model.js';
@@ -53,15 +53,48 @@ export function createQoderRunner(launcher: IsolatedProcessLauncher, logDirector
     }
     return result;
   };
+  const creditsFromOutput = (stdout: string, sessionId: string): number | undefined => {
+    const requests = new Map<string, number>();
+    let total: number | undefined;
+    const valid = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+    for (const line of stdout.split('\n')) {
+      let event: Record<string, unknown>;
+      try { event = JSON.parse(line); } catch { continue; }
+      if (!event || event.session_id !== sessionId) continue;
+      if (event.type === 'result' && valid(event.total_credits)) total = event.total_credits;
+      if (event.type !== 'assistant') continue;
+      const message = event.message as { id?: unknown; usage?: { request_id?: unknown; credits?: unknown } } | undefined;
+      const key = message?.usage?.request_id ?? message?.id;
+      if (typeof key === 'string' && key && valid(message?.usage?.credits)) requests.set(key, message.usage.credits);
+    }
+    return total ?? (requests.size ? [...requests.values()].reduce((sum, credits) => sum + credits, 0) : undefined);
+  };
+  const loggedCredits = (runId: string): number | undefined => {
+    let total: number | undefined;
+    for (const name of readdirSync(logDirectory)) {
+      if (!name.startsWith(`${runId}-`) || !name.endsWith('.json')) continue;
+      try {
+        const path = resolve(logDirectory, name);
+        const info = lstatSync(path);
+        if (!info.isFile() || info.size > 12 * 1024 * 1024) continue;
+        const identity = JSON.parse(readFileSync(path, 'utf8')) as { nativeSessionId?: unknown };
+        if (typeof identity.nativeSessionId !== 'string' || logPath(runId, identity.nativeSessionId) !== path) continue;
+        const log = readLog(runId, identity.nativeSessionId);
+        const credits = log && creditsFromOutput(log.stdout, identity.nativeSessionId);
+        if (credits !== undefined) total = (total ?? 0) + credits;
+      } catch { /* Incomplete or invalid logs cannot establish usage. */ }
+    }
+    return total;
+  };
   const sessions = new Map<string, { runId: string; process: ChildProcess; terminate(): boolean;
     isTerminated?(): boolean;
-    exitCode?: number; stdout: string; stderr: string;
-    resultRef?: string; error?: string }>();
+    closed: boolean; exitCode?: number; stdout: string; stderr: string;
+    resultRef?: string; error?: string; previousCredits?: number }>();
   return {
     outputProtocol: 1,
     capabilities() { return { start: launcher.verified ? 'supported' : 'unverified',
       resume: 'unsupported', send: 'unsupported', cancel: launcher.verified ? 'supported' : 'unverified',
-      attachments: launcher.verified ? 'supported' : 'unverified', usage: 'unverified' }; },
+      attachments: launcher.verified ? 'supported' : 'unverified', usage: 'supported' }; },
     async start(request: z.infer<typeof runRequest>) {
       if (!launcher.verified) throw new Error('Qoder OS isolation has not been verified');
       if (!/^[A-Za-z0-9_-]+$/.test(request.runId))
@@ -71,6 +104,7 @@ export function createQoderRunner(launcher: IsolatedProcessLauncher, logDirector
           request.execution.mode !== (request.stage === 'develop' ? 'write' : 'read'))
         throw new Error('Execution proof does not match the Qoder process request');
       mkdirSync(logDirectory, { recursive: true, mode: 0o700 });
+      const previousCredits = loggedCredits(request.runId);
       const prompt = JSON.stringify(request.input);
       const inputDirectory = request.attachmentPaths?.length
         ? realpathSync(resolve(request.workspace.path, '.git', 'agent-input')) : undefined;
@@ -99,8 +133,8 @@ export function createQoderRunner(launcher: IsolatedProcessLauncher, logDirector
       const child = launched.process;
       const state = { runId: request.runId, process: child, terminate: launched.terminate,
         isTerminated: launched.isTerminated,
-        stdout: '', stderr: '', exitCode: undefined as number | undefined,
-        resultRef: undefined as string | undefined, error: undefined as string | undefined };
+        closed: false, stdout: '', stderr: '', exitCode: undefined as number | undefined,
+        resultRef: undefined as string | undefined, error: undefined as string | undefined, previousCredits };
       let sessionId: string | undefined;
       let reportedModel: string | undefined;
       let pending = '';
@@ -176,6 +210,7 @@ export function createQoderRunner(launcher: IsolatedProcessLauncher, logDirector
         state.stderr += String(error); state.exitCode = -1; reject('Qoder process failed to start');
       });
       child.on('close', code => {
+        state.closed = true;
         closed = true;
         resolveClosed();
         if (pending) parseLine(pending);
@@ -222,17 +257,22 @@ export function createQoderRunner(launcher: IsolatedProcessLauncher, logDirector
     async read(sessionId) {
       const state = sessions.get(sessionId);
       if (!state) return { kind: 'unknown' as const, runId: sessionId };
-      if (state.exitCode === undefined) return { kind: 'running' as const, runId: state.runId };
-      if (state.isTerminated?.() !== true) return { kind: 'unknown' as const, runId: state.runId };
+      const currentCredits = creditsFromOutput(state.stdout, sessionId);
+      const usage = currentCredits !== undefined || state.previousCredits !== undefined
+        ? { kind: 'credits' as const, credits: (currentCredits ?? 0) + (state.previousCredits ?? 0) } : undefined;
+      if (!state.closed) return { kind: 'running' as const, runId: state.runId, ...(usage ? { usage } : {}) };
+      if (state.exitCode === undefined || state.isTerminated?.() !== true)
+        return { kind: 'unknown' as const, runId: state.runId };
       return { kind: 'finished' as const, runId: state.runId, exitCode: state.exitCode,
-        resultRef: state.resultRef, error: state.error };
+        resultRef: state.resultRef, error: state.error, ...(usage ? { usage } : {}) };
     },
     async readDurable(runId, sessionId) {
       const log = readLog(runId, sessionId);
       if (!log) return { kind: 'unknown' as const, runId };
+      const credits = loggedCredits(runId);
       return { kind: 'finished' as const, runId, exitCode: log.exitCode,
         resultRef: log.exitCode === 0 && finalText(log.stdout, sessionId) ? log.path : undefined,
-        error: log.error };
+        error: log.error, ...(credits !== undefined ? { usage: { kind: 'credits' as const, credits } } : {}) };
     },
     async resultSummary(runId, sessionId, resultRef) {
       const log = readLog(runId, sessionId);
@@ -246,7 +286,7 @@ export function createQoderRunner(launcher: IsolatedProcessLauncher, logDirector
     async cancel(sessionId) {
       const state = sessions.get(sessionId);
       if (!state) return { kind: 'unsupported' as const };
-      if (state.exitCode !== undefined) return { kind: state.isTerminated?.() === true
+      if (state.closed) return { kind: state.isTerminated?.() === true
         ? 'accepted' as const : 'unsupported' as const };
       const closed = new Promise<boolean>(resolve => state.process.once('close', () => resolve(state.isTerminated?.() === true)));
       if (!state.terminate()) return { kind: 'unsupported' as const };

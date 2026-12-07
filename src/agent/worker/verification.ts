@@ -7,7 +7,8 @@ export const groupVerification = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('maven'), enabled: z.boolean().default(true),
     buildFile: id.refine(file => !isAbsolute(file) && !file.includes('\\') && file.split('/').every(
       segment => segment !== '' && segment !== '.' && segment !== '..'),
-    'Maven buildFile must be a relative path inside its workspace').default('pom.xml') }),
+    'Maven buildFile must be a relative path inside its workspace').default('pom.xml'),
+    testJvmArgs: z.array(id).optional() }),
   z.strictObject({ type: z.literal('npm'), enabled: z.boolean().default(true) }),
 ]);
 export type GroupVerification = z.infer<typeof groupVerification>;

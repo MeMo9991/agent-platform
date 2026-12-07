@@ -99,7 +99,7 @@ type LifecycleAction =
   | { kind: 'termination_confirmed'; requestReview: boolean }
   | { kind: 'task_retried'; previous: Run; idempotencyKey: string; stage: Run['stage']; commitSha?: string; repeatReview: boolean }
   | { kind: 'takeover_completed'; disposition: 'resume' | 'cancel'; idempotencyKey: string; previous?: Run; commitSha?: string }
-  | { kind: 'review_resolved' | 'investigation_transferred' | 'delivery_waiting' |
+  | { kind: 'investigation_transferred' | 'delivery_waiting' |
       'functional_review_requested' | 'merge_confirmed' | 'external_merge_confirmed' };
 
 function planLifecycle(task: Task, action: LifecycleAction, { at, reason }: Context): Plan {
@@ -211,9 +211,6 @@ function planLifecycle(task: Task, action: LifecycleAction, { at, reason }: Cont
     }
     case 'investigation_transferred':
       return { transitions: transition('cancelled', 'Investigation transferred') };
-    case 'review_resolved':
-      return task.state === 'waiting_human'
-        ? { transitions: transition('ready_to_merge', 'Blocking review findings resolved') } : {};
     case 'functional_review_requested':
       return task.state !== 'waiting_human' ? { transitions: transition('waiting_human', 'Functional review requested') } : {};
     case 'delivery_waiting':

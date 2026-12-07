@@ -11,15 +11,14 @@ import type { AttachmentReader } from '../event/model.js';
 import { createEventIngress } from '../event/ingress.js';
 import { submitStopCommand } from '../agent/kernel/stop-inbox.js';
 import { submitLocalTaskCommand } from '../agent/kernel/task-control.js';
-import { deleteTask, resolveReviewFinding } from '../agent/kernel/task-decisions.js';
+import { deleteTask } from '../agent/kernel/task-decisions.js';
 import { answer, approvalDecision, routeReviewDecision } from '../interaction/model.js';
 import type { AgentLinkStatus, Run } from '../agent/worker/model.js';
 import { isBlockingReview } from '../agent/task/workflow.js';
 import { id } from '../shared/model.js';
 import { resolveOpenRequest, submitDeliveryCommand } from '../agent/kernel/delivery-input.js';
 import { completeTakeover, type TakeoverEvidencePorts } from '../interaction/task-use-cases.js';
-import { contentReviewRequest, publishContentReview, publishReviewFinding,
-  reviewFindingRequest } from '../agent/kernel/review-publication.js';
+import { contentReviewRequest, publishContentReview } from '../agent/kernel/review-publication.js';
 import { taskCommand } from '../interaction/task-command.js';
 import { readSettings, saveSettings, settingsGroup, type SettingsPaths, type SettingsSnapshot } from './settings.js';
 
@@ -101,7 +100,7 @@ function safeRecord(record: Record<string, unknown>, evidenceRoot: string, store
     'baseSha', 'commitSha', 'developmentRecordId', 'codeChange', 'postCheckVerified', 'postCheckError',
     'projectKey', 'buildFile', 'buildFileSha256', 'changedModules', 'inputs',
     'command', 'args', 'exitCode', 'terminationConfirmed', 'timeoutMs', 'startedAt', 'endedAt',
-    'reviewRecordId', 'findingIndex', 'disposition', 'reason', 'targetSha', 'changeId', 'ready',
+    'reviewRecordId', 'disposition', 'reason', 'targetSha', 'changeId', 'ready',
     'gate', 'ruleId', 'effect', 'mergedSha', 'preMergeTargetSha', 'mergeVerified'])
     if (record[key] !== undefined && !(record.kind === 'functional_verification' && key === 'reason'))
       selected[key] = key === 'args' && Array.isArray(record[key])
@@ -117,6 +116,30 @@ function safeRecord(record: Record<string, unknown>, evidenceRoot: string, store
       changeRef: request.changeRef, reviewRecordId: request.reviewRecordId, policyVersion: request.policyVersion,
       reason: typeof request.reason === 'string' ? safeText(request.reason) : undefined,
       proposedMandate: proposed ? { allowedActions: proposed.allowedActions, maxAutoRisk: proposed.maxAutoRisk } : undefined };
+    if (record.status === 'open' && request.kind === 'action' && request.action === 'open_pr') {
+      const previous = store.db.prepare(`SELECT json_extract(r.payload_json,'$.request.targetSha') AS targetSha,
+        json_extract(a.payload_json,'$.changeTitle') AS changeTitle
+        FROM task_record r JOIN task_record a ON a.task_id=r.task_id AND a.kind='approval'
+          AND json_extract(a.payload_json,'$.requestId')=r.id
+        WHERE r.task_id=? AND r.kind='approval_request' AND r.status='approved'
+          AND json_extract(r.payload_json,'$.request.kind')='action'
+          AND json_extract(r.payload_json,'$.request.action')='open_pr'
+          AND json_extract(a.payload_json,'$.decision')='approve' AND a.at<=?
+          AND json_extract(r.payload_json,'$.request.sourceSha') IS ?
+          AND json_extract(r.payload_json,'$.request.reviewRecordId') IS ?
+          AND json_extract(r.payload_json,'$.request.iteration') IS ?
+          AND json_extract(r.payload_json,'$.request.policyVersion') IS ?
+          AND json_extract(r.payload_json,'$.request.targetBranch') IS ?
+          AND json_extract(r.payload_json,'$.request.targetSha')<>?
+        ORDER BY a.at DESC,a.id DESC LIMIT 1`).get(String(record.taskId), String(record.at),
+          request.sourceSha as string, request.reviewRecordId as string ?? null,
+          request.iteration as number ?? null, request.policyVersion as string,
+          request.targetBranch as string, request.targetSha as string);
+      if (previous && typeof previous.targetSha === 'string') selected.reapproval = {
+        previousTargetSha: previous.targetSha,
+        ...(typeof previous.changeTitle === 'string' ? { changeTitle: safeText(previous.changeTitle, 200) } : {}),
+      };
+    }
   }
   if (record.kind === 'check') {
     selected.result = record.result;
@@ -147,11 +170,6 @@ function safeRecord(record: Record<string, unknown>, evidenceRoot: string, store
       ? 'block' : record.verdict;
     selected.findingCount = Array.isArray(record.findings) ? record.findings.length : 0;
     selected.summary = reviewedText(store, 'review', String(record.id));
-  }
-  if (record.kind === 'review_finding_publication') {
-    for (const key of ['file', 'line', 'severity', 'evidence', 'impact', 'action', 'verificationMethod'])
-      if (record[key] !== undefined) selected[key] = typeof record[key] === 'string' ? safeText(record[key] as string) : record[key];
-    selected.reviewer = (record.actor as { id?: string } | undefined)?.id;
   }
   if (typeof record.summary === 'string') selected.summary = record.kind === 'human_result'
     ? safeText(record.summary) : 'Agent 记录待审查';
@@ -191,7 +209,15 @@ function safeEvent(store: SqliteStore, id: string, sourceRepoKeys: Readonly<Reco
   const { metaData, routingData, attachments, ...publicEvent } = event;
   const routing = routingData && typeof routingData === 'object' ? routingData as Record<string, unknown> : {};
   const route = routing.decision && typeof routing.decision === 'object' ? routing.decision as Record<string, unknown> : routing;
-  return { ...publicEvent, allowedRepoKeys: sourceRepoKeys[event.sourceId],
+  let supersededBy = event.routingData?.supersededBy;
+  const seen = new Set([id]);
+  while (supersededBy && !seen.has(supersededBy)) {
+    seen.add(supersededBy);
+    const next = store.get(supersededBy)?.routingData?.supersededBy;
+    if (!next) break;
+    supersededBy = next;
+  }
+  return { ...publicEvent, supersededBy, allowedRepoKeys: sourceRepoKeys[event.sourceId],
     repositorySelection: ['repository-name', 'file-name', 'default'].includes(String(metaData.repositorySelection))
       ? metaData.repositorySelection : undefined,
     taskId: linkedTaskId(store, id), attachments: attachments.map(item => ({ id: item.id, kind: item.kind,
@@ -331,17 +357,19 @@ export async function handleDashboard(request: IncomingMessage, response: Server
       const taskIds = new Set([...events.map(event => event?.taskId), ...requests.map(request => String(request.taskId)),
         ...tasks.map(task => task?.id), ...completed.map(task => task?.id), ...running.map(run => String(run.taskId))]
         .filter((id): id is string => !!id));
-      const usage = store.db.prepare(`SELECT replace(group_concat(DISTINCT model), ',', '/') AS model,
+      const usage = store.db.prepare(`SELECT replace(group_concat(DISTINCT COALESCE(model,json_extract(payload_json,'$.model'))), ',', '/') AS model,
         CASE WHEN COUNT(*) = COUNT(CASE WHEN json_extract(usage,'$.kind')='actual' THEN 1 END)
-        THEN SUM(json_extract(usage,'$.inputTokens') + json_extract(usage,'$.outputTokens')) END AS tokens
+        THEN SUM(json_extract(usage,'$.inputTokens') + json_extract(usage,'$.outputTokens')) END AS tokens,
+        SUM(CASE WHEN json_extract(usage,'$.kind')='credits' THEN json_extract(usage,'$.credits') END) AS credits
         FROM run WHERE task_id=?`);
       const taskUsage = [...taskIds].map(id => {
         const row = usage.get(id);
-        return { id, tokens: row?.tokens, model: row?.model };
+        return { id, tokens: row?.tokens, credits: row?.credits, model: row?.model };
       });
       const taskTokens = Object.fromEntries(taskUsage.map(row => [row.id, row.tokens ?? null]));
       const taskModels = Object.fromEntries(taskUsage.map(row => [row.id, row.model ?? null]));
-      send(response, 200, { events, requests, tasks, notices, completed, running, queued, taskTokens, taskModels }); return true;
+      const taskCredits = Object.fromEntries(taskUsage.map(row => [row.id, row.credits ?? null]));
+      send(response, 200, { events, requests, tasks, notices, completed, running, queued, taskTokens, taskCredits, taskModels }); return true;
     }
     if (request.method === 'GET' && path === '/api/tasks') {
       const { limit, offset } = page(url);
@@ -503,13 +531,6 @@ export async function handleDashboard(request: IncomingMessage, response: Server
       const duplicate = publishContentReview(coordinator.submitInput, { ...input, taskId, actor: { kind: 'human', id: options.actorId } });
       send(response, 200, { ok: true, duplicate }); return true;
     }
-    const findingMatch = /^\/api\/tasks\/([^/]+)\/review-findings$/.exec(path);
-    if (request.method === 'POST' && findingMatch) {
-      const taskId = decodeURIComponent(findingMatch[1]!);
-      const input = reviewFindingRequest.parse(await readBody(request, 16_384));
-      const duplicate = publishReviewFinding(coordinator.submitInput, { ...input, taskId, actor: { kind: 'human', id: options.actorId } });
-      send(response, 200, { ok: true, duplicate }); return true;
-    }
     const routeMatch = /^\/api\/events\/([^/]+)\/routes$/.exec(path);
     if (request.method === 'POST' && routeMatch) {
       const eventId = decodeURIComponent(routeMatch[1]!);
@@ -618,17 +639,6 @@ export async function handleDashboard(request: IncomingMessage, response: Server
         else await coordinator.onSignal({ kind: 'human_response', taskId,
           response: { kind: 'approval_decision', value: approvalDecision.parse({ ...input.value, actor, at: new Date().toISOString() }) } });
       send(response, 200, { ok: true, task: safeTask(store, taskId) }); return true;
-    }
-    const resolutionMatch = /^\/api\/tasks\/([^/]+)\/review-resolutions$/.exec(path);
-    if (request.method === 'POST' && resolutionMatch) {
-      const taskId = decodeURIComponent(resolutionMatch[1]!);
-      const input = z.object({ expectedVersion: z.number().int().positive(), reviewRecordId: z.string().min(1),
-        findingIndex: z.number().int().nonnegative(), subjectSha: z.string().regex(/^[a-f0-9]{40}$/),
-        disposition: z.enum(['accept_risk', 'false_positive']), reason: z.string().trim().min(1).max(2000),
-        idempotencyKey: z.string().min(1) }).strict().parse(await readBody(request, 65_536));
-      const fullyResolved = resolveReviewFinding(coordinator.submitInput, { ...input, taskId,
-        actor: { kind: 'human', id: options.actorId } });
-      send(response, 200, { ok: true, fullyResolved, task: safeTask(store, taskId) }); return true;
     }
     const openChangeMatch = /^\/api\/tasks\/([^/]+)\/open-change\/prepare$/.exec(path);
     if (request.method === 'POST' && openChangeMatch) {

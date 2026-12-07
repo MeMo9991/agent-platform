@@ -205,6 +205,11 @@ test('trusted check reuses the Run sandbox and confirms timeout termination',
       assert.equal(passed.result, 'passed');
       assert.equal(passed.terminationConfirmed, true);
       assert.equal(readFileSync(passed.logRef, 'utf8').trim(), '');
+      const javaTemporary = runtime.boundary.runCheck!({ proof, command: '/bin/sh',
+        args: ['-c', '[ "$JAVA_TOOL_OPTIONS" = "-Dfixture.keep=true -Djava.io.tmpdir=$TMPDIR" ]'],
+        env: { JAVA_TOOL_OPTIONS: '-Dfixture.keep=true' }, cwd: clone, timeoutMs: 5000,
+        signal: new AbortController().signal });
+      assert.equal((await javaTemporary.completion).result, 'passed');
       const denied = runtime.boundary.runCheck!({ proof, command: '/usr/bin/touch',
         args: [join(root, 'outside')], cwd: clone, timeoutMs: 5000, signal: new AbortController().signal });
       assert.equal((await denied.completion).result, 'failed');

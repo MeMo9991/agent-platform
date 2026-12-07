@@ -15,6 +15,7 @@ import { editPolicyCheck } from '../kernel/task-workflow-inputs.js';
 import type { ResolvedReview } from '../../authorization/policy/config.js';
 import type { TaskRecord } from '../task/model.js';
 import type { SourceFact } from '../../event/model.js';
+import type { SourceEvent } from '../kernel/source-event.js';
 import type { AttachmentReader, AttachmentRef } from '../../event/model.js';
 
 export type ExecutionAttestation = z.infer<typeof executionAttestation>;
@@ -44,11 +45,12 @@ export interface ExecutionBoundary {
   release?(proof: ExecutionAttestation): Promise<void>;
 }
 export interface WorkerStore extends StopExecutionStore, WorkerOutputStore {
+  usageRecoveryRunIds(): string[];
   claimRun(workerId: string, at: string, leaseUntil: string, limits: {
     maxConcurrentRuns: number; perRepoConcurrentRuns: number; perAgentConcurrentRuns: number; reservedHumanResume: number;
   }, agentKinds: readonly string[], stages?: readonly Run['stage'][],
   stageFilter?: (run: Run, task: Task) => boolean): Run | undefined;
-  get(id: string): SourceFact | undefined;
+  get(id: string): (SourceFact & Pick<SourceEvent, 'routingData'>) | undefined;
   getRecord(id: string): TaskRecord | undefined;
   getRun(id: string): Run | undefined;
   openQuestionForRun(runId: string): TaskRecord | undefined;
@@ -68,6 +70,9 @@ export interface WorkerStore extends StopExecutionStore, WorkerOutputStore {
   workerAnswers(taskId: string): Extract<TaskRecord, { kind: 'answer' }>[];
   recentSuccessfulRunIds(taskId: string, excludedRunId: string): string[];
   recentDevelopmentIds(taskId: string): string[];
+  latestReviewedSha(taskId: string): string | undefined;
+  latestCi(taskId: string): Extract<TaskRecord, { kind: 'ci' }> | undefined;
+  latestDeliveryEffect(taskId: string, action: 'open_pr' | 'merge', doneOnly?: boolean): Extract<TaskRecord, { kind: 'effect' }> | undefined;
   reopenRecordId(taskId: string, iteration: number): string | undefined;
   checksForSubject(taskId: string, sha: string): Extract<TaskRecord, { kind: 'check' }>[];
   verifiedDevelopment(taskId: string, sha: string): Extract<TaskRecord, { kind: 'development' }> | undefined;
@@ -169,14 +174,18 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
   }
   async function runPlatformCheck(command: { command: string; args: readonly string[];
     timeoutMs: number }, cwd: string, env: Readonly<Record<string, string>>,
-    proof: ExecutionAttestation, cachePath: string, modules?: readonly string[]): Promise<CheckReceipt> {
+    proof: ExecutionAttestation, cachePath: string, modules?: readonly string[],
+    tests?: readonly string[]): Promise<CheckReceipt> {
     const values = { CACHE: cachePath, CHECK_WORKSPACE: cwd } as const;
     if (command.args.includes('${CHANGED_MODULES}') && !modules?.length)
       throw new Error('Changed modules are unavailable');
+    if (command.args.some(arg => arg.includes('${CHANGED_TESTS}')) && !tests?.length)
+      throw new Error('Changed Maven tests are unavailable');
     const args = command.args.map(arg => arg === '${CHANGED_MODULES}'
       ? modules!.join(',')
       : arg.replace(/\$\{(CACHE|CHECK_WORKSPACE)\}/g,
-        (_, name: keyof typeof values) => values[name]));
+        (_, name: keyof typeof values) => values[name]).replace(/\$\{CHANGED_TESTS\}/g,
+        () => tests!.join(',')));
     const startedAt = new Date().toISOString();
     const controller = new AbortController();
     let handle: ReturnType<NonNullable<ExecutionBoundary['runCheck']>> | undefined;
@@ -242,9 +251,11 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
     const modules = run.groupManifest?.changedModules?.map(module =>
       relative(dirname(run.groupManifest!.buildFile), module) || '.');
     if (!prepareFailed) for (const command of input.groupChecks?.[task.repoKey] ?? input.localChecks?.[task.repoKey] ?? []) {
+      if (command.args.some(arg => arg.includes('${CHANGED_TESTS}')) && !run.groupManifest?.changedTests?.length)
+        continue;
       checkCount++;
       const receipt = await runPlatformCheck(command, checkWorkspace, env, run.execution, cachePath,
-        modules);
+        modules, run.groupManifest?.changedTests);
       checks.push(receipt);
       if (receipt.result !== 'passed' || receipt.exitCode !== 0 || !receipt.terminationConfirmed) break;
     }
@@ -364,7 +375,7 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
   async function completeRun(run: Run, snapshot: Extract<z.infer<typeof agentSnapshot>, { kind: 'finished' }>,
     recovered = false, output?: WorkerOutputReceipt): Promise<void> {
     const successful = snapshot.exitCode === 0 && output?.outcome?.kind !== 'failed';
-    const error = output?.outcome?.kind === 'failed' ? output.outcome.reason.slice(0, 2048) : snapshot.error;
+    let error = output?.outcome?.kind === 'failed' ? output.outcome.reason.slice(0, 2048) : snapshot.error;
     let development: z.infer<typeof developmentEvidence> | undefined;
     let verification: z.infer<typeof verificationEvidence> | undefined;
     let functionalVerification: z.infer<typeof functionalVerificationEvidence> | undefined;
@@ -380,6 +391,23 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
         const firstDevelopment = run.stage === 'develop' ? input.store.firstDevelopmentBase(task.id) : undefined;
         if (firstDevelopment !== undefined && (typeof firstDevelopment !== 'string' ||
             !/^[a-f0-9]{40}$/.test(firstDevelopment))) throw new Error('First development base SHA is invalid');
+        if (run.stage === 'develop' && await input.workspace.developmentCommitRequired?.(run)) {
+          if (task.state !== 'developing' || !task.mandate.allowedActions.includes('edit'))
+            throw new Error('Development commit is not authorized by the current Task');
+          const committed = await runPlatformCheck({ command: '/bin/sh', args: ['-c',
+            'git -c core.hooksPath=/dev/null add --all && ' +
+            'git -c core.hooksPath=/dev/null -c commit.gpgSign=false ' +
+            '-c user.name="Agent Platform" -c user.email=agent-platform@localhost ' +
+            'commit --no-verify -m "Complete authorized development changes"'], timeoutMs: 30_000 },
+          run.workspaceRef!, {}, run.execution, '');
+          if (!committed.terminationConfirmed) {
+            input.coordinator.onWorkerFailure(run,
+              `Development commit termination is unconfirmed; inspect ${committed.logRef}`, 'pause', true);
+            return;
+          }
+          if (committed.result !== 'passed' || committed.exitCode !== 0)
+            throw new Error(`Development commit ${committed.result}; inspect ${committed.logRef}`);
+        }
         const git = run.stage === 'develop' ? await input.workspace.verifyDevelopment!(run,
           firstDevelopment ?? run.commitSha)
           : { baseSha: task.baseRef ?? '', commitSha: run.commitSha, diffRef: '' };
@@ -455,10 +483,11 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
         }
         if (run.stage === 'develop') development = { ...git, checks, postCheckVerified: !postCheckError, postCheckError };
         else verification = { subjectSha: run.commitSha, checks, postCheckVerified: !postCheckError, postCheckError };
-      } catch (error) {
+      } catch (cause) {
+        error = `${run.stage} evidence rejected: ${cause instanceof Error ? cause.message : String(cause)}`;
         input.store.saveRecord({ id: randomUUID(), taskId: run.taskId, runId: run.id,
           kind: 'agent_report', status: 'failed',
-          summary: `${run.stage} evidence rejected: ${error instanceof Error ? error.message : String(error)}`,
+          summary: error,
           at: new Date().toISOString() });
       }
     }
@@ -511,8 +540,15 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
       if (run.execution) await input.boundary.release?.(run.execution);
     }
   }
+  async function reportUsage(run: Run, snapshot: z.infer<typeof agentSnapshot>): Promise<void> {
+    if (run.status !== 'running' || snapshot.kind === 'unknown' || snapshot.runId !== run.id || !snapshot.usage ||
+        JSON.stringify(snapshot.usage) === JSON.stringify(run.usage)) return;
+    await input.coordinator.onSignal({ kind: 'agent_event', taskId: run.taskId, binding: bindingOfRun(run),
+      event: { kind: 'usage', runId: run.id, usage: snapshot.usage } });
+  }
   async function settleFinishedRun(run: Run, runner: AgentRunner | undefined,
     snapshot: Extract<z.infer<typeof agentSnapshot>, { kind: 'finished' }>, recovered = false): Promise<void> {
+    await reportUsage(run, snapshot);
     let output: WorkerOutputReceipt | undefined;
     if (snapshot.exitCode === 0 && (runner?.resultSummary || run.outputProtocol === 1)) {
       try {
@@ -582,6 +618,16 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
     recordStopResult(input.store, message.id, confirmed,
       confirmed ? undefined : 'Agent termination is unconfirmed; inspect the Run');
   }, async recover(): Promise<number> {
+    for (const runId of input.store.usageRecoveryRunIds()) {
+      const run = input.store.getRun(runId);
+      const runner = run?.agentKind ? input.runners[run.agentKind] : undefined;
+      if (!run?.sessionId || !runner?.readDurable || runner.capabilities().usage !== 'supported') continue;
+      let snapshot: z.infer<typeof agentSnapshot>;
+      try { snapshot = await runner.readDurable(run.id, run.sessionId); } catch { continue; }
+      if (snapshot.kind === 'finished' && snapshot.runId === run.id && snapshot.usage && snapshot.usage.kind !== 'unknown' &&
+          JSON.stringify(snapshot.usage) !== JSON.stringify(run.usage))
+        input.store.replaceRun({ ...run, usage: snapshot.usage }, run.status);
+    }
     const runIds = input.store.recoverableRunIds(workerId);
     for (const runId of runIds) {
       const run = input.store.getRun(runId);
@@ -666,7 +712,10 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
       if (humanResume && pendingAnswers.length === 0) throw new Error('Human resume has no pending answer');
       const eventFacts = linkedEvents.map(({ eventId, status }) => {
         const event = input.store.get(eventId);
-        if (!event || (event.repoKey && event.repoKey !== task.repoKey)) throw new Error('Linked event is missing or belongs to another repository');
+        const humanRoute = event?.routingData?.humanDecision;
+        const repoKey = event?.metaData.repositorySelection === 'default' && humanRoute?.choice === 'new_task' &&
+          event.routingData?.taskId === task.id ? humanRoute.repoKey : event?.repoKey;
+        if (!event || (repoKey && repoKey !== task.repoKey)) throw new Error('Linked event is missing or belongs to another repository');
         return { eventId, status, sourceId: event.sourceId, title: event.title, body: event.body,
           attachmentRefs: event.attachments };
       });
@@ -722,9 +771,16 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
             developmentEvidence.push({ runId: run.id, baseSha: record.baseSha,
               commitSha: record.commitSha, diffRef: record.diffRef });
         }
+        const reviewedSha = input.store.latestReviewedSha(parent.id);
+        const merge = input.store.latestDeliveryEffect(parent.id, 'merge', true);
+        const ci = input.store.latestCi(parent.id);
+        const mergedSha = merge?.receipt?.merged && merge.receipt.observedSourceSha === reviewedSha &&
+          merge.request?.repoKey === parent.repoKey && merge.request.policyVersion === parent.mandate.policyVersion
+          ? merge.receipt.mergedSha
+          : ci?.mergeVerified && ci.state === 'merged' && ci.subjectSha === reviewedSha ? ci.mergedSha : undefined;
         parentTaskFacts = { taskId: parent.id, state: parent.state, iteration: parent.iteration,
           title: parent.title.slice(0, 2048), scope: parent.scope.slice(0, 2048),
-          baseSha: parent.baseRef, previousResults: await readConclusions(parent.id, claimed.id),
+          baseSha: parent.baseRef, mergedSha, previousResults: await readConclusions(parent.id, claimed.id),
           developmentEvidence };
       }
       let reopenEvidence;
@@ -788,7 +844,7 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
         attachmentPaths, timeoutMs: input.maxRunMs };
       if (mode === 'write') {
         const current = input.store.getTask(task.id);
-        if (!current || current.iteration !== claimed.iteration || current.state !== 'developing' ||
+        if (!current || current.iteration !== claimed.iteration || !['queued', 'developing'].includes(current.state) ||
             JSON.stringify(current.mandate) !== JSON.stringify(latest.mandate))
           throw new Error('Task or Mandate changed before CLI start');
         if (!checkEdit(current)) {
@@ -896,6 +952,7 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
           await settleFinishedRun(run, runner, snapshot);
           finished++;
         } else {
+          await reportUsage(run, snapshot);
           if (runner.capabilities().send === 'supported') {
             for (const answer of input.store.pendingRunAnswers(run.id)) {
               try {

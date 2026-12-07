@@ -34,92 +34,6 @@ function QuestionReview({ taskId, version, targetId, onDone }: { taskId: string;
   </form>;
 }
 
-function ReviewFindingPublication({ taskId, version, review, index, onDone }: { taskId: string; version: number;
-  review: RecordItem; index: number; onDone: () => void }) {
-  const [finding, setFinding] = useState({ file: '', severity: '', evidence: '', impact: '', action: '', verificationMethod: '' });
-  const [line, setLine] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [key, setKey] = useState(() => crypto.randomUUID());
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  async function importDraft() {
-    setLoading(true); setError('');
-    try {
-      const draft = (await api<{ findings: ReviewFinding[] }>(`/api/tasks/${encodeURIComponent(taskId)}/reviews/${encodeURIComponent(review.id)}/draft-findings`)).findings[index];
-      if (!draft) throw new Error('原始意见不存在');
-      setFinding({ file: draft.file, severity: draft.severity, evidence: draft.evidence,
-        impact: draft.impact, action: draft.action ?? '', verificationMethod: draft.verificationMethod ?? '' });
-      setLine(draft.line ? String(draft.line) : ''); setKey(crypto.randomUUID());
-    } catch (cause) { setError(String(cause)); }
-    finally { setLoading(false); }
-  }
-  async function publish(event: FormEvent) {
-    event.preventDefault(); setBusy(true); setError('');
-    try {
-      await api(`/api/tasks/${encodeURIComponent(taskId)}/review-findings`, { method: 'POST',
-        body: { expectedVersion: version, reviewRecordId: review.id, findingIndex: index,
-          subjectSha: review.subjectSha, ...finding, ...(line ? { line: Number(line) } : {}), idempotencyKey: key } });
-      onDone();
-    } catch (cause) { setError(String(cause)); }
-    finally { setBusy(false); }
-  }
-  return <form className="stack content-review" onSubmit={publish}>
-    <p className="muted">请核对原生审查记录中意见 #{index + 1} 的文件、证据和影响，再发布供批准人处理。</p>
-    <Button type="button" variant="secondary" disabled={loading} onClick={() => void importDraft()}>
-      {loading ? '读取中…' : '导入 Agent 原始意见'}</Button>
-    {(['file', 'severity', 'evidence', 'impact', 'action', 'verificationMethod'] as const).map(field =>
-      <label key={field}>{({ file: '文件', severity: '严重度', evidence: '证据', impact: '影响', action: '建议处理',
-        verificationMethod: '验证方法' })[field]}
-        <textarea value={finding[field]} required={['file', 'severity', 'evidence', 'impact'].includes(field)}
-          maxLength={field === 'file' ? 500 : field === 'severity' ? 40 : field === 'evidence' || field === 'impact' ? 4000 : 2000}
-          onChange={event => { setFinding(value => ({ ...value, [field]: event.target.value })); setKey(crypto.randomUUID()); }} />
-      </label>)}
-    <label>行号（可选）<input type="number" min="1" step="1" value={line}
-      onChange={event => { setLine(event.target.value); setKey(crypto.randomUUID()); }} /></label>
-    <Button type="submit" variant="primary" disabled={busy || !finding.file.trim() || !finding.severity.trim() ||
-      !finding.evidence.trim() || !finding.impact.trim()}>{busy ? '发布中…' : '发布这条意见'}</Button>
-    {error && <p role="alert" className="error">{error}</p>}
-  </form>;
-}
-
-function ReviewResolution({ taskId, version, review, index, onDone }: { taskId: string; version: number;
-  review: RecordItem; index: number; onDone: () => void }) {
-  const [disposition, setDisposition] = useState<'accept_risk' | 'false_positive'>('false_positive');
-  const [reason, setReason] = useState('');
-  const [key, setKey] = useState(() => crypto.randomUUID());
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  async function submit(event: FormEvent) {
-    event.preventDefault(); setBusy(true); setError('');
-    try {
-      await api(`/api/tasks/${encodeURIComponent(taskId)}/review-resolutions`, { method: 'POST',
-        body: { expectedVersion: version, reviewRecordId: review.id, findingIndex: index,
-          subjectSha: review.subjectSha, disposition, reason, idempotencyKey: key } });
-      onDone();
-    } catch (cause) { setError(String(cause)); }
-    finally { setBusy(false); }
-  }
-  return <form className="stack" onSubmit={submit}><label>处理决定<select value={disposition}
-    onChange={event => { setDisposition(event.target.value as typeof disposition); setKey(crypto.randomUUID()); }}>
-    <option value="false_positive">误报</option><option value="accept_risk">接受风险</option></select></label>
-    <label>理由<textarea value={reason} onChange={event => { setReason(event.target.value); setKey(crypto.randomUUID()); }}
-      required maxLength={2000} /></label><Button type="submit" disabled={busy || !reason.trim()}>记录处理决定</Button>
-    {error && <p role="alert" className="error">{error}</p>}</form>;
-}
-
-function PublishedFinding({ finding }: { finding: RecordItem }) {
-  return <dl className="task-run-meta">
-    <div><dt>文件</dt><dd><code>{finding.file}{finding.line ? `:${finding.line}` : ''}</code></dd></div>
-    <div><dt>严重度</dt><dd>{finding.severity}</dd></div>
-    <div className="task-review-wide"><dt>证据</dt><dd><code>{finding.evidence}</code></dd></div>
-    <div className="task-review-wide"><dt>影响</dt><dd><code>{finding.impact}</code></dd></div>
-    {finding.action && <div className="task-review-wide"><dt>建议处理</dt><dd><code>{finding.action}</code></dd></div>}
-    {finding.verificationMethod && <div className="task-review-wide"><dt>验证方法</dt><dd><code>{finding.verificationMethod}</code></dd></div>}
-    <div><dt>人工核对</dt><dd>{finding.reviewer}</dd></div>
-    <div><dt>受审 SHA</dt><dd><code>{finding.subjectSha}</code></dd></div>
-  </dl>;
-}
-
 function WorkerConclusion({ taskId, runId }: { taskId: string; runId: string }) {
   const id = useId();
   const [open, setOpen] = useState(false);
@@ -174,8 +88,7 @@ function DevelopmentDiff({ record }: { record: RecordItem }) {
     </div>}</>;
 }
 
-function ReviewStageDetails({ review, records, nextRun }: { review: RecordItem;
-  records: RecordItem[]; nextRun?: Run }) {
+function ReviewStageDetails({ review, nextRun }: { review: RecordItem; nextRun?: Run }) {
   const [drafts, setDrafts] = useState<ReviewFinding[]>();
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -193,15 +106,11 @@ function ReviewStageDetails({ review, records, nextRun }: { review: RecordItem;
       <div><dt>审查记录</dt><dd><code>{review.id}</code></dd></div></dl>
     {review.summary && <p className="task-review-summary source-text">{review.summary}</p>}
     {Array.from({ length: review.findingCount ?? 0 }, (_, index) => {
-      const published = records.find(record => record.kind === 'review_finding_publication' &&
-        record.reviewRecordId === review.id && record.findingIndex === index && record.subjectSha === review.subjectSha);
-      const resolved = records.some(record => record.kind === 'review_resolution' &&
-        record.reviewRecordId === review.id && record.findingIndex === index);
       return <details className="task-review-finding" key={index}
-        onToggle={event => { if (event.currentTarget.open && !published && !drafts && !loading) void inspect(); }}>
+        onToggle={event => { if (event.currentTarget.open && !drafts && !loading) void inspect(); }}>
         <summary>意见 #{index + 1}</summary>
-        {published ? <PublishedFinding finding={published} /> : drafts?.[index]
-          ? <><p className="muted">Agent 原始意见，仅供人工核对；发布记录才是正式审查意见。</p><dl className="task-run-meta">
+        {drafts?.[index]
+          ? <><p className="muted">Agent 审查意见。</p><dl className="task-run-meta">
               <div><dt>文件</dt><dd><code>{drafts[index]!.file}{drafts[index]!.line ? `:${drafts[index]!.line}` : ''}</code></dd></div>
               <div><dt>严重度</dt><dd>{drafts[index]!.severity}</dd></div>
               <div className="task-review-wide"><dt>证据</dt><dd><code>{drafts[index]!.evidence}</code></dd></div>
@@ -210,21 +119,20 @@ function ReviewStageDetails({ review, records, nextRun }: { review: RecordItem;
               {drafts[index]!.verificationMethod && <div className="task-review-wide"><dt>验证方法</dt><dd><code>{drafts[index]!.verificationMethod}</code></dd></div>}
             </dl></>
           : <p className="muted">{loading ? '读取中…' : '意见内容待人工核对'}</p>}
-        {error && !published && <p role="alert" className="error">{error}</p>}
-        {resolved && <p className="muted">已有结构化处理决定</p>}
+        {error && <p role="alert" className="error">{error}</p>}
       </details>;
     })}
     {review.verdict === 'block' && <p className="muted">{nextRun?.stage === 'develop'
       ? '已排队返回 develop 修复；后续 Run 显示在下方。'
       : review.findingCount === 0 ? '阻断意见为空，需在待处理页人工重试审查。'
-        : '自动修复未继续时，请在待处理页查看人工操作。'}</p>}
+        : '自动修复未继续时，可通过任务操作暂停并人工接管。'}</p>}
   </details>;
 }
 
 function HumanAction({ taskId, version, record, onDone }: { taskId: string; version: number;
   record: RecordItem; onDone: () => void }) {
   const [content, setContent] = useState('');
-  const [changeTitle, setChangeTitle] = useState('');
+  const [changeTitle, setChangeTitle] = useState(record.reapproval?.changeTitle ?? '');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [decisionKey, setDecisionKey] = useState(() => crypto.randomUUID());
@@ -242,7 +150,7 @@ function HumanAction({ taskId, version, record, onDone }: { taskId: string; vers
     } catch (cause) { setError(String(cause)); }
     finally { setBusy(false); }
   }
-  const actionLabels: Record<string, string> = { open_pr: '提交 PR', merge: '合并',
+  const actionLabels: Record<string, string> = { open_pr: '提交 PR/MR', merge: '合并',
     release: '发布', rollback: '回滚' };
   const action = record.request?.action;
   const actionText = action ? actionLabels[action] ?? action
@@ -250,37 +158,45 @@ function HumanAction({ taskId, version, record, onDone }: { taskId: string; vers
     : record.request?.kind === 'investigation' ? '开始调查'
       : record.request?.kind === 'functional_review' ? '跳过本次功能验收，进入 review'
       : record.request?.proposedMandate?.allowedActions.join('、');
-  return <div className="run-row task-run task-decision">
-    <div className="task-run-heading"><strong>{isQuestion ? '问题' : '审批'}</strong>
-      <Badge tone="warn">{isQuestion ? '待回答' : '待审批'}</Badge>
-      <Chip color="gray" variant="caption">{isQuestion ? 'Agent 提问'
-        : record.request?.kind === 'action' ? '动作审批'
-          : record.request?.kind === 'investigation' ? '开始调查审批'
-          : record.request?.kind === 'edit_policy' ? '开发前策略审批'
+  const nodeTitle = record.reapproval ? '提交 PR/MR 重新审批'
+    : record.request?.kind === 'action' ? `${actionText ?? '动作'}审批`
+      : record.request?.kind === 'investigation' ? '开始调查审批'
+        : record.request?.kind === 'edit_policy' ? '开发前策略审批'
           : record.request?.kind === 'continue' ? '继续验证审批'
             : record.request?.kind === 'functional_review' ? '功能验证异常审批'
-            : record.request?.kind === 'manual_delivery' ? (record.request.verificationSkipped
-              ? '未验证人工移交审批' : '人工交付审批') : '范围变更'}</Chip></div>
+              : record.request?.kind === 'manual_delivery' ? (record.request.verificationSkipped
+                ? '未验证人工移交审批' : '人工交付审批')
+                : record.request?.proposedMandate?.allowedActions.includes('open_pr') ? 'PR/MR 交付范围审批' : '开发范围审批';
+  return <div className="run-row task-run task-decision">
+    <div className="task-run-heading"><strong>{isQuestion ? '问题' : nodeTitle}</strong>
+      <Badge tone="warn">{isQuestion ? '待回答' : '待审批'}</Badge>
+      {isQuestion && <Chip color="gray" variant="caption">Agent 提问</Chip>}</div>
     {(record.request?.kind === 'edit_policy' || record.request?.kind === 'continue' || record.request?.kind === 'manual_delivery' ||
       record.request?.kind === 'functional_review' || record.request?.kind === 'investigation') && record.request.reason &&
       <p className="task-review-summary">{record.request.reason}</p>}
     {record.prompt && <p className="task-review-summary">{record.prompt}</p>}
+    {record.reapproval && <p className="task-review-summary">
+      目标分支 {record.request?.targetBranch} 已更新，需要重新确认创建 PR/MR。
+      {record.reapproval.changeTitle && '已带入上次批准的标题，可直接保留或修改。'}
+    </p>}
     {record.request && <dl className="task-run-meta">
       {record.request.sourceSha && <div><dt>受审 SHA</dt><dd><code>{record.request.sourceSha}</code></dd></div>}
       <div><dt>拟议动作</dt><dd>{actionText ?? '—'}</dd></div>
       {record.request.targetBranch && <div><dt>目标分支</dt><dd>{record.request.targetBranch}</dd></div>}
+      {record.reapproval && <div><dt>上次审批目标 SHA</dt><dd><code>{record.reapproval.previousTargetSha}</code></dd></div>}
       {record.request.targetSha && <div><dt>目标 SHA</dt><dd><code>{record.request.targetSha}</code></dd></div>}
       {record.request.changeRef && <div><dt>变更请求</dt><dd>{record.request.changeRef}</dd></div>}
       {record.request.reviewRecordId && <div><dt>审查记录</dt><dd>{record.request.reviewRecordId}</dd></div>}
       {record.request.proposedMandate?.maxAutoRisk && <div><dt>风险上限</dt><dd>{record.request.proposedMandate.maxAutoRisk}</dd></div>}
       {record.request.policyVersion && <div><dt>策略版本</dt><dd>{record.request.policyVersion}</dd></div>}
     </dl>}
-    {record.request?.kind === 'action' && action === 'open_pr' && <Input className="task-pr-title" label="PR/MR 标题（可选）" type="text" tooltip
+    {record.request?.kind === 'action' && action === 'open_pr' && <><Input className="task-pr-title" label="PR/MR 标题（可选）" type="text" tooltip
       size="small"
       placeholder="输入 PR/MR 标题" errorMessage="请输入不超过 200 字的标题。"
       leadingIcon={RiUserSmileLine} trailingIcon={RiQuestionLine}
       value={changeTitle} maxLength={200} isDisabled={busy}
-      onChange={value => { setChangeTitle(value); setDecisionKey(crypto.randomUUID()); }} />}
+      onChange={value => { setChangeTitle(value); setDecisionKey(crypto.randomUUID()); }} />
+      <p className="muted">GitLab MR 合并时默认压缩为一个业务提交，提交信息使用此标题；留空使用任务标题。开发过程中的提交保留。</p></>}
     {isQuestion && !record.prompt && <QuestionReview taskId={taskId} version={version} targetId={record.id} onDone={onDone} />}
     {isQuestion ? record.prompt && <form onSubmit={submit} className="task-decision-form">
       <label>回答<textarea value={content} onChange={event => { setContent(event.target.value); setDecisionKey(crypto.randomUUID()); }} required /></label>
@@ -338,9 +254,7 @@ function Commands({ detail, actorId, onDone }: { detail: Detail; actorId: string
     : stop.status === 'uncertain' ? `${stopLabel}结果待核对`
     : `${stopLabel}请求已接收，正在处理`;
   const commandStatus = (expanded && receipt) || stopStatus;
-  return <div className="task-command-menu"><Button variant="secondary" size="xs" iconOnly leadingIcon={expanded ? RiCloseLine : RiEditLine}
-    aria-label={expanded ? '收起任务操作' : '展开任务操作'} title={expanded ? '收起任务操作' : '展开任务操作'} aria-expanded={expanded}
-    onClick={() => { setExpanded(value => !value); setError(''); setReceipt(''); }} />
+  return <div className="task-command-menu">
     {expanded && <div className="task-command-actions">{([
       { kind: 'pause', label: '暂停', icon: RiPauseLine },
       { kind: 'resume', label: '恢复', icon: RiPlayLine },
@@ -356,6 +270,9 @@ function Commands({ detail, actorId, onDone }: { detail: Detail; actorId: string
         <Button variant="secondary" size="xs" disabled={busy || stopPending || !!detail.task.owner}
           onClick={() => void command('confirm_termination')}>确认进程终止</Button>}
       </div>}
+    <Button variant="secondary" size="xs" iconOnly leadingIcon={expanded ? RiCloseLine : RiEditLine}
+      aria-label={expanded ? '收起任务操作' : '展开任务操作'} title={expanded ? '收起任务操作' : '展开任务操作'} aria-expanded={expanded}
+      onClick={() => { setExpanded(value => !value); setError(''); setReceipt(''); }} />
     {expanded && detail.task.state === 'paused' && detail.task.owner === actorId && <form onSubmit={finishTakeover} className="stack task-takeover-inline">
       <h3>提交接管结果</h3><label>处理摘要<textarea value={takeoverSummary}
         onChange={event => { setTakeoverSummary(event.target.value); setTakeoverKey(crypto.randomUUID()); }} required maxLength={2000} /></label>
@@ -447,12 +364,6 @@ export function TaskDetailPage({ id, actorId, writableRepoKeys, manualCloneRoot 
   const mergedSha = detail?.records.filter(item => item.kind === 'effect' && item.action === 'merge' &&
     item.receipt?.merged && item.receipt.observedSourceSha === latestReview?.subjectSha).at(-1)?.receipt?.mergedSha ??
     (reviewedCi?.mergeVerified ? reviewedCi.mergedSha : undefined);
-  const pendingReview = detail?.task.state === 'waiting_human' && latestReview?.verdict === 'block'
-    ? latestReview : undefined;
-  const pendingFindings = Array.from({ length: pendingReview?.findingCount ?? 0 }, (_, index) => index)
-    .filter(index => !detail?.records.some(item => item.kind === 'review_resolution' &&
-      item.reviewRecordId === pendingReview?.id && item.findingIndex === index));
-  const pendingCount = openDecisions.length + pendingFindings.length;
   const prApproval = latestReview && detail?.records.filter(item => item.kind === 'approval_request' &&
     item.request?.action === 'open_pr' && item.request.reviewRecordId === latestReview.id).at(-1);
   const prEffect = latestReview && detail?.records.filter(item => item.kind === 'effect' &&
@@ -510,7 +421,7 @@ export function TaskDetailPage({ id, actorId, writableRepoKeys, manualCloneRoot 
       <Tabs key={`${id}:${initialTab}`} defaultSelectedKey={initialTab}>
         <div className="task-tabs-scroll"><TabList aria-label="任务详情分组">
           <Tab id="overview">概览</Tab>
-          <Tab id="actions" count={pendingCount}>待处理</Tab>
+          <Tab id="actions" count={openDecisions.length}>待处理</Tab>
           <Tab id="execution">执行</Tab>
           <Tab id="timeline">时间线</Tab>
         </TabList></div>
@@ -551,19 +462,6 @@ export function TaskDetailPage({ id, actorId, writableRepoKeys, manualCloneRoot 
         <p className="muted">工作区会按保留策略清理；请及时保存需要交付的提交。</p>
         <p className="muted">完成代码托管平台操作后，可用任务操作中的“标记完成”记录处理结果。</p>
       </Card>}
-      {pendingReview && pendingFindings.length > 0 && <Card><h2>审查意见待处理</h2>
-        {pendingFindings.map(index => {
-          const published = detail.records.find(record => record.kind === 'review_finding_publication' &&
-            record.reviewRecordId === pendingReview.id && record.findingIndex === index &&
-            record.subjectSha === pendingReview.subjectSha);
-          return <div className="run-row" key={index}><h3>意见 #{index + 1}</h3>
-            {published && <PublishedFinding finding={published} />}
-            {published ? <ReviewResolution taskId={id} version={detail.task.version} review={pendingReview} index={index}
-                  onDone={() => setRevision(value => value + 1)} />
-              : <ReviewFindingPublication taskId={id} version={detail.task.version} review={pendingReview} index={index}
-                    onDone={() => setRevision(value => value + 1)} />}
-          </div>;
-        })}</Card>}
       {(reviewedCi?.ready && detail.task.state === 'ready_to_merge' || pendingMergeReceipt || mergeWork) &&
         <Card><h2>人工合并</h2><div className="actions task-host-actions">
           {reviewedCi?.ready && detail.task.state === 'ready_to_merge' &&
@@ -592,7 +490,7 @@ export function TaskDetailPage({ id, actorId, writableRepoKeys, manualCloneRoot 
         {development?.diff?.available && !development.diff.truncated &&
           <DevelopmentDiff record={development} />}
         </div>
-        {review && <ReviewStageDetails review={review} records={detail.records} nextRun={detail.runs[index + 1]} />}
+        {review && <ReviewStageDetails review={review} nextRun={detail.runs[index + 1]} />}
       </div>; }) : <p className="muted">尚无运行</p>}
         {showPrApprovalStage && <div className="run-row task-run"><div className="task-run-heading task-pr-heading">
           <strong>提交 PR 审批</strong><span role="status"><Chip color={prEffect?.status === 'done' ? 'lime'

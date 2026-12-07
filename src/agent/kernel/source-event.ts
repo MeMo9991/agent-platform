@@ -11,6 +11,7 @@ export const sourceEvent = normalizedSourceEvent.safeExtend({
   id, status: z.enum(['pending', 'routing', 'needs_human', 'done']),
   associationCycleId: id.optional(), leaseUntil: timestamp.optional(), receivedAt: timestamp,
   routingData: z.looseObject({
+    supersededBy: id.optional(),
     excludedTaskId: id.optional(), taskId: id.optional(), humanDecision: routeReviewDecision.optional(),
     decision: routeDecision.optional(), kind: z.enum(['existing_task', 'new_task', 'needs_human', 'ignored']).optional(),
     candidates: z.array(routeCandidate).optional(), reason: z.string().optional(),

@@ -4,6 +4,7 @@ export type Task = { id: string; title: string; scope: string; repoKey: string; 
     authority: { kind: 'trusted_rule' | 'auto_pr' | 'human_approval' } } };
 export type ImageRef = { id: string; kind: string; mimeType?: string; imageUrl: string };
 export type Event = { id: string; title: string; body: string; status: string; repoKey?: string;
+  supersededBy?: string;
   sourceId: string; receivedAt: string; url?: string; taskId?: string; attachments: ImageRef[];
   allowedRepoKeys?: string[]; investigationApprovalRequired?: boolean;
   repositorySelection?: 'repository-name' | 'file-name' | 'default';
@@ -14,6 +15,7 @@ export type Run = { id: string; stage: string; status: string; sessionId?: strin
   createdAt: string; endedAt?: string; reason?: string; processTerminationUnconfirmed?: boolean };
 export type EvidenceFile = { recordId: string; available: boolean; bytes?: number; sha256?: string; truncated?: boolean };
 export type RecordItem = { id: string; taskId: string; runId?: string; kind: string; at: string; status?: string; prompt?: string;
+  reapproval?: { previousTargetSha: string; changeTitle?: string };
   content?: string; summary?: string; changeTitle?: string; requestId?: string; request?: { id: string; kind: string; runId?: string; sourceSha?: string;
     verificationSkipped?: boolean;
     action?: string; targetBranch?: string; targetSha?: string; changeRef?: string; reviewRecordId?: string;
@@ -32,8 +34,7 @@ export type RecordItem = { id: string; taskId: string; runId?: string; kind: str
   mergedSha?: string; preMergeTargetSha?: string; mergeVerified?: boolean;
   action?: string; dispatchStatus?: 'queued' | 'running'; receipt?: { changeId: string; merged: boolean; mergedSha?: string;
     observedSourceSha: string; observedTargetSha: string };
-  findingIndex?: number; disposition?: 'accept_risk' | 'false_positive'; file?: string; line?: number;
-  severity?: string; evidence?: string; impact?: string; verificationMethod?: string; reviewer?: string };
+  reviewer?: string };
 export type ReviewFinding = { file: string; line?: number; severity: string; evidence: string;
   impact: string; action?: string; verificationMethod?: string };
 export type StopCommandStatus = 'pending' | 'stop_requested' | 'stopping' | 'stop_confirmed' |

@@ -30,14 +30,15 @@ export const subscription = z.object({ taskId: id, sourceId: id, targetKind: z.e
   targetKey: id, mode: z.enum(['handle', 'context']) });
 export type Subscription = z.infer<typeof subscription>;
 const recordBase = z.object({ id, taskId: id, runId: id.optional(), eventId: id.optional(), at: timestamp });
-export const reviewResolutionRecord = recordBase.extend({ kind: z.literal('review_resolution'), reviewRecordId: id,
+// Legacy record schemas keep existing task history readable; no commands produce them.
+const reviewResolutionRecord = recordBase.extend({ kind: z.literal('review_resolution'), reviewRecordId: id,
   findingIndex: z.number().int().nonnegative(), subjectSha: id,
   disposition: z.enum(['accept_risk', 'false_positive']), reason: z.string().trim().min(1).max(2000),
   idempotencyKey: id, actor: actorRef.extend({ kind: z.literal('human') }) });
 export const contentReviewRecord = recordBase.extend({ kind: z.literal('content_review'), targetKind: z.enum(['question', 'result', 'review']),
   targetId: id, text: z.string().trim().min(1).max(8192), status: z.literal('published'),
   actor: actorRef.extend({ kind: z.literal('human') }), idempotencyKey: id });
-export const reviewFindingPublicationRecord = recordBase.extend({ kind: z.literal('review_finding_publication'), reviewRecordId: id,
+const reviewFindingPublicationRecord = recordBase.extend({ kind: z.literal('review_finding_publication'), reviewRecordId: id,
   findingIndex: z.number().int().nonnegative(), subjectSha: z.string().regex(/^[a-f0-9]{40}$/),
   file: z.string().trim().min(1).max(500), line: z.number().int().positive().optional(),
   severity: z.string().trim().min(1).max(40), evidence: z.string().trim().min(1).max(4000),

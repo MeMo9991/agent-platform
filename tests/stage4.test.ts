@@ -481,8 +481,17 @@ test('inbox separates human requests, active runs, abnormal stops and completed 
     store.saveRun({ id: 'earlier-run', taskId: 'running', iteration: 1, stage: 'investigate',
       status: 'succeeded', priority: 0, attempt: 0, createdAt: at, model: 'Other',
       usage: { kind: 'actual', inputTokens: 10, outputTokens: 15 } });
+    // Historical Run updates saved the reported model only in payload_json.
+    store.db.prepare("UPDATE run SET model=NULL WHERE id='run-running'").run();
     store.saveRun({ id: 'unknown-run', taskId: 'closed', iteration: 1, stage: 'investigate',
       status: 'completed', priority: 0, attempt: 0, createdAt: at });
+    for (const [id, credits] of [['credits-one', 1.25], ['credits-two', 2.5]] as const)
+      store.saveRun({ id, taskId: 'closed', iteration: 1, stage: 'investigate', status: 'succeeded',
+        priority: 0, attempt: 0, createdAt: at, usage: { kind: 'credits', credits } });
+    store.saveRun({ id: 'platform-verify', taskId: 'closed', iteration: 1, stage: 'verify', status: 'succeeded',
+      priority: 0, attempt: 0, createdAt: at });
+    store.saveRun({ id: 'zero-credits', taskId: 'released', iteration: 1, stage: 'review', status: 'succeeded',
+      priority: 0, attempt: 0, createdAt: at, usage: { kind: 'credits', credits: 0 } });
     store.saveRecord({ id: 'request-question', taskId: 'question', runId: 'run-question', kind: 'question',
       status: 'open', prompt: 'token: question-secret', at });
     store.saveRecord({ id: 'request-approval', taskId: 'approval', kind: 'approval_request',
@@ -508,6 +517,10 @@ test('inbox separates human requests, active runs, abnormal stops and completed 
     assert.equal(inbox.taskTokens.closed, null);
     assert.equal(inbox.taskModels.running, 'Auto/Other');
     assert.equal(inbox.taskModels.abnormal, 'Auto');
+    assert.equal(inbox.taskCredits.closed, 3.75);
+    assert.equal(inbox.taskCredits.released, 0);
+    assert.equal(inbox.taskCredits.running, null);
+    assert.equal(inbox.taskCredits.abnormal, null);
   } finally { await server?.stop(); store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 

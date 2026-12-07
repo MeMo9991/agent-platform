@@ -11,7 +11,7 @@ import { createEventLoop, type EventLoopStore } from './event-loop.js';
 import { createInputDispatcher, type InputHandler } from './input-inbox.js';
 import { localTaskHandler, type TaskControlStore } from './task-control.js';
 import { deliveryHandlers, type DeliveryInputStore } from './delivery-input.js';
-import { reviewResolutionHandler, takeoverResultHandler, taskDeletionHandler, type TaskDecisionStore } from './task-decisions.js';
+import { takeoverResultHandler, taskDeletionHandler, type TaskDecisionStore } from './task-decisions.js';
 import { stopHandlers, type StopInboxStore } from './stop-inbox.js';
 import { createTaskWorkflowInputs, type TaskWorkflowStore } from './task-workflow-inputs.js';
 import { ciObservationHandler, type CiObservationStore } from './ci-observation.js';
@@ -45,7 +45,7 @@ export function createKernelCoordinator(store: KernelStore, trustedRepoBySource:
     functionalVerificationConfigured, investigationApprovalSources, verificationDisabled);
   const businessGroups = {
     sourceRouting: [sourceEvent, ...workflow.sourceHandlers],
-    humanReview: [...workflow.humanHandlers, ...reviewPublicationHandlers(store), reviewResolutionHandler(store)],
+    humanReview: [...workflow.humanHandlers, ...reviewPublicationHandlers(store)],
     taskControl: [...workflow.taskHandlers, localTaskHandler(store), takeoverResultHandler(store),
       taskDeletionHandler(store), ...stopHandlers(store)],
     workerRecovery: workflow.workerHandlers,

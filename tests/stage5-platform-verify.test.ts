@@ -198,7 +198,7 @@ test('platform verify blocks when a check fails and does not queue review', asyn
 
 for (const [buildFile, selector] of [['pom.xml', 'service/domain'], ['Build/pom.xml', '../service/domain'],
   ['nested/build/pom.xml', '../../service/domain']] as const)
-  test(`Maven group verify runs normal tests from ${buildFile} and records pinned inputs`, async () => {
+  test(`Maven group verify runs changed tests from ${buildFile} and records pinned inputs`, async () => {
   const directory = mkdtempSync(join(tmpdir(), 'agent-platform-group-run-'));
   const store = new SqliteStore(':memory:');
   try {
@@ -211,13 +211,14 @@ for (const [buildFile, selector] of [['pom.xml', 'service/domain'], ['Build/pom.
       buildFileSha256: 'd'.repeat(64), buildFileRef: join(directory, 'build.pom'), inputs: [
         { repoKey: 'agent-platform', directory: 'service', sha },
         { repoKey: 'peer', directory: 'peer', sha: 'e'.repeat(40) }],
-      changedModules: ['service/domain'] };
+      changedModules: ['service/domain'], changedTests: ['com.example.ServiceTest'] };
     const task = createTask(at, sha);
     store.saveTask(task);
     store.saveRun({ id: 'group-run', taskId: task.id, iteration: 1, stage: 'verify',
       status: 'queued', priority: 0, attempt: 0, agentKind: 'qoder', commitSha: sha, createdAt: at });
     const coordinator = createKernelCoordinator(store, {}, 'p1', 'test', 'qoder', ['agent-platform']);
-    const verifier = mavenVerifier({ type: 'maven', buildFile: manifest.buildFile }, {}, true);
+    const verifier = mavenVerifier({ type: 'maven', buildFile: manifest.buildFile,
+      testJvmArgs: ['-javaagent:${CACHE}/mockito.jar', '--add-opens=java.base/java.lang=ALL-UNNAMED'] }, {}, true);
     const commands: string[] = [];
     let checkedInputs = false;
     const manager = createWorkerManager({ store, coordinator, enabledAgents: ['qoder'],
@@ -258,10 +259,13 @@ for (const [buildFile, selector] of [['pom.xml', 'service/domain'], ['Build/pom.
     assert.deepEqual(store.getRun('group-run')?.groupManifest, manifest);
     assert.equal(await manager.poll(), 1);
     assert.deepEqual(commands, [
-      `mvn -B -ntp -f ${buildFile} -pl ${selector} -am verify`]);
+      `mvn -B -ntp -f ${buildFile} -pl ${selector} -am -DskipTests install`,
+      `mvn -B -ntp -f ${buildFile} -pl ${selector} -Dtest=com.example.ServiceTest -Dsurefire.failIfNoSpecifiedTests=false ` +
+        `-DargLine=-javaagent:${join(copy, '.agent-cache')}/mockito.jar --add-opens=java.base/java.lang=ALL-UNNAMED verify`]);
     assert.equal(checkedInputs, true);
     assert.equal(store.getTask(task.id)?.state, 'reviewing');
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_record WHERE kind='group_verification'").get()?.n, 1);
+    manifest.changedTests = [];
     store.saveTask({ ...task, id: 'task-without-tests' });
     store.saveRun({ id: 'group-run-without-tests', taskId: 'task-without-tests', iteration: 1,
       stage: 'verify', status: 'queued', priority: 0, attempt: 0, agentKind: 'qoder',
@@ -269,7 +273,7 @@ for (const [buildFile, selector] of [['pom.xml', 'service/domain'], ['Build/pom.
     assert.equal(await manager.tick(), true);
     assert.equal(await manager.poll(), 1);
     assert.equal(store.getRun('group-run-without-tests')?.status, 'succeeded');
-    assert.deepEqual(commands.slice(1), [
-      `mvn -B -ntp -f ${buildFile} -pl ${selector} -am verify`]);
+    assert.deepEqual(commands.slice(2), [
+      `mvn -B -ntp -f ${buildFile} -pl ${selector} -am -DskipTests install`]);
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });

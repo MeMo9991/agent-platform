@@ -146,10 +146,13 @@ for (const authority of ['legacy', 'automatic', 'manual'] as const) test(`verifi
     store.commitRoute(eventId, { ...plan, taskId: 'task', task: { ...plan.task!, id: 'task' },
       investigationApproval: { ...plan.investigationApproval!, taskId: 'task' },
       policyDecision: plan.policyDecision && { ...plan.policyDecision, taskId: 'task' }, subscriptions: [] }, at);
-    const fixture = { ...store.getTask('task')!, state: 'ready_to_merge', baseRef: baseSha,
+    const fixture = { ...store.getTask('task')!, state: 'ready_to_merge', baseRef: developmentBase,
       mandate: authority === 'manual' ? { ...mandate, authority: { kind: 'human_approval', approvalRef: 'scope' } } : mandate };
     store.db.prepare("UPDATE task SET state='ready_to_merge',base_ref=?,payload_json=? WHERE id='task'")
-      .run(baseSha, JSON.stringify(fixture));
+      .run(developmentBase, JSON.stringify(fixture));
+    if (authority === 'manual') store.saveRecord({ id: 'previous-development', taskId: 'task', runId: 'previous-develop', kind: 'development',
+      baseSha, commitSha: developmentBase, diffRef: 'previous-fixture', postCheckVerified: true,
+      at: new Date(Date.parse(at) - 1000).toISOString() });
     for (const stage of ['develop', 'verify', 'review'] as const) store.saveRun({ id: stage,
       taskId: 'task', iteration: 1, stage, status: 'succeeded', priority: 0, attempt: 0,
       commitSha: sourceSha, workspaceRef: directory, createdAt: at });
