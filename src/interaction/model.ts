@@ -38,9 +38,11 @@ export const approvalRequest = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('functional_review'), id, taskId: id, runId: id,
     iteration: z.number().int().positive(), sourceSha: z.string().regex(/^[a-f0-9]{40}$/),
     policyVersion: id, reason: id }),
-  z.object({ kind: z.literal('action'), id, taskId: id, action, sourceSha: id, iteration: z.number().int().positive().optional(), policy: policyApprovalEvidence.optional(), reviewRecordId: id.optional(),
+  z.object({ kind: z.literal('action'), id, taskId: id, action, proposedMandate: mandate.optional(), sourceSha: id, iteration: z.number().int().positive().optional(), policy: policyApprovalEvidence.optional(), reviewRecordId: id.optional(),
     targetBranch: id.optional(), targetSha: id.optional(), changeRef: id.optional(), environment: id.optional(), releaseVersion: id.optional(), releaseTargetDigest: id.optional(), policyVersion: id })
-    .superRefine((value, context) => { if (['open_pr', 'merge'].includes(value.action) && (!value.targetBranch || !value.targetSha || !value.reviewRecordId))
+    .superRefine((value, context) => { if (value.proposedMandate && value.action !== 'open_pr')
+      context.addIssue({ code: 'custom', message: 'Combined scope approval is only supported for open_pr' });
+      if (['open_pr', 'merge'].includes(value.action) && (!value.targetBranch || !value.targetSha || !value.reviewRecordId))
       context.addIssue({ code: 'custom', message: 'Code-host approval needs review, target branch and SHA' });
       if (value.action === 'merge' && !value.changeRef) context.addIssue({ code: 'custom', message: 'Merge approval needs change ref' });
       if ((value.action === 'release' || value.action === 'rollback') && (!value.environment || !value.releaseVersion || !value.releaseTargetDigest)) context.addIssue({ code: 'custom', message: 'Release approval needs environment, version and target digest' }); }),

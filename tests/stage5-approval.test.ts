@@ -390,3 +390,46 @@ test('approval API saves a custom PR title and binds idempotent retries to that 
     assert.equal(store.latestReviewedSha('task'), sourceSha);
   } finally { await server?.stop(); store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
+
+
+test('combined PR approval grants only its declared scope on acceptance and rejects stale reviews', () => {
+  for (const scenario of ['approve', 'reject', 'stale'] as const) {
+    const decision = scenario === 'stale' ? 'approve' : scenario;
+    const store = new SqliteStore(':memory:');
+    const at = new Date().toISOString();
+    const sourceSha = 'a'.repeat(40);
+    try {
+      saveApprovedTask(store, 'waiting_human', at);
+      const current = store.getTask('task')!;
+      const mandate = { ...current.mandate, allowedActions: ['investigate', 'edit'] as const, maxAutoRisk: 'low' as const };
+      store.db.prepare('UPDATE task SET mandate=?,payload_json=? WHERE id=?')
+        .run(JSON.stringify(mandate), JSON.stringify({ ...current, mandate }), 'task');
+      store.saveRecord({ id: 'review', taskId: 'task', kind: 'review', runId: 'review-run', iteration: 1,
+        subjectSha: sourceSha, verdict: 'pass', findings: [], at });
+      const request = { kind: 'action' as const, id: 'combined', taskId: 'task', action: 'open_pr' as const,
+        sourceSha, reviewRecordId: 'review', iteration: 1, targetBranch: 'main', targetSha: 'b'.repeat(40),
+        policyVersion: 'v1', proposedMandate: { ...mandate, allowedActions: ['investigate', 'edit', 'open_pr'] as const,
+          maxAutoRisk: 'medium' as const, authority: { kind: 'human_approval' as const, approvalRef: 'combined' } } };
+      assert.throws(() => store.saveApprovalRequest({ ...request,
+        proposedMandate: { ...request.proposedMandate, allowedActions: ['investigate', 'edit', 'open_pr', 'merge'] } }),
+        /outside supported authority/);
+      assert.throws(() => store.saveApprovalRequest({ ...request,
+        proposedMandate: { ...request.proposedMandate, goal: 'Different task' } }), /outside supported authority/);
+      store.saveApprovalRequest(request);
+      const value = { requestId: request.id, decision, actor: { kind: 'human' as const, id: 'owner' },
+        at, idempotencyKey: 'combined-decision', ...(decision === 'approve' ? { changeTitle: 'Approved title' } : {}) };
+      if (scenario === 'stale') {
+        store.saveRecord({ id: 'new-review', taskId: 'task', kind: 'review', runId: 'review-run', iteration: 1,
+          subjectSha: sourceSha, verdict: 'pass', findings: [], at });
+        assert.throws(() => recordApproval(store, value), /stale/);
+        assert.equal(store.getTask('task')?.mandate.allowedActions.includes('open_pr'), false);
+        continue;
+      }
+      recordApproval(store, value);
+      assert.equal(store.getTask('task')?.mandate.allowedActions.includes('open_pr'), decision === 'approve');
+      assert.equal(store.getTask('task')?.mandate.allowedActions.includes('merge'), false);
+      assert.equal(store.getRecord(request.id)?.kind, 'approval_request');
+      assert.equal(recordApproval(store, value), undefined, 'Repeated decision must be idempotent');
+    } finally { store.close(); }
+  }
+});

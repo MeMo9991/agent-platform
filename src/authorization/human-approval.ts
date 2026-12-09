@@ -25,13 +25,15 @@ export interface ApprovalStore {
   commitApproval(plan: ApprovalPlan): void;
 }
 
-function canApproveInvestigation(task: Task, eventId: string, hasRun: boolean): boolean {
-  return task.iteration === 1 && task.mandate.sourceEventId === eventId &&
-    task.mandate.allowedActions.includes('investigate') && !hasRun;
+function canApproveInvestigation(task: Task, eventId: string, latestRun: Run | undefined, reopening: TaskRecord | undefined): boolean {
+  const newInvestigation = task.iteration === 1 || (reopening?.kind === 'manual_reopen' &&
+    reopening.taskId === task.id && reopening.nextIteration === task.iteration && reopening.eventId === eventId);
+  return newInvestigation && task.mandate.sourceEventId === eventId &&
+    task.mandate.allowedActions.includes('investigate') && latestRun?.iteration !== task.iteration;
 }
 
 type Request = z.infer<typeof approvalRequest>;
-type ApprovalFacts = Pick<ApprovalStore, 'getTask' | 'latestTaskRun' | 'functionalReviewReady' | 'hasSuccessfulRun' |
+type ApprovalFacts = Pick<ApprovalStore, 'getTask' | 'getRecord' | 'latestTaskRun' | 'functionalReviewReady' | 'hasSuccessfulRun' |
   'latestReviewedSha' | 'latestReview'>;
 
 function currentApprovalTask(store: ApprovalFacts, request: Request, taskId: string): Task | undefined {
@@ -54,7 +56,8 @@ function currentApprovalTask(store: ApprovalFacts, request: Request, taskId: str
       request.policyFacts.policyVersion !== current.mandate.policyVersion ||
       request.policyFacts.commitSha !== request.sourceSha || request.policyFacts.baseSha !== current.baseRef)) return undefined;
   const ready = request.kind === 'investigation'
-    ? canApproveInvestigation(current, request.eventId, Boolean(store.latestTaskRun(current.id)))
+    ? canApproveInvestigation(current, request.eventId, store.latestTaskRun(current.id),
+      current.mandate.authority.kind === 'human_approval' ? store.getRecord(current.mandate.authority.approvalRef) : undefined)
     : request.kind === 'functional_review'
       ? store.functionalReviewReady(taskId, request.runId, request.iteration, request.sourceSha)
       : request.kind === 'edit_policy' ? current.baseRef === request.sourceSha
@@ -67,20 +70,27 @@ function currentApprovalTask(store: ApprovalFacts, request: Request, taskId: str
 export function validateApprovalRequest(store: ApprovalFacts, request: Request): void {
   const current = currentApprovalTask(store, request, request.taskId);
   if (!current) throw new Error('Approval request does not match current Task, policy and SHA');
-  if (request.kind === 'scope_change' && (request.proposedMandate.repoKey !== current.repoKey ||
-      request.proposedMandate.sourceEventId !== current.mandate.sourceEventId ||
-      request.proposedMandate.policyVersion !== current.mandate.policyVersion ||
-      request.proposedMandate.goal !== current.mandate.goal ||
-      request.proposedMandate.allowedActions.some(action => !['investigate', 'edit', 'open_pr', 'merge'].includes(action)) ||
-      current.mandate.allowedActions.some(action => !request.proposedMandate.allowedActions.includes(action)) ||
-      !request.proposedMandate.allowedActions.includes('investigate') ||
-      request.proposedMandate.authority.kind !== 'human_approval' ||
-      request.proposedMandate.authority.approvalRef !== request.id))
+  validateApprovalAuthority(store, request, current);
+}
+
+function validateApprovalAuthority(store: ApprovalFacts, request: Request, current: Task): void {
+  const proposed = request.kind === 'scope_change' || request.kind === 'action' ? request.proposedMandate : undefined;
+  if (proposed && (proposed.repoKey !== current.repoKey ||
+      proposed.sourceEventId !== current.mandate.sourceEventId ||
+      proposed.policyVersion !== current.mandate.policyVersion ||
+      proposed.goal !== current.mandate.goal ||
+      proposed.allowedActions.some(action => !['investigate', 'edit', 'open_pr', 'merge'].includes(action)) ||
+      current.mandate.allowedActions.some(action => !proposed.allowedActions.includes(action)) ||
+      !proposed.allowedActions.includes('investigate') ||
+      proposed.authority.kind !== 'human_approval' ||
+      proposed.authority.approvalRef !== request.id ||
+      (request.kind === 'action' && (request.action !== 'open_pr' || !proposed.allowedActions.includes('open_pr') ||
+        proposed.allowedActions.some(action => action !== 'open_pr' && !current.mandate.allowedActions.includes(action))))))
     throw new Error('Scope request is outside supported authority');
   if (request.kind === 'action' && (!['open_pr', 'merge'].includes(request.action) ||
-      !current.mandate.allowedActions.includes(request.action) ||
+      !(proposed ?? current.mandate).allowedActions.includes(request.action) ||
       store.latestReview(current.id)?.id !== request.reviewRecordId))
-    throw new Error('Action request is outside the current Task Mandate');
+    throw new Error('Action request is stale or outside the current Task Mandate');
 }
 
 export function recordApproval(store: ApprovalStore, input: z.infer<typeof approvalDecision>): Task | undefined {
@@ -98,12 +108,12 @@ export function recordApproval(store: ApprovalStore, input: z.infer<typeof appro
     if (record.kind !== 'approval_request' || record.status !== 'open') throw new Error('Approval request is closed');
     const request = approvalRequest.parse(record.request);
     const current = currentApprovalTask(store, request, record.taskId);
-    if (!current || (request.kind === 'action' && store.latestReview(current.id)?.id !== request.reviewRecordId))
-      throw new Error('Approval request is stale');
+    if (!current) throw new Error('Approval request is stale');
+    validateApprovalAuthority(store, request, current);
     const accepted = value.decision === 'approve';
     if (value.changeTitle !== undefined && !(accepted && request.kind === 'action' && request.action === 'open_pr'))
       throw new Error('A custom PR/MR title is only allowed when approving open_pr');
-    const nextMandate = accepted && request.kind === 'scope_change' ? request.proposedMandate : undefined;
+    const nextMandate = accepted && (request.kind === 'scope_change' || request.kind === 'action') ? request.proposedMandate : undefined;
     store.commitApproval({
       approval: { id: randomUUID(), taskId: current.id, kind: 'approval', requestId: request.id,
         action: request.kind === 'investigation' ? 'investigate' : request.kind === 'functional_review' ? 'review'

@@ -573,7 +573,9 @@ export class SqliteStore implements EventRepository {
   }
   firstDevelopmentBase(taskId: string) {
     const sha = this.db.prepare(`SELECT json_extract(payload_json,'$.baseSha') AS sha FROM task_record
-      WHERE task_id=? AND kind='development' ORDER BY at,id LIMIT 1`).get(taskId)?.sha;
+      WHERE task_id=? AND kind='development'
+      AND rowid>COALESCE((SELECT max(feedback.rowid) FROM task_record feedback
+        WHERE feedback.task_id=task_record.task_id AND feedback.kind='manual_reopen'),0) ORDER BY at,id LIMIT 1`).get(taskId)?.sha;
     return sha == null ? undefined : String(sha);
   }
   recoverableRunIds(workerId: string) {
@@ -616,9 +618,13 @@ export class SqliteStore implements EventRepository {
       .all().map(row => String(row.id));
   }
   workerEventLinks(taskId: string) {
-    return this.db.prepare(`SELECT event_id,status FROM task_record WHERE task_id=? AND kind='event_link'
-      AND status IN ('pending','delivered','handled') ORDER BY at,id`).all(taskId)
-      .map(row => ({ eventId: String(row.event_id), status: String(row.status) }));
+    return this.db.prepare(`WITH cycle AS (
+      SELECT rowid,event_id FROM task_record WHERE task_id=? AND kind='manual_reopen' ORDER BY rowid DESC LIMIT 1
+    ) SELECT event_id,status,CASE WHEN (SELECT rowid FROM cycle) IS NULL
+      OR rowid>(SELECT rowid FROM cycle) OR event_id=(SELECT event_id FROM cycle) THEN 1 ELSE 0 END AS includeAttachments
+      FROM task_record WHERE task_id=? AND kind='event_link'
+      AND status IN ('pending','delivered','handled') ORDER BY at,id`).all(taskId, taskId)
+      .map(row => ({ eventId: String(row.event_id), status: String(row.status), includeAttachments: Boolean(row.includeAttachments) }));
   }
   eventLinkStatus(taskId: string, eventId: string) {
     const status = this.db.prepare("SELECT status FROM task_record WHERE task_id=? AND kind='event_link' AND event_id=?")
@@ -666,6 +672,8 @@ export class SqliteStore implements EventRepository {
   latestDeliveryEffect(taskId: string, action: 'open_pr' | 'merge', doneOnly = false) {
     const row = this.db.prepare(`SELECT id FROM task_record WHERE task_id=? AND kind='effect'
       AND json_extract(payload_json,'$.action')=? AND (?=0 OR status='done')
+      AND rowid>COALESCE((SELECT max(feedback.rowid) FROM task_record feedback
+        WHERE feedback.task_id=task_record.task_id AND feedback.kind='manual_reopen'),0)
       ORDER BY at DESC,id DESC LIMIT 1`).get(taskId, action, Number(doneOnly));
     const record = row && this.getRecord(String(row.id));
     return record?.kind === 'effect' ? record : undefined;
@@ -737,7 +745,9 @@ export class SqliteStore implements EventRepository {
   }
   latestDeliveryWork(taskId: string, category: 'delivery' | 'merge' | 'ci' = 'delivery') {
     const row = this.db.prepare(`SELECT id,status,result FROM delivery_work
-      WHERE task_id=? AND operation<>'observe' AND CASE
+      WHERE task_id=? AND operation<>'observe'
+      AND expected_version>COALESCE((SELECT max(CAST(json_extract(feedback.payload_json,'$.expectedVersion') AS INTEGER))
+        FROM task_record feedback WHERE feedback.task_id=delivery_work.task_id AND feedback.kind='manual_reopen'),0) AND CASE
         WHEN operation='ci_refresh' THEN 'ci'
         WHEN operation IN ('merge_prepare','merge_observe') THEN 'merge'
         ELSE 'delivery' END=?
@@ -780,6 +790,60 @@ export class SqliteStore implements EventRepository {
       this.db.prepare("DELETE FROM task WHERE id=?").run(id);
       return true;
     });
+  }
+  latestTaskFeedback(taskId: string): Extract<TaskRecord, { kind: 'manual_reopen' }> | undefined {
+    const row = this.db.prepare("SELECT id FROM task_record WHERE task_id=? AND kind='manual_reopen' ORDER BY rowid DESC LIMIT 1").get(taskId);
+    const record = row && this.getRecord(String(row.id));
+    return record?.kind === 'manual_reopen' ? record : undefined;
+  }
+  getTaskFeedbackByKey(key: string): Extract<TaskRecord, { kind: 'manual_reopen' }> | undefined {
+    const row = this.db.prepare("SELECT id FROM task_record WHERE kind='manual_reopen' AND idempotency_key=?").get(key);
+    const record = row && this.getRecord(String(row.id));
+    return record?.kind === 'manual_reopen' ? record : undefined;
+  }
+  hasPendingTaskDelivery(taskId: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM delivery_work WHERE task_id=? AND status IN ('queued','running')
+      UNION ALL SELECT 1 FROM task_record WHERE task_id=? AND kind IN ('effect','external_approval')
+      AND status IN ('pending','uncertain') LIMIT 1`).get(taskId, taskId));
+  }
+  saveTaskFeedbackEvent(eventId: string, input: NormalizedSourceEvent, taskId: string, at: string): void {
+    const value = normalizedSourceEvent.parse(input);
+    const owner = this.getTask(taskId);
+    const source = this.db.prepare("SELECT kind FROM event_source WHERE id=?").get(value.sourceId);
+    validateMetadataFields(value, { [value.sourceId]: ['contentDigest'] });
+    if (!owner || owner.repoKey !== value.repoKey || value.sourceId !== `manual:${owner.repoKey}` || source?.kind !== 'manual')
+      throw new Error('Manual feedback source does not match the Task');
+    this.db.prepare(`INSERT INTO source_event
+      (id,source_id,external_id,revision,kind,title,body,repo_key,attachments_json,meta_data,status,received_at,routing_data)
+      VALUES (?,?,?,?,?,?,?,?,?,?,'done',?,?)`).run(eventId, value.sourceId, value.externalId, value.revision,
+      value.kind, value.title, value.body, value.repoKey, JSON.stringify(value.attachments), JSON.stringify(value.metaData), at,
+      JSON.stringify({ kind: 'existing_task', taskId, reason: '人工指定原任务，补充问题并重新调查' }));
+    this.saveRecord({ id: randomUUID(), taskId, eventId, kind: 'event_link', mode: 'handle', status: 'pending', at });
+  }
+  saveManualReopenedTask(previous: Task, next: Task, recordId: string): void {
+    const value = task.parse(next);
+    const record = this.getRecord(recordId);
+    const event = record?.eventId && this.get(record.eventId);
+    if (record?.kind !== 'manual_reopen' || record.taskId !== previous.id || !event ||
+        record.previousState !== previous.state || record.previousIteration !== previous.iteration ||
+        record.nextIteration !== value.iteration || this.taskVersion(previous.id) !== record.expectedVersion ||
+        !continuationReopenStates.has(previous.state) || !['queued','waiting_human'].includes(value.state) ||
+        previous.owner || this.hasActiveRun(previous.id) || this.hasInFlightStop(previous.id) ||
+        this.hasOpenHumanRequest(previous.id) || this.taskRunAwaitingTermination(previous.id) || this.hasPendingTaskDelivery(previous.id) ||
+        value.iteration !== previous.iteration + 1 || value.baseRef !== undefined ||
+        value.id !== previous.id || value.repoKey !== previous.repoKey || value.originEventId !== previous.originEventId ||
+        value.title !== previous.title || value.scope !== previous.scope || value.createdAt !== previous.createdAt ||
+        value.parentTaskId !== previous.parentTaskId || value.priority !== previous.priority || value.owner !== previous.owner ||
+        event.repoKey !== previous.repoKey || value.mandate.sourceEventId !== event.id ||
+        value.mandate.goal !== previous.mandate.goal || value.mandate.policyVersion !== previous.mandate.policyVersion ||
+        value.mandate.allowedActions.join(',') !== 'investigate' || value.mandate.maxAutoRisk !== 'low' ||
+        value.mandate.authority.kind !== 'human_approval' || value.mandate.authority.approvalRef !== recordId)
+      throw new Error('Invalid manual Task reopen plan');
+    const changed = this.db.prepare(`UPDATE task SET state=?,iteration=?,mandate=?,base_ref=NULL,updated_at=?,payload_json=?
+      WHERE id=? AND state=? AND iteration=? AND version=?`).run(value.state, value.iteration,
+        JSON.stringify(value.mandate), value.updatedAt, JSON.stringify(value), previous.id, previous.state,
+        previous.iteration, record.expectedVersion);
+    if (changed.changes !== 1) throw new Error('Task changed before reopening');
   }
   getReopenByKey(key: string): Extract<TaskRecord, { kind: 'reopen' }> | undefined {
     const row = this.db.prepare("SELECT id FROM task_record WHERE kind='reopen' AND idempotency_key=?").get(key);
@@ -945,7 +1009,7 @@ export class SqliteStore implements EventRepository {
         throw new Error('Approval request or Task changed');
       const expectedStatus = approval.decision === 'approve' ? 'approved' : 'rejected';
       const approvedRequest = approvalRequest.parse(request.request);
-      const expectedMandate = expectedStatus === 'approved' && approvedRequest.kind === 'scope_change'
+      const expectedMandate = expectedStatus === 'approved' && (approvedRequest.kind === 'scope_change' || approvedRequest.kind === 'action')
         ? approvedRequest.proposedMandate : undefined;
       if (status !== expectedStatus || JSON.stringify(nextMandate) !== JSON.stringify(expectedMandate))
         throw new Error('Approval plan differs from the stored request');

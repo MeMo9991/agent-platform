@@ -254,6 +254,7 @@ const api = platform.interaction ? await startLocalApi(runtime.store, coordinato
       requestDelivery: delivery.requestDelivery,
       writableRepoKeys: [...writableRepos],
       agentLinks,
+      workerKinds: platform.agents.map(agent => agent.kind),
       investigationApprovalSources,
       settingsPaths: config.paths,
       settingsSnapshot: { platform: config.platform, revision: config.revision },

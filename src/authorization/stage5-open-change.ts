@@ -53,14 +53,14 @@ async function verifyOpenChange(host: CodeHost, change: z.infer<typeof changeRef
 export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmitter, repositories: Readonly<Record<string, Repository>>,
   hosts: Readonly<Record<string, CodeHost>>, workspace: WorkspaceManager, policyVersion: string,
   git: DeliveryGit, writableRepos: ReadonlySet<string>, reviewPolicy?: ResolvedReview, verificationDisabledRepos: ReadonlySet<string> = new Set()) {
-  function evaluateDelivery(current: Awaited<ReturnType<typeof facts>>, action: 'open_pr' | 'merge', changeRef?: string) {
+  function evaluateDelivery(current: Awaited<ReturnType<typeof facts>>, action: 'open_pr' | 'merge', changeRef?: string, proposedMandate?: Task['mandate']) {
     const { repo, review, sourceSha, targetSha, changed, diff, checks } = current;
     const task = store.getTask(current.task.id);
     if (!task || task.repoKey !== repo.repoKey || task.iteration !== current.task.iteration)
       throw new Error('Task changed before delivery authorization');
     const approvalValid = store.hasActionApproval({ taskId: task.id, action, sourceSha,
       targetBranch: repo.targetBranch, targetSha, changeRef, policyVersion });
-    const delivery = { mandate: task.mandate, repository: repo, action, sourceSha, targetSha,
+    const delivery = { mandate: proposedMandate ?? task.mandate, repository: repo, action, sourceSha, targetSha,
       targetBranch: repo.targetBranch, changedPaths: changed, diff, approvalValid };
     const context = { gate: action === 'merge' ? 'merge' as const : 'openPr' as const,
       repoKey: repo.repoKey, taskId: task.id, iteration: task.iteration, policyVersion,
@@ -135,7 +135,7 @@ export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmit
   }
   async function submitOpen(taskId: string, expectedVersion: number, retry = true, expectedEffectId?: string) {
     const { repo, review, sourceSha, targetSha, policyDecision } = await writableFacts(taskId);
-    const branch = openDeliveryBranch(taskId, store.latestDeliveryEffect(taskId, 'open_pr'));
+    const branch = openDeliveryBranch(taskId, store.latestDeliveryEffect(taskId, 'open_pr'), store.latestTaskFeedback(taskId)?.id);
     if (!/^agent-platform\/[A-Za-z0-9_-]+$/.test(branch)) throw new Error('Task branch is invalid');
     const intent = submitDeliveryCommand(submit, { kind: 'open_intent', policyDecision, effectId: randomUUID(), taskId, expectedVersion, expectedEffectId, retry,
       reviewRecordId: review.id, at: new Date().toISOString(), request: { repoKey: repo.repoKey,
@@ -261,40 +261,40 @@ export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmit
       requireAutomaticCreation(store.getTask(taskId)?.repoKey ?? '');
       const current = await facts(taskId);
       const { task, repo, review, sourceSha, targetSha, changed, diff } = current;
-      const decision = evaluateDelivery(current, 'open_pr');
-      if (decision.kind === 'deny') {
-        if (decision.policyRecord) recordDeliveryFact(submit, { kind: 'policy_evaluated', taskId, record: decision.policyRecord });
-        throw new Error(decision.reason);
-      }
-      const version = () => store.taskVersion(taskId);
-      if (version() !== expectedVersion) throw new Error('Task version changed before action preflight');
-      if (decision.kind === 'allow') {
-        if (decision.policyRecord) recordDeliveryFact(submit, { kind: 'policy_evaluated', taskId, record: decision.policyRecord });
-        return { kind: 'ready', sourceSha, targetSha };
-      }
+      let decision = evaluateDelivery(current, 'open_pr');
       const requestId = randomUUID();
-      const approval = { kind: 'approval' as const, policyDecision: decision.policyRecord, taskId, expectedVersion, reviewRecordId: review.id,
-        reason: decision.reason, at: new Date().toISOString() };
+      let proposedMandate: Task['mandate'] | undefined;
       if (decision.kind === 'needs_scope') {
         const provisional = evaluateStage5Action({ mandate: { ...task.mandate,
           allowedActions: [...new Set(task.mandate.allowedActions).add('open_pr')], maxAutoRisk: 'high' },
           repository: repo, action: 'open_pr', sourceSha, targetSha,
           targetBranch: repo.targetBranch, changedPaths: changed, diff, approvalValid: false });
-        if (provisional.risk === 'unknown') throw new Error('Risk cannot be determined');
+        if (provisional.kind === 'deny' || provisional.risk === 'unknown') throw new Error(provisional.reason);
         const maxAutoRisk = task.mandate.maxAutoRisk === 'high' || provisional.risk === 'high'
           ? 'high' : task.mandate.maxAutoRisk === 'medium' || provisional.risk === 'medium' ? 'medium' : 'low';
-        submitDeliveryCommand(submit, { ...approval, request: { kind: 'scope_change', id: requestId, taskId,
-          iteration: task.iteration, sourceSha, policyVersion,
-          proposedMandate: { ...task.mandate,
-            allowedActions: [...new Set(task.mandate.allowedActions).add('open_pr')],
-            maxAutoRisk,
-            authority: { kind: 'human_approval', approvalRef: requestId } } } });
-      } else submitDeliveryCommand(submit, { ...approval, request: { kind: 'action', id: requestId, taskId,
-        action: 'open_pr', sourceSha, reviewRecordId: review.id, iteration: task.iteration,
-        ...(decision.policy?.approval.ruleIds.length ? { policy: decision.policy.approval } : {}),
-        targetBranch: repo.targetBranch, targetSha, policyVersion } });
-      return { kind: decision.kind === 'needs_scope' ? 'scope_request' : 'action_request',
-        requestId, sourceSha, targetSha };
+        proposedMandate = { ...task.mandate,
+          allowedActions: [...new Set(task.mandate.allowedActions).add('open_pr')], maxAutoRisk,
+          authority: { kind: 'human_approval', approvalRef: requestId } };
+        decision = evaluateDelivery(current, 'open_pr', undefined, proposedMandate);
+        if (decision.kind !== 'deny' && decision.kind !== 'needs_approval')
+          throw new Error('Combined delivery approval requires an action approval');
+      }
+      if (decision.kind === 'deny') {
+        if (decision.policyRecord) recordDeliveryFact(submit, { kind: 'policy_evaluated', taskId, record: decision.policyRecord });
+        throw new Error(decision.reason);
+      }
+      if (store.taskVersion(taskId) !== expectedVersion) throw new Error('Task version changed before action preflight');
+      if (decision.kind === 'allow') {
+        if (decision.policyRecord) recordDeliveryFact(submit, { kind: 'policy_evaluated', taskId, record: decision.policyRecord });
+        return { kind: 'ready', sourceSha, targetSha };
+      }
+      submitDeliveryCommand(submit, { kind: 'approval', policyDecision: decision.policyRecord, taskId, expectedVersion,
+        reviewRecordId: review.id, reason: decision.reason, at: new Date().toISOString(),
+        request: { kind: 'action', id: requestId, taskId, action: 'open_pr', proposedMandate,
+          sourceSha, reviewRecordId: review.id, iteration: task.iteration,
+          ...(decision.policy?.approval.ruleIds.length ? { policy: decision.policy.approval } : {}),
+          targetBranch: repo.targetBranch, targetSha, policyVersion } });
+      return { kind: 'action_request', requestId, sourceSha, targetSha };
     },
     submitOpen,
     async processNextOpen() {
@@ -383,8 +383,7 @@ export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmit
         if (decision.policyRecord) recordDeliveryFact(submit, { kind: 'policy_evaluated', taskId, record: decision.policyRecord });
         throw new Error(decision.reason);
       }
-      const version = () => store.taskVersion(taskId);
-      if (version() !== expectedVersion) throw new Error('Task version changed before merge preflight');
+      if (store.taskVersion(taskId) !== expectedVersion) throw new Error('Task version changed before merge preflight');
       if (decision.kind === 'allow') {
         submitDeliveryCommand(submit, { kind: 'merge_intent', policyDecision: decision.policyRecord, effectId: randomUUID(), taskId, expectedVersion,
           reviewRecordId: review.id, at: new Date().toISOString(),

@@ -53,7 +53,28 @@ test('explicit invalid protocols and conflicting final objects cannot fall back 
     { stage: 'investigate', protocol: 1 }, adapter));
   const json = '{"version":1,"kind":"completed","report":{"summary":"Done"}}';
   assert.throws(() => parseWorkerOutput(json + '\n' + json, { stage: 'investigate', protocol: 1 }, adapter));
+  assert.throws(() => parseWorkerOutput('```json\n' + json + '\n' + json + '\n```',
+    { stage: 'investigate', protocol: 1 }, adapter));
   assert.equal(calls, 0);
+});
+
+test('review output extracts the final JSON fence after a source-code fence', () => {
+  const outcome = { version: 1, kind: 'completed', report: {
+    subjectSha: 'a'.repeat(40), verdict: 'pass', findings: [{ file: 'src/Fix.java', line: 12,
+      severity: 'medium', evidence: 'Setter is commented out', impact: 'Default value needs confirmation',
+      action: 'Verify the default', verificationMethod: 'Read the field definition' }],
+  } };
+  const json = JSON.stringify(outcome, null, 2);
+  const raw = ['Review finding:', '```java', '{', '//changeActionVO.setIsStationChange(false);', '}', '```',
+    'The change otherwise matches the requirement.', '```json', json, '```'].join('\n');
+  assert.deepEqual(parseWorkerOutput(raw, { stage: 'review', protocol: 1 }), { outcome, format: 'v1' });
+  for (const invalid of [raw + '\nUnstructured conclusion',
+    '```json\n' + json + '\n```\n' + raw,
+    JSON.stringify(outcome) + '\n' + raw,
+    '```java\n' + JSON.stringify(outcome)])
+    assert.throws(() => parseWorkerOutput(invalid, { stage: 'review', protocol: 1 }));
+  const wrongStage = raw.replace('"verdict": "pass"', '"summary": "Looks good"');
+  assert.throws(() => parseWorkerOutput(wrongStage, { stage: 'review', protocol: 1 }));
 });
 
 test('different Worker wrappers normalize to identical outcomes and cached results survive parser changes', async () => {

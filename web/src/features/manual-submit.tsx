@@ -1,20 +1,40 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type ClipboardEvent, type FormEvent } from 'react';
+import { appendTaskImages } from './manual-submit-images';
 import { api } from '../app/api';
 import { Button } from '@/components/base/buttons/button';
 import { Select, SelectItem } from '@/components/base/select/select';
 import { Textarea } from '@/components/base/textarea/textarea';
 import { cx } from '@/utils/cx';
-import type { Event } from '../shared/types';
-import { RiArrowRightLine, RiArrowUpLine, RiAttachmentLine, RiGitRepositoryLine } from '@remixicon/react';
+import type { Detail, Event, Task } from '../shared/types';
+import { RiArrowRightLine, RiArrowUpLine, RiAttachmentLine, RiCloseLine, RiFolderLine, RiGitRepositoryLine } from '@remixicon/react';
 
 // 回形针图标旋转 45°，与参考图的斜置附件图标一致
 function AttachmentIcon({ className, ...rest }: { className?: string; 'aria-hidden'?: boolean | 'true' | 'false' }) {
   return <RiAttachmentLine {...rest} className={cx(className, 'rotate-45')} />;
 }
 
+function ImageAttachment({ file, disabled, onRemove }: { file: File; disabled: boolean; onRemove: () => void }) {
+  const preview = useRef<HTMLImageElement>(null);
+  useEffect(() => {
+    const url = URL.createObjectURL(file);
+    if (preview.current) preview.current.src = url;
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+  return <li className="relative w-24">
+    <div className="h-20 overflow-hidden rounded-xl border border-border-button-default bg-background-secondary-default">
+      <img ref={preview} alt={file.name} className="h-full w-full object-contain" />
+    </div>
+    <Button type="button" variant="secondary" size="xs" iconOnly leadingIcon={RiCloseLine}
+      className="absolute -end-2 -top-2 rounded-full bg-background-primary-default shadow-none"
+      aria-label={`删除图片 ${file.name}`} title={`删除图片 ${file.name}`} disabled={disabled} onClick={onRemove} />
+    <span className="mt-1 block truncate text-caption-1-medium text-text-tertiary" title={file.name}>{file.name}</span>
+  </li>;
+}
+
 type Receipt = { eventId: string; taskId?: string; status: string; duplicate: boolean };
-export function ManualSubmit({ projectGroups }: { projectGroups: {
+export function ManualSubmit({ projectGroups, reopenTaskId }: { reopenTaskId?: string; projectGroups: {
   projectKey: string; repoKeys: string[]; defaultRepoKey?: string }[] }) {
+  const [linkedTask, setLinkedTask] = useState<Task>();
   const [projectKey, setProjectKey] = useState(projectGroups[0]?.projectKey ?? '');
   const [repoKey, setRepoKey] = useState('');
   const group = projectGroups.find(item => item.projectKey === projectKey);
@@ -25,6 +45,22 @@ export function ManualSubmit({ projectGroups }: { projectGroups: {
   const [busy, setBusy] = useState(false);
   const [submitKey, setSubmitKey] = useState(() => crypto.randomUUID());
   const fileInput = useRef<HTMLInputElement>(null);
+  const descriptionInput = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (!reopenTaskId) return;
+    let live = true;
+    void api<Detail>(`/api/tasks/${encodeURIComponent(reopenTaskId)}`).then(detail => {
+      if (!live) return;
+      setLinkedTask(detail.task);
+      setRepoKey(detail.task.repoKey);
+      const linkedGroup = projectGroups.find(item => item.repoKeys.includes(detail.task.repoKey));
+      setProjectKey(linkedGroup?.projectKey ?? '');
+      if (!linkedGroup) setError('原任务仓库不在当前项目配置中，请检查配置');
+      else if (!['merged', 'released', 'closed'].includes(detail.task.state))
+        setError('任务当前状态不允许开启新一轮调查，请返回任务详情查看');
+    }).catch(cause => { if (live) setError(String(cause)); });
+    return () => { live = false; };
+  }, [reopenTaskId, projectGroups]);
   const eventId = receipt?.eventId;
   const taskId = receipt?.taskId;
   const status = receipt?.status;
@@ -39,26 +75,44 @@ export function ManualSubmit({ projectGroups }: { projectGroups: {
     const timer = window.setInterval(refresh, 2000);
     return () => { active = false; window.clearInterval(timer); };
   }, [eventId, taskId, status]);
+  function pasteImages(event: ClipboardEvent<HTMLFormElement>) {
+    if (!(event.target instanceof HTMLTextAreaElement)) return;
+    const images = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
+    if (!images.length) return;
+    if (busy) { event.preventDefault(); return; }
+    if (!event.clipboardData.getData('text/plain')) event.preventDefault();
+    try {
+      setFiles(appendTaskImages(files, images));
+      setSubmitKey(crypto.randomUUID()); setError('');
+    } catch (cause) { setError(cause instanceof Error ? cause.message : '粘贴图片失败'); }
+  }
+  function removeImage(index: number) {
+    setFiles(current => current.filter((_, fileIndex) => fileIndex !== index));
+    setSubmitKey(crypto.randomUUID()); setError('');
+    descriptionInput.current?.focus();
+  }
   async function submit(event: FormEvent) {
     event.preventDefault(); setError(''); setBusy(true);
     try {
-      if (files.length > 2 || files.some(file => file.size > 10 * 1024 * 1024))
-        throw new Error('最多上传 2 张图片，每张不超过 10 MB');
-      const images = await Promise.all(files.map(async file => ({ mimeType: file.type,
+      const images = await Promise.all(appendTaskImages([], files).map(async file => ({ mimeType: file.type,
         data: await new Promise<string>((resolve, reject) => { const reader = new FileReader();
           reader.onload = () => resolve(String(reader.result).split(',')[1] ?? ''); reader.onerror = reject;
           reader.readAsDataURL(file); }) })));
-      const result = await api<Receipt>('/api/events', { method: 'POST',
-        body: { projectKey, ...(repoKey ? { repoKey } : {}), body, images, idempotencyKey: submitKey } });
+      if (reopenTaskId && !linkedTask) throw new Error('正在读取关联任务，请稍候');
+      const result = await api<Receipt>(reopenTaskId ? `/api/tasks/${encodeURIComponent(reopenTaskId)}/reopen` : '/api/events', { method: 'POST',
+        body: { projectKey, ...(repoKey ? { repoKey } : {}), body, images, idempotencyKey: submitKey,
+          ...(linkedTask ? { expectedVersion: linkedTask.version } : {}) } });
+      if (reopenTaskId) { location.hash = `#/tasks/${encodeURIComponent(reopenTaskId)}`; return; }
       setReceipt(result); setBody(''); setFiles([]); setSubmitKey(crypto.randomUUID());
     } catch (cause) { setError(cause instanceof Error ? cause.message : '提交失败'); }
     finally { setBusy(false); }
   }
   return <div className="chat-submit-page">
     <div className="chat-submit-content">
-      {!receipt ? <div className="chat-submit-intro"><span className="text-caption-1-medium text-text-tertiary">新任务</span>
-        <h1 className="text-title-1-medium text-text-primary">有什么任务需要处理？</h1>
-        <p className="text-body-regular text-text-secondary">描述目标或问题，提交后会返回受理结果。任务进展与结论可在任务详情查看。</p></div>
+      {!receipt ? <div className="chat-submit-intro"><span className="text-caption-1-medium text-text-tertiary">{reopenTaskId ? '补充问题' : '新任务'}</span>
+        <h1 className="text-title-1-medium text-text-primary">{reopenTaskId ? '补充问题，开启新一轮调查' : '有什么任务需要处理？'}</h1>
+        <p className="text-body-regular text-text-secondary">{reopenTaskId ? <>已关联任务 <a href={`#/tasks/${encodeURIComponent(reopenTaskId)}`}>{reopenTaskId}</a>{linkedTask && <> · {linkedTask.title}</>}</>
+          : '描述目标或问题，提交后会返回受理结果。任务进展与结论可在任务详情查看。'}</p></div>
         : <div className="chat-submit-result" role="status"><span className="text-caption-1-medium text-text-tertiary">提交结果</span>
           <h1 className="text-title-2-medium text-text-primary">{receipt.duplicate ? '此前已受理' : '任务已受理'}</h1>
           <p className="text-body-regular text-text-secondary">{receipt.taskId ? '已关联任务，可前往任务详情查看结果。'
@@ -68,16 +122,23 @@ export function ManualSubmit({ projectGroups }: { projectGroups: {
             查看对应任务 <RiArrowRightLine aria-hidden /></a>
             : <a className="chat-submit-event-link" href={`#/events/${encodeURIComponent(receipt.eventId)}`}>查看受理事件</a>}</div>}
     </div>
-    <form onSubmit={submit} className="chat-submit-composer">
-      <Textarea aria-label="任务描述" value={body} onChange={value => { setBody(value); setSubmitKey(crypto.randomUUID()); }}
+    <form onSubmit={submit} onPaste={pasteImages} className="chat-submit-composer">
+      {files.length > 0 && <ul aria-label="已添加的图片" className="mb-3 flex list-none flex-wrap gap-3 p-0">
+        {files.map((file, index) => <ImageAttachment key={`${file.name}-${file.lastModified}-${index}`} file={file}
+          disabled={busy} onRemove={() => removeImage(index)} />)}
+      </ul>}
+      <p role="status" className="sr-only">已添加 {files.length} 张图片</p>
+      <Textarea ref={descriptionInput} aria-label="任务描述" value={body} onChange={value => { setBody(value); setSubmitKey(crypto.randomUUID()); }}
         rows={3} autoResize maxRows={5} maxLength={20000} fieldClassName="bg-background-primary-default" isRequired
-        placeholder="描述目标、现象、复现步骤或需要调查的问题…" />
+        placeholder={reopenTaskId ? `已关联任务 ${reopenTaskId}，请描述补充问题…` : '描述目标、现象、复现步骤或需要调查的问题…'} />
       <div className="chat-submit-toolbar"><div className="chat-submit-options">
-        <Select aria-label="项目组" className="chat-submit-repo" size="sm"
+        <Select isDisabled={!!reopenTaskId} aria-label="项目组" className="chat-submit-repo" size="sm"
           triggerClassName="rounded-full border-border-button-default bg-background-secondary-default px-3 py-1.5 shadow-none hover:bg-background-secondary-hover"
+          renderValue={<span className="flex min-w-0 items-center gap-2"><RiFolderLine aria-hidden className="size-4 shrink-0 text-foreground-icon-secondary" />
+            <span className="truncate">{projectKey || '选择项目组'}</span></span>}
           selectedKey={projectKey} onSelectionChange={key => { setProjectKey(String(key ?? '')); setRepoKey(''); setSubmitKey(crypto.randomUUID()); }} isRequired>
           {projectGroups.map(item => <SelectItem key={item.projectKey} id={item.projectKey}>{item.projectKey}</SelectItem>)}</Select>
-        <Select aria-label="代码仓库" className="chat-submit-repo" size="sm"
+        <Select isDisabled={!!reopenTaskId} aria-label="代码仓库" className="chat-submit-repo" size="sm"
           triggerClassName="rounded-full border-border-button-default bg-background-secondary-default px-3 py-1.5 shadow-none hover:bg-background-secondary-hover"
           renderValue={<span className="flex min-w-0 items-center gap-2"><RiGitRepositoryLine aria-hidden className="size-4 shrink-0 text-foreground-icon-secondary" />
             <span className="truncate">{repoKey || '自动选择'}</span></span>}
@@ -86,16 +147,22 @@ export function ManualSubmit({ projectGroups }: { projectGroups: {
           {group?.repoKeys.map(key => <SelectItem key={key} id={key}>{key}</SelectItem>)}</Select>
         <Button type="button" variant="secondary" size="medium" iconOnly leadingIcon={AttachmentIcon}
           className="rounded-full bg-background-secondary-default shadow-none hover:bg-background-secondary-hover"
-          aria-label="添加图片附件" title="添加图片附件（最多 2 张，每张不超过 10 MB）"
+          disabled={busy} aria-label="添加图片附件" title="添加图片附件（最多 2 张，每张不超过 10 MB）"
           onClick={() => fileInput.current?.click()} />
         <input ref={fileInput} type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden
-          onChange={event => { setFiles(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = ''; setSubmitKey(crypto.randomUUID()); }} />
+          onChange={event => {
+            const selected = Array.from(event.currentTarget.files ?? []);
+            if (!selected.length || busy) { event.currentTarget.value = ''; return; }
+            try { setFiles(appendTaskImages(files, selected)); setSubmitKey(crypto.randomUUID()); setError(''); }
+            catch (cause) { setError(cause instanceof Error ? cause.message : '添加图片失败'); }
+            event.currentTarget.value = '';
+          }} />
       </div><Button type="submit" variant="primary" size="medium" iconOnly leadingIcon={RiArrowUpLine}
         className="rounded-full bg-text-primary text-background-primary-default shadow-none hover:bg-text-secondary disabled:bg-background-tertiary-default disabled:text-text-tertiary"
-        aria-label={busy ? '提交中' : '提交任务'} title={busy ? '提交中' : '提交任务'} disabled={busy || !projectKey || !group?.repoKeys.length} /></div>
-      {files.length > 0 && <p className="chat-submit-files text-caption-1-medium text-text-tertiary">{files.map(file => file.name).join('、')}</p>}
+        aria-label={busy ? '提交中' : reopenTaskId ? '提交并重新调查' : '提交任务'} title={busy ? '提交中' : reopenTaskId ? '提交并重新调查' : '提交任务'}
+        disabled={busy || !projectKey || !group?.repoKeys.length || (!!reopenTaskId && (!linkedTask || !['merged', 'released', 'closed'].includes(linkedTask.state)))} /></div>
       {error && <p role="alert" className="error chat-submit-error">{error}</p>}
     </form>
-    <p className="chat-submit-note text-caption-1-medium text-text-tertiary">图片最多 2 张，每张不超过 10 MB · 提交后不会在此展示执行过程</p>
+    <p className="chat-submit-note text-caption-1-medium text-text-tertiary">支持直接粘贴图片 · 图片最多 2 张，每张不超过 10 MB · 提交后不会在此展示执行过程</p>
   </div>;
 }

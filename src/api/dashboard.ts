@@ -10,6 +10,7 @@ import type { DeliveryRequestOperation } from '../authorization/delivery-work.js
 import type { AttachmentReader } from '../event/model.js';
 import { createEventIngress } from '../event/ingress.js';
 import { submitStopCommand } from '../agent/kernel/stop-inbox.js';
+import { submitTaskFeedback } from '../agent/kernel/task-feedback.js';
 import { submitLocalTaskCommand } from '../agent/kernel/task-control.js';
 import { deleteTask } from '../agent/kernel/task-decisions.js';
 import { answer, approvalDecision, routeReviewDecision } from '../interaction/model.js';
@@ -21,6 +22,8 @@ import { completeTakeover, type TakeoverEvidencePorts } from '../interaction/tas
 import { contentReviewRequest, publishContentReview } from '../agent/kernel/review-publication.js';
 import { taskCommand } from '../interaction/task-command.js';
 import { readSettings, saveSettings, settingsGroup, type SettingsPaths, type SettingsSnapshot } from './settings.js';
+import { readWorkerUsage } from './worker-usage.js';
+import { readTaskResolutions } from './task-resolutions.js';
 
 const submit = z.object({ projectKey: z.string().min(1).optional(), repoKey: z.string().min(1).optional(),
   body: z.string().trim().min(1).max(20_000),
@@ -262,6 +265,7 @@ export type DashboardOptions = { actorId: string; repoKeys: readonly string[];
   investigationApprovalSources?: ReadonlySet<string>;
   imageDirectory: string; attachmentReaders: Readonly<Record<string, AttachmentReader>>;
   workerCapacity?: number;
+  workerKinds?: readonly string[];
   evidenceRoot?: string; takeoverEvidence?: TakeoverEvidencePorts; settingsPaths?: SettingsPaths;
   settingsSnapshot?: SettingsSnapshot;
   externalDevopsAuth?: boolean;
@@ -315,13 +319,22 @@ export async function handleDashboard(request: IncomingMessage, response: Server
     }
     if (request.method === 'GET' && path === '/api/inbox') {
       const { limit, offset } = page(url);
-      const events = store.db.prepare("SELECT id FROM source_event WHERE status='needs_human' ORDER BY received_at,id LIMIT ? OFFSET ?")
-        .all(limit, offset).map(row => safeEvent(store, String(row.id), options.sourceRepoKeys));
-      const requests = store.db.prepare(`SELECT r.payload_json, r.task_id AS taskId, t.title AS taskTitle, t.repo_key AS repoKey FROM task_record r
-        JOIN task t ON t.id=r.task_id WHERE r.kind IN ('question','approval_request') AND r.status='open'
-        ORDER BY r.at,r.id LIMIT ? OFFSET ?`).all(limit, offset).map(row => ({
+      const from = url.searchParams.get('from');
+      const to = url.searchParams.get('to');
+      const dates = [from, to].filter(value => value !== null);
+      if (dates.length && (dates.length !== 2 || dates.some(value => !Number.isFinite(Date.parse(value)))
+        || Date.parse(from!) >= Date.parse(to!))) throw new Error('Invalid date filter');
+      const range = dates.map(value => new Date(value).toISOString());
+      const inPeriod = (column: string) => range.length ? ` AND ${column}>=? AND ${column}<?` : '';
+      const taskPeriod = `COALESCE((SELECT max(feedback.at) FROM task_record feedback WHERE feedback.task_id=t.id AND feedback.kind='manual_reopen'),t.created_at)`;
+      const events = store.db.prepare(`SELECT id FROM source_event WHERE status='needs_human'${inPeriod('received_at')} ORDER BY received_at,id LIMIT ? OFFSET ?`)
+        .all(...range, limit, offset).map(row => safeEvent(store, String(row.id), options.sourceRepoKeys));
+      const requests = store.db.prepare(`SELECT r.payload_json, r.task_id AS taskId, t.title AS taskTitle, t.repo_key AS repoKey, t.updated_at AS taskUpdatedAt FROM task_record r
+        JOIN task t ON t.id=r.task_id WHERE r.kind IN ('question','approval_request') AND r.status='open'${inPeriod(taskPeriod)}
+        ORDER BY r.at,r.id LIMIT ? OFFSET ?`).all(...range, limit, offset).map(row => ({
           ...safeRecord(JSON.parse(String(row.payload_json)), options.evidenceRoot ?? '', store),
           taskTitle: row.taskTitle,
+          taskUpdatedAt: row.taskUpdatedAt,
           repoKey: row.repoKey,
           taskId: String(row.taskId),
         }));
@@ -341,19 +354,20 @@ export async function handleDashboard(request: IncomingMessage, response: Server
           AND request.kind IN ('question','approval_request')
         ) AND NOT EXISTS (
           SELECT 1 FROM run active WHERE active.task_id=t.id AND active.status IN ('queued','running')
-        ) ORDER BY t.updated_at DESC,t.id LIMIT ? OFFSET ?`)
-        .all(limit, offset).map(row => safeTask(store, String(row.id)));
-      const activeRuns = store.db.prepare(`SELECT r.id, r.task_id AS taskId, r.stage, t.title, t.repo_key AS repoKey
-        FROM run r JOIN task t ON t.id=r.task_id AND t.iteration=r.iteration WHERE r.status=?
+        )${inPeriod(taskPeriod)} ORDER BY t.updated_at DESC,t.id LIMIT ? OFFSET ?`)
+        .all(...range, limit, offset).map(row => safeTask(store, String(row.id)));
+      const activeRuns = store.db.prepare(`SELECT r.id, r.task_id AS taskId, r.stage, t.title, t.repo_key AS repoKey, t.updated_at AS taskUpdatedAt
+        FROM run r JOIN task t ON t.id=r.task_id AND t.iteration=r.iteration WHERE r.status=?${inPeriod(taskPeriod)}
         ORDER BY r.priority DESC,r.created_at,r.id LIMIT ? OFFSET ?`);
-      const completed = store.db.prepare(`SELECT id FROM task WHERE state IN ('closed','merged','released')
+      const completed = store.db.prepare(`SELECT t.id FROM task t WHERE state IN ('closed','merged','released')${inPeriod(taskPeriod)}
         ORDER BY updated_at DESC,id LIMIT ? OFFSET ?`)
-        .all(limit, offset).map(row => safeTask(store, String(row.id)));
-      const notices = (options.agentLinks ?? []).filter(agent => !agent.linked).map(agent => ({
+        .all(...range, limit, offset).map(row => safeTask(store, String(row.id)));
+      const notices = (options.agentLinks ?? []).filter(agent => !agent.linked && (!range.length
+        || (Date.parse(agent.checkedAt) >= Date.parse(range[0]!) && Date.parse(agent.checkedAt) < Date.parse(range[1]!)))).map(agent => ({
         id: `agent-link:${agent.kind}`, kind: 'agent', title: `智能体 ${agent.kind} 未连接`,
         detail: agent.detail, checkedAt: agent.checkedAt }));
-      const running = activeRuns.all('running', limit, offset);
-      const queued = activeRuns.all('queued', limit, offset);
+      const running = activeRuns.all('running', ...range, limit, offset);
+      const queued = activeRuns.all('queued', ...range, limit, offset);
       const taskIds = new Set([...events.map(event => event?.taskId), ...requests.map(request => String(request.taskId)),
         ...tasks.map(task => task?.id), ...completed.map(task => task?.id), ...running.map(run => String(run.taskId))]
         .filter((id): id is string => !!id));
@@ -369,7 +383,9 @@ export async function handleDashboard(request: IncomingMessage, response: Server
       const taskTokens = Object.fromEntries(taskUsage.map(row => [row.id, row.tokens ?? null]));
       const taskModels = Object.fromEntries(taskUsage.map(row => [row.id, row.model ?? null]));
       const taskCredits = Object.fromEntries(taskUsage.map(row => [row.id, row.credits ?? null]));
-      send(response, 200, { events, requests, tasks, notices, completed, running, queued, taskTokens, taskCredits, taskModels }); return true;
+      const workerUsage = readWorkerUsage(store, options.workerKinds ?? [], range);
+      const taskResolutions = readTaskResolutions(store, range);
+      send(response, 200, { events, requests, tasks, notices, completed, running, queued, taskTokens, taskCredits, taskModels, workerUsage, taskResolutions }); return true;
     }
     if (request.method === 'GET' && path === '/api/tasks') {
       const { limit, offset } = page(url);
@@ -579,8 +595,14 @@ export async function handleDashboard(request: IncomingMessage, response: Server
         'content-security-policy': "default-src 'none'; sandbox", 'x-content-type-options': 'nosniff', 'cache-control': 'no-store' });
       response.end(bytes); return true;
     }
-    if (request.method === 'POST' && path === '/api/events') {
-      const input = submit.parse(await readBody(request));
+    const feedbackMatch = /^\/api\/tasks\/([^/]+)\/reopen$/.exec(path);
+    if (request.method === 'POST' && (path === '/api/events' || feedbackMatch)) {
+      const rawInput = await readBody(request);
+      const feedbackInput = feedbackMatch ? submit.extend({ expectedVersion: z.number().int().positive() }).parse(rawInput) : undefined;
+      const input = feedbackInput ?? submit.parse(rawInput);
+      const feedbackTask = feedbackMatch ? store.getTask(decodeURIComponent(feedbackMatch[1]!)) : undefined;
+      if (feedbackMatch && !feedbackTask) { send(response, 404, { error: 'Task not found' }); return true; }
+      if (feedbackTask && input.repoKey !== feedbackTask.repoKey) throw new Error('Feedback repository must match the original Task');
       const group = input.projectKey ? options.projectGroups?.[input.projectKey] : undefined;
       if (input.projectKey && !group) throw new Error('Project group is not authorized');
       const repoKey = input.repoKey ?? (group?.repoKeys.length === 1 ? group.repoKeys[0]
@@ -592,7 +614,7 @@ export async function handleDashboard(request: IncomingMessage, response: Server
       const created: string[] = [];
       try {
         const images = input.images.map(image => ({ bytes: imageBytes(image.data, image.mimeType), mimeType: image.mimeType }));
-        const digest = createHash('sha256').update(JSON.stringify([repoKey, input.body,
+        const digest = createHash('sha256').update(JSON.stringify([...(feedbackTask ? [feedbackTask.id] : []), repoKey, input.body,
           images.map(image => [image.mimeType, createHash('sha256').update(image.bytes).digest('hex')])])).digest('hex');
         const attachments = images.map(image => {
           const bytes = image.bytes;
@@ -602,6 +624,16 @@ export async function handleDashboard(request: IncomingMessage, response: Server
           created.push(path);
           return { id, kind: 'image' as const, sourceRef: `manual/${id}`, mimeType: image.mimeType };
         });
+        if (feedbackTask && feedbackInput) {
+          const result = submitTaskFeedback(coordinator.submitInput, { taskId: feedbackTask.id,
+            expectedVersion: feedbackInput.expectedVersion,
+            actorId: options.actorId, idempotencyKey: input.idempotencyKey,
+            event: { sourceId, externalId: `${options.actorId}:${input.idempotencyKey}`, revision: '1',
+              kind: 'manual_task_feedback', title: input.body.split('\n')[0]!.slice(0, 200), body: input.body,
+              repoKey, attachments, metaData: { contentDigest: digest } } });
+          if (result.duplicate) for (const path of created) rmSync(path, { force: true });
+          send(response, 200, { ...result, status: 'done' }); return true;
+        }
         const result = await createEventIngress(store, { [sourceId]: ['contentDigest'] }).accept({ sourceId,
           externalId: `${options.actorId}:${input.idempotencyKey}`, revision: '1', kind: 'manual_task',
           title: input.body.split('\n')[0]!.slice(0, 200), body: input.body, repoKey,
