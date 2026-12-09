@@ -172,7 +172,8 @@ test('scheduled observation keeps running with read access and external writes d
   } finally { store.close(); }
 });
 
-test('opening a change requests approval for the reviewed SHA and rechecks the target', async () => {
+for (const manualReopen of [false, true]) test(`opening a change ${manualReopen ? 'after manual reopen ' : ''}requests approval for the reviewed SHA and rechecks the target`, async () => {
+  const iteration = manualReopen ? 2 : 1;
   const directory = mkdtempSync(join(tmpdir(), 'stage5-open-change-'));
   const database = join(directory, 'delivery.sqlite');
   let store = new SqliteStore(database);
@@ -190,17 +191,20 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
     git('add', 'feature.ts'); git('commit', '-qm', 'change');
     const sourceSha = git('rev-parse', 'HEAD');
     store.saveTask({ id: 'task', repoKey: 'repo', title: 'Fix', scope: 'Fix', state: 'ready_to_merge',
-      iteration: 1, priority: 0, baseRef: baseSha, createdAt: at, updatedAt: at,
+      iteration, priority: 0, baseRef: baseSha, createdAt: at, updatedAt: at,
       mandate: { sourceEventId: 'event', repoKey: 'repo', goal: 'Fix', allowedActions: ['investigate'],
         maxAutoRisk: 'low', policyVersion: 'v1', authority: { kind: 'trusted_rule', ruleRef: 'fixture' } } });
     const current = store.getTask('task')!;
     const approved = { ...current, mandate: { ...current.mandate,
-      allowedActions: ['investigate', 'edit', 'open_pr'] as const, maxAutoRisk: 'high' as const,
+      allowedActions: ['investigate', 'edit'] as const, maxAutoRisk: 'low' as const,
       authority: { kind: 'human_approval' as const, approvalRef: 'scope' } } };
     store.db.prepare('UPDATE task SET mandate=?,payload_json=? WHERE id=?')
       .run(JSON.stringify(approved.mandate), JSON.stringify(approved), 'task');
+    if (manualReopen) store.saveRecord({ id: 'manual-cycle', taskId: 'task', eventId: 'feedback-event', kind: 'manual_reopen',
+      previousIteration: 1, nextIteration: 2, previousState: 'closed', expectedVersion: 1,
+      idempotencyKey: 'manual-cycle', actor: { kind: 'human', id: 'owner' }, reason: 'Regression', at });
     for (const stage of ['develop', 'verify', 'review'] as const) store.saveRun({ id: stage,
-      taskId: 'task', iteration: 1, stage, status: 'succeeded', priority: 0, attempt: 0,
+      taskId: 'task', iteration, stage, status: 'succeeded', priority: 0, attempt: 0,
       commitSha: sourceSha, workspaceRef: directory, createdAt: at });
     store.saveRecord({ id: 'development', taskId: 'task', runId: 'develop', kind: 'development',
       baseSha, commitSha: sourceSha, diffRef: 'fixture', postCheckVerified: true, at });
@@ -208,7 +212,7 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
       command: 'npm', args: ['test'], timeoutMs: 1000, startedAt: at, endedAt: at,
       result: 'passed', exitCode: 0, logRef: 'fixture', terminationConfirmed: true, at });
     store.saveRecord({ id: 'review-record', taskId: 'task', runId: 'review', kind: 'review',
-      iteration: 1, subjectSha: sourceSha, verdict: 'pass', findings: [], at });
+      iteration, subjectSha: sourceSha, verdict: 'pass', findings: [], at });
     const repo = { repoKey: 'repo', provider: 'github' as const, hostUrl: 'https://github.com',
       projectRef: 'team/repo', targetBranch: 'main',
       credentialsRef: 'env:TEST_TOKEN', localChecks: [], autoPr: { enabled: true }, sensitivePaths: ['private/'] };
@@ -223,7 +227,11 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
     const host: CodeHost = { repoKey: 'repo', provider: 'github',
       async readTarget() { return currentTarget; },
 
-      async findChangeByBranch() { return existingChange; },
+      async findChangeByBranch(branch) {
+        if (manualReopen && branch === 'agent-platform/task')
+          return { provider: 'github', repoKey: 'repo', id: 'old-merged', sourceSha: 'd'.repeat(40), targetSha: target };
+        return existingChange;
+      },
       async readBranch() { return pushedSha; },
       async approveChange() {
         approvalIntents.push(store.db.prepare("SELECT subject_sha FROM task_record WHERE kind='external_approval' AND status='pending'").get()?.subject_sha);
@@ -263,12 +271,21 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
     targetDiffValid = true;
     const request = await service.prepare('task', version());
     assert.equal(request.kind, 'action_request');
+    const combined = store.getRecord(request.requestId!);
+    assert.equal(combined?.kind, 'approval_request');
+    assert.equal((combined?.kind === 'approval_request' ? combined.request : undefined)?.kind, 'action');
+    assert.equal(store.getTask('task')?.mandate.allowedActions.includes('open_pr'), false);
     assert.equal(request.sourceSha, sourceSha);
     assert.equal(request.targetSha, target);
     assert.equal(store.getTask('task')?.state, 'waiting_human');
     await coordinator.onSignal({ kind: 'human_response', response: { kind: 'approval_decision',
       value: { requestId: request.requestId!, decision: 'approve', actor: { kind: 'human', id: 'owner' },
-        at, idempotencyKey: 'approve' } } });
+        at, idempotencyKey: 'approve', changeTitle: 'Combined delivery approval' } } });
+    assert.equal(store.getTask('task')?.mandate.allowedActions.includes('open_pr'), true);
+    assert.equal(store.getTask('task')?.mandate.allowedActions.includes('merge'), false);
+    assert.equal((await service.prepare('task', version())).kind, 'ready', 'One approval covers scope and submission');
+    assert.equal(store.actionApproval({ taskId: 'task', action: 'open_pr', sourceSha, targetBranch: 'main',
+      targetSha: target, policyVersion: 'v1' })?.changeTitle, 'Combined delivery approval');
     repo.sensitivePaths = ['protected/'];
     const rebound = await service.prepare('task', version());
     assert.equal(rebound.kind, 'action_request', 'Repository policy changes require a fresh bound approval');
@@ -312,6 +329,10 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
     } finally { await api.stop(); }
     assert.equal(pushes, 0);
     assert.equal(existingChange, undefined);
+    if (manualReopen) store.saveRecord({ id: 'legacy-failed-open', taskId: 'task', kind: 'effect', action: 'open_pr',
+      idempotencyKey: 'legacy-failed-open', status: 'failed', subjectSha: sourceSha, at,
+      request: { repoKey: 'repo', sourceBranch: 'agent-platform/task', sourceSha, targetSha: currentTarget,
+        targetBranch: 'main', policyVersion: 'v1' } });
     assert.equal(store.claimDeliveryWork()?.operation, 'open');
     store.close();
     store = new SqliteStore(database);
@@ -335,11 +356,12 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
     service.recoverOpenDispatches();
     const [opened, inFlight] = await Promise.all([service.processNextOpen(), service.processNextOpen()]);
     assert.deepEqual(opened, { kind: 'opened', changeId: '42' });
+    assert.equal(queuedEffect.request?.sourceBranch, manualReopen ? 'agent-platform/task-reopen-manual-cycle' : 'agent-platform/task');
     assert.equal(store.db.prepare("SELECT kind FROM kernel_inbox ORDER BY rowid DESC LIMIT 1").get()?.kind, deliveryFactKind);
     assert.equal(inFlight, undefined);
     assert.deepEqual(await service.submitOpen('task', version()), { kind: 'opened', changeId: '42' });
     assert.equal(pushes, 1);
-    assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_record WHERE kind='effect'").get()?.n, 1);
+    assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_record WHERE kind='effect'").get()?.n, manualReopen ? 2 : 1);
     const approval = store.db.prepare("SELECT id,status FROM task_record WHERE kind='external_approval'").get()!;
     assert.equal(approval.status, 'pending');
     assert.equal(store.getDeliveryDispatch(queuedEffect.id), undefined);
@@ -514,7 +536,7 @@ test('opening a change requests approval for the reviewed SHA and rechecks the t
     failCreate = false;
     pushedSha = undefined;
     assert.equal((await service.submitOpen('task', version())).kind, 'queued');
-    assert.equal(store.latestDeliveryEffect('task', 'open_pr')?.request?.sourceBranch, `agent-platform/task-${unknown.id}`);
+    assert.equal(store.latestDeliveryEffect('task', 'open_pr')?.request?.sourceBranch, `agent-platform/task${manualReopen ? '-reopen-manual-cycle' : ''}-${unknown.id}`);
     assert.equal((await service.processNextOpen())?.kind, 'opened');
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });

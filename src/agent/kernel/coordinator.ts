@@ -16,10 +16,11 @@ import { stopHandlers, type StopInboxStore } from './stop-inbox.js';
 import { createTaskWorkflowInputs, type TaskWorkflowStore } from './task-workflow-inputs.js';
 import { ciObservationHandler, type CiObservationStore } from './ci-observation.js';
 import { reviewPublicationHandlers, type ReviewPublicationStore } from './review-publication.js';
+import { taskFeedbackHandler, type TaskFeedbackStore } from './task-feedback.js';
 import type { NormalizedEvent } from '../../event/message.js';
 
 export type KernelStore = EventLoopStore & TaskWorkflowStore & TaskControlStore &
-  DeliveryInputStore & TaskDecisionStore & StopInboxStore & CiObservationStore & ReviewPublicationStore;
+  DeliveryInputStore & TaskDecisionStore & TaskFeedbackStore & StopInboxStore & CiObservationStore & ReviewPublicationStore;
 
 export function createKernelCoordinator(store: KernelStore, trustedRepoBySource: Readonly<Record<string, string | readonly string[]>>,
   policyVersion: string, ruleRef: string, agentKind: string,
@@ -47,7 +48,7 @@ export function createKernelCoordinator(store: KernelStore, trustedRepoBySource:
     sourceRouting: [sourceEvent, ...workflow.sourceHandlers],
     humanReview: [...workflow.humanHandlers, ...reviewPublicationHandlers(store)],
     taskControl: [...workflow.taskHandlers, localTaskHandler(store), takeoverResultHandler(store),
-      taskDeletionHandler(store), ...stopHandlers(store)],
+      taskDeletionHandler(store), taskFeedbackHandler(store, allowedRepos, policyVersion, agentKind, reviewPolicy), ...stopHandlers(store)],
     workerRecovery: workflow.workerHandlers,
     delivery: [...deliveryHandlers(store, policyVersion, automaticDeliveryConfigured), ciObservationHandler(store)],
   };

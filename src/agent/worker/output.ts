@@ -29,13 +29,33 @@ export function renderWorkerReport(outcome: WorkerOutcome): string {
 
 function jsonCandidate(raw: string): unknown {
   try { return JSON.parse(raw.trim()); } catch { /* Inspect supported wrappers. */ }
-  if (raw.split(/\r?\n/).filter(line => line.startsWith('{')).length > 1)
+  const lines = raw.trim().split(/\r?\n/);
+  const blocks: { body: string; end: number }[] = [];
+  let fence: { marker: string; language: string; start: number } | undefined;
+  let outsideObjects = 0;
+  for (const [index, line] of lines.entries()) {
+    if (fence) {
+      const closing = /^(`{3,})[ \t]*$/.exec(line);
+      if (closing && closing[1]!.length >= fence.marker.length) {
+        if (!fence.language || fence.language === 'json')
+          blocks.push({ body: lines.slice(fence.start + 1, index).join('\n'), end: index });
+        fence = undefined;
+      }
+    } else {
+      const opening = /^(`{3,})([^`]*)$/.exec(line);
+      if (opening) fence = { marker: opening[1]!, language: opening[2]!.trim().toLowerCase(), start: index };
+      else if (line.startsWith('{')) outsideObjects++;
+    }
+  }
+  if (fence) return undefined;
+  const finalObjects = outsideObjects + blocks.reduce((count, block) => count +
+    block.body.split('\n').filter(line => line.startsWith('{')).length, 0);
+  if (finalObjects > 1)
     throw new Error('Worker output has multiple final JSON objects');
-  const candidates = [raw.trim().split(/\r?\n/).at(-1)!];
-  const blocks = [...raw.matchAll(/^```(?:json)?[ \t]*\r?\n([\s\S]*?)^```[ \t]*(?=\r?$)/gm)];
   if (blocks.length > 1) throw new Error('Worker output has multiple JSON result blocks');
+  const candidates = [lines.at(-1)!];
   const last = blocks.at(-1);
-  if (last && !raw.slice(last.index! + last[0].length).trim()) candidates.push(last[1]!);
+  if (last && !lines.slice(last.end + 1).join('\n').trim()) candidates.push(last.body);
   for (const candidate of candidates) {
     try { return JSON.parse(candidate); } catch { /* Try the next supported JSON wrapper. */ }
   }

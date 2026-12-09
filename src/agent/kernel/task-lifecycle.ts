@@ -79,6 +79,20 @@ export function planExplicitReopen(task: Task, approvalId: string, agentKind: st
     run: queueForSignal(next.task, 'investigate', approvalId, agentKind, at) };
 }
 
+export function planManualReopen(task: Task, eventId: string, recordId: string, agentKind: string,
+  { at, actor }: Context, approvalRequired = false) {
+  if (!continuationReopenStates.has(task.state)) throw new Error('Task cannot start a new investigation now');
+  const next: Task = { ...task, state: approvalRequired ? 'waiting_human' : 'queued',
+    iteration: task.iteration + 1, baseRef: undefined, updatedAt: at,
+    mandate: { ...task.mandate, sourceEventId: eventId, allowedActions: ['investigate'], maxAutoRisk: 'low',
+      authority: { kind: 'human_approval', approvalRef: recordId } } };
+  return { task: next,
+    record: { id: randomUUID(), taskId: task.id, kind: 'state_change' as const,
+      from: task.state, to: next.state, actor, at, lifecycleAction: 'manual_feedback_reopened',
+      reason: `人工补充问题，开启第 ${next.iteration} 轮调查` },
+    run: approvalRequired ? undefined : queueForSignal(next, 'investigate', eventId, agentKind, at) };
+}
+
 export function taskStopStateReason(state: TaskState, command: StopAction): string | undefined {
   if (command === 'cancel') return canTransitionTask(state, 'cancelled') ? undefined : 'Task cannot be cancelled now';
   if (command === 'complete') return canTransitionTask(state, 'closed') ? undefined : 'Task cannot be marked complete now';
@@ -267,6 +281,17 @@ export function applyTaskReopen(store: Pick<TaskLifecycleStore, 'transaction' | 
     store.saveReopenedTask(previous, plan.task, recordId);
     store.saveRecord(plan.record);
     store.saveRun(plan.run);
+  });
+}
+
+export function applyManualReopen(store: Pick<TaskLifecycleStore, 'transaction' | 'saveRun'> & {
+  saveManualReopenedTask(previous: Task, next: Task, recordId: string): void;
+  saveRecord(record: import('../task/model.js').TaskRecord): void;
+}, previous: Task, plan: ReturnType<typeof planManualReopen>, recordId: string): void {
+  store.transaction(() => {
+    store.saveManualReopenedTask(previous, plan.task, recordId);
+    store.saveRecord(plan.record);
+    if (plan.run) store.saveRun(plan.run);
   });
 }
 

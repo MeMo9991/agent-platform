@@ -35,7 +35,8 @@ export default function App() {
     : segments[0] === 'tasks' ? <TasksPage repoKeys={config.repoKeys} />
     : segments[0] === 'events' && segments[1] ? <EventPage id={decodeURIComponent(segments[1])} repoKeys={config.repoKeys}
       unverifiedRepoKeys={config.unverifiedRepoKeys ?? []} />
-    : segments[0] === 'new' ? <ManualSubmit projectGroups={config.projectGroups} />
+    : segments[0] === 'new' ? <ManualSubmit key={hash} projectGroups={config.projectGroups}
+      reopenTaskId={segments[1] === 'reopen' && segments[2] ? decodeURIComponent(segments[2]) : undefined} />
     : segments[0] === 'settings' ? <SettingsPage /> : <OverviewPage projectGroups={config.projectGroups} />;
   const navigation = [
     { id: 'overview', href: '#/', label: '待办总览', icon: RiDashboardLine },

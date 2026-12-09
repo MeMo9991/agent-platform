@@ -53,6 +53,7 @@ export interface DeliveryInputStore extends TaskLifecycleStore {
   taskVersion(taskId: string): number | undefined;
   latestReview(taskId: string): Extract<TaskRecord, { kind: 'review' }> | undefined;
   latestReviewedSha(taskId: string): string | undefined;
+  latestTaskFeedback(taskId: string): Extract<TaskRecord, { kind: 'manual_reopen' }> | undefined;
   latestDeliveryEffect(taskId: string, action: 'open_pr' | 'merge', doneOnly?: boolean): Effect | undefined;
   getRecord(id: string): TaskRecord | undefined;
   hasActionApproval(input: { taskId: string; action: 'open_pr' | 'merge'; sourceSha: string;
@@ -102,9 +103,12 @@ export function recordDeliveryFact(submit: InputSubmitter, value: DeliveryFact):
   submit(deliveryFactMessage.create({ value }, 'delivery'));
 }
 
-export function openDeliveryBranch(taskId: string, previous: Effect | undefined): string {
-  if (previous?.status === 'abandoned') return `agent-platform/${taskId}-${previous.id}`;
-  return previous?.request?.sourceBranch ?? `agent-platform/${taskId}`;
+export function openDeliveryBranch(taskId: string, previous: Effect | undefined, feedbackId?: string): string {
+  const base = `agent-platform/${taskId}${feedbackId ? `-reopen-${feedbackId}` : ''}`;
+  if (previous?.status === 'abandoned') return `${base}-${previous.id}`;
+  // A failed legacy intent proves no write began; unknown outcomes must keep their original branch.
+  if (feedbackId && previous?.status === 'failed' && previous.request?.sourceBranch === `agent-platform/${taskId}`) return base;
+  return previous?.request?.sourceBranch ?? base;
 }
 
 export function applyDeliveryInput(store: DeliveryInputStore, value: DeliveryCommand | DeliveryFact,
@@ -180,7 +184,7 @@ export function applyDeliveryInput(store: DeliveryInputStore, value: DeliveryCom
       const previous = store.latestDeliveryEffect(task.id, 'open_pr');
       if (value.expectedEffectId && previous?.id !== value.expectedEffectId)
         throw new Error('PR/MR execution no longer matches the requested intent');
-      const branch = openDeliveryBranch(task.id, previous);
+      const branch = openDeliveryBranch(task.id, previous, store.latestTaskFeedback(task.id)?.id);
       if (value.request.sourceBranch !== branch || !/^agent-platform\/[A-Za-z0-9_-]+$/.test(branch))
         throw new Error('PR/MR source branch does not match the current delivery intent');
       if (previous && (previous.status === 'pending' || previous.status === 'uncertain') &&

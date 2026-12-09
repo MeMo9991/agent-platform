@@ -64,7 +64,7 @@ export interface WorkerStore extends StopExecutionStore, WorkerOutputStore {
   firstDevelopmentBase(taskId: string): string | undefined;
   recoverableRunIds(workerId: string): string[];
   runningRunIds(workerId: string): string[];
-  workerEventLinks(taskId: string): { eventId: string; status: string }[];
+  workerEventLinks(taskId: string): { eventId: string; status: string; includeAttachments?: boolean }[];
   eventLinkStatus(taskId: string, eventId: string): string | undefined;
   pendingRunAnswers(runId: string): Extract<TaskRecord, { kind: 'answer' }>[];
   workerAnswers(taskId: string): Extract<TaskRecord, { kind: 'answer' }>[];
@@ -710,14 +710,15 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
       const pendingAnswers = humanResume ? input.store.pendingRunAnswers(claimed.id) : [];
       pendingAnswerIds = pendingAnswers.map(record => record!.id);
       if (humanResume && pendingAnswers.length === 0) throw new Error('Human resume has no pending answer');
-      const eventFacts = linkedEvents.map(({ eventId, status }) => {
+      const eventFacts = linkedEvents.map(({ eventId, status, includeAttachments }) => {
         const event = input.store.get(eventId);
         const humanRoute = event?.routingData?.humanDecision;
         const repoKey = event?.metaData.repositorySelection === 'default' && humanRoute?.choice === 'new_task' &&
           event.routingData?.taskId === task.id ? humanRoute.repoKey : event?.repoKey;
         if (!event || (repoKey && repoKey !== task.repoKey)) throw new Error('Linked event is missing or belongs to another repository');
         return { eventId, status, sourceId: event.sourceId, title: event.title, body: event.body,
-          attachmentRefs: event.attachments };
+          attachmentRefs: includeAttachments === false ? [] : event.attachments,
+          ...(includeAttachments === false && event.attachments.length ? { omittedHistoricalImages: event.attachments.length } : {}) };
       });
       const attachmentPaths: string[] = [];
       const attachments = new Map<string | number, { sourceId: string; ref: typeof eventFacts[number]['attachmentRefs'][number] }>();

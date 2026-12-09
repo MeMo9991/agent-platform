@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { Diff, Hunk, parseDiff } from 'react-diff-view';
 import 'react-diff-view/style/index.css';
-import { RiCheckLine, RiCloseLine, RiEditLine, RiFileCopyLine, RiPauseLine, RiPlayLine, RiQuestionLine, RiRefreshLine, RiRestartLine, RiUserSmileLine } from '@remixicon/react';
+import { Focusable, Tooltip, TooltipTrigger } from 'react-aria-components';
+import { RiChatNewLine, RiCheckLine, RiCloseLine, RiFileCopyLine, RiPauseLine, RiPlayLine, RiQuestionLine, RiRefreshLine, RiRestartLine, RiStopCircleLine, RiUserSmileLine } from '@remixicon/react';
 import { api } from '../app/api';
 import { Badge, Button, Card } from '../components/ui';
 import { Input } from '@/components/base/input/input';
@@ -175,6 +176,9 @@ function HumanAction({ taskId, version, record, onDone }: { taskId: string; vers
       record.request?.kind === 'functional_review' || record.request?.kind === 'investigation') && record.request.reason &&
       <p className="task-review-summary">{record.request.reason}</p>}
     {record.prompt && <p className="task-review-summary">{record.prompt}</p>}
+    {record.request?.kind === 'action' && record.request.proposedMandate && <p className="task-review-summary">
+      本次审批同时授权 PR/MR 交付范围，并批准按下方源 SHA、目标分支和目标 SHA 提交 PR/MR。
+    </p>}
     {record.reapproval && <p className="task-review-summary">
       目标分支 {record.request?.targetBranch} 已更新，需要重新确认创建 PR/MR。
       {record.reapproval.changeTitle && '已带入上次批准的标题，可直接保留或修改。'}
@@ -207,8 +211,17 @@ function HumanAction({ taskId, version, record, onDone }: { taskId: string; vers
     {error && <p role="alert" className="error">{error.includes('version') ? '任务已更新，请刷新后重新决定' : error}</p>}</div>;
 }
 
+function TaskCommandButton({ label, icon, disabled, onClick, hint }: {
+  label: string; icon: typeof RiPauseLine; disabled: boolean; onClick: () => void; hint?: string;
+}) {
+  return <TooltipTrigger delay={150} closeDelay={0}>
+    <Focusable><Button type="button" variant="secondary" size="small" iconOnly leadingIcon={icon}
+      aria-label={label} aria-disabled={disabled} onClick={() => { if (!disabled) onClick(); }} /></Focusable>
+    <Tooltip placement="top" className="text-preview-tooltip">{hint ?? label}</Tooltip>
+  </TooltipTrigger>;
+}
+
 function Commands({ detail, actorId, onDone }: { detail: Detail; actorId: string; onDone: () => void }) {
-  const [expanded, setExpanded] = useState(false);
   const [error, setError] = useState('');
   const [receipt, setReceipt] = useState('');
   const [busy, setBusy] = useState(false);
@@ -253,27 +266,27 @@ function Commands({ detail, actorId, onDone }: { detail: Detail; actorId: string
     : stop.status === 'rejected' ? `${stopLabel}请求未执行：${stop.reason?.includes('version') ? '任务已更新，请刷新后重新决定' : stop.reason ?? '当前状态不允许执行此请求'}`
     : stop.status === 'uncertain' ? `${stopLabel}结果待核对`
     : `${stopLabel}请求已接收，正在处理`;
-  const commandStatus = (expanded && receipt) || stopStatus;
+  const commandStatus = receipt || stopStatus;
   return <div className="task-command-menu">
-    {expanded && <div className="task-command-actions">{([
+    <div className="task-command-actions" role="group" aria-label="任务操作">{([
       { kind: 'pause', label: '暂停', icon: RiPauseLine },
       { kind: 'resume', label: '恢复', icon: RiPlayLine },
       { kind: 'retry', label: '重试', icon: RiRestartLine },
       { kind: 'cancel', label: '取消', icon: RiCloseLine },
+      { kind: 'reopen', label: '补充问题', icon: RiChatNewLine },
       { kind: 'complete', label: '标记完成', icon: RiCheckLine },
     ] as const).map(({ kind, label, icon }) =>
-      <Button key={kind} variant="secondary" size="xs" leadingIcon={icon}
-        title={kind === 'pause' && !canInterrupt ? '当前状态或待处理请求不允许中断任务' : undefined}
-        disabled={busy || stopPending || !!detail.task.owner || (kind === 'pause' && !canInterrupt)}
-        onClick={() => void command(kind)}>{label}</Button>)}
+      <TaskCommandButton key={kind} label={label} icon={icon}
+        hint={kind === 'pause' && !canInterrupt ? `${label}：当前状态或待处理请求不允许中断任务` : undefined}
+        disabled={busy || stopPending || !!detail.task.owner || (kind === 'pause' && !canInterrupt) ||
+          (kind === 'reopen' && !['merged', 'released', 'closed'].includes(detail.task.state))}
+        onClick={() => { if (kind === 'reopen') location.hash = `#/new/reopen/${encodeURIComponent(detail.task.id)}`;
+          else void command(kind); }} />)}
       {detail.runs.some(run => run.status === 'paused' && run.processTerminationUnconfirmed) &&
-        <Button variant="secondary" size="xs" disabled={busy || stopPending || !!detail.task.owner}
-          onClick={() => void command('confirm_termination')}>确认进程终止</Button>}
-      </div>}
-    <Button variant="secondary" size="xs" iconOnly leadingIcon={expanded ? RiCloseLine : RiEditLine}
-      aria-label={expanded ? '收起任务操作' : '展开任务操作'} title={expanded ? '收起任务操作' : '展开任务操作'} aria-expanded={expanded}
-      onClick={() => { setExpanded(value => !value); setError(''); setReceipt(''); }} />
-    {expanded && detail.task.state === 'paused' && detail.task.owner === actorId && <form onSubmit={finishTakeover} className="stack task-takeover-inline">
+        <TaskCommandButton label="确认进程终止" icon={RiStopCircleLine} disabled={busy || stopPending || !!detail.task.owner}
+          onClick={() => void command('confirm_termination')} />}
+      </div>
+    {detail.task.state === 'paused' && detail.task.owner === actorId && <form onSubmit={finishTakeover} className="stack task-takeover-inline">
       <h3>提交接管结果</h3><label>处理摘要<textarea value={takeoverSummary}
         onChange={event => { setTakeoverSummary(event.target.value); setTakeoverKey(crypto.randomUUID()); }} required maxLength={2000} /></label>
       <label>后续处理<select value={takeoverDisposition} onChange={event => {
@@ -286,8 +299,8 @@ function Commands({ detail, actorId, onDone }: { detail: Detail; actorId: string
           setCommitSha(event.target.value.trim()); setTakeoverKey(crypto.randomUUID()); }}
           required pattern="[a-f0-9]{40}" placeholder="40 位 Git 提交 SHA" /></label>}</>}
       <Button type="submit" disabled={busy}>记录结果</Button></form>}
-    {expanded && detail.task.owner && detail.task.owner !== actorId && <p className="muted">由 {detail.task.owner} 接管中</p>}
-    {expanded && error && <p role="alert" className="error">{error.includes('version') ? '任务已更新，请刷新后重新决定' : error}</p>}
+    {detail.task.owner && detail.task.owner !== actorId && <p className="muted">由 {detail.task.owner} 接管中</p>}
+    {error && <p role="alert" className="error">{error.includes('version') ? '任务已更新，请刷新后重新决定' : error}</p>}
     {commandStatus && <p role="status">{commandStatus}</p>}
   </div>;
 }
@@ -410,14 +423,16 @@ export function TaskDetailPage({ id, actorId, writableRepoKeys, manualCloneRoot 
     : mergeWork?.result === 'manual_ready' ? `请在平台人工合并变更请求 ${mergeWork.changeId ?? ''}，并确认目标 SHA ${mergeWork.targetSha ?? ''}`
     : mergeWork?.result === 'pending' ? '平台尚未确认合并' : '';
   return <div className="stack detail-page"><div className="task-back-actions"><a className="back-link" href={initialTab === 'actions' ? '#/' : '#/tasks'}>
-      {initialTab === 'actions' ? '← 返回待办总览' : '← 返回任务列表'}</a>
-    {detail && <Commands detail={detail} actorId={actorId} onDone={() => setRevision(value => value + 1)} />}</div>
+      {initialTab === 'actions' ? '← 返回待办总览' : '← 返回任务列表'}</a></div>
     {error && <p role="alert" className="error">{error}</p>}
     {(hostResult || ciRefreshStatus) && <div role="status">{hostResult || ciRefreshStatus}</div>}
     {!detail && !error && <p>正在加载…</p>}
     {detail && <><header className="detail-heading"><span className="eyebrow">任务 / {detail.task.id}</span>
-      <h1 ref={heading} tabIndex={-1} title={detail.task.title}>{detail.task.title}</h1><div className="detail-meta"><Badge>{detail.task.state}</Badge>
-      <span>{detail.task.repoKey}</span><span>第 {detail.task.iteration} 轮</span><span>版本 {detail.task.version}</span></div></header>
+      <h1 ref={heading} tabIndex={-1} title={detail.task.title}>{detail.task.title}</h1>
+      <div className="detail-meta-row"><div className="detail-meta"><Badge>{detail.task.state}</Badge>
+        <span>{detail.task.repoKey}</span><span>第 {detail.task.iteration} 轮</span><span>版本 {detail.task.version}</span></div>
+        <Commands detail={detail} actorId={actorId} onDone={() => setRevision(value => value + 1)} />
+      </div></header>
       <Tabs key={`${id}:${initialTab}`} defaultSelectedKey={initialTab}>
         <div className="task-tabs-scroll"><TabList aria-label="任务详情分组">
           <Tab id="overview">概览</Tab>
