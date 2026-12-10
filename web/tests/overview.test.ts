@@ -1,11 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { OverviewSummary, OverviewInbox, TaskResolutionHeatmap } from '../src/pages/overview';
+import { OverviewPage, OverviewSummary, OverviewInbox, TaskResolutionHeatmap, overviewMonthRange } from '../src/pages/overview';
 import { createElement, Fragment, type ComponentProps } from 'react';
 import type { Task } from '../src/shared/types';
 import { StatCards } from '../src/components/application/dashboard/stat-cards';
-import { RiCoinsLine } from '@remixicon/react';
 
 type Inbox = ComponentProps<typeof OverviewInbox>['inbox'];
 const empty: Inbox = { events: [], requests: [], tasks: [] };
@@ -29,20 +28,24 @@ test('monthly resolution heatmap shows the total and never invents missing data'
   const html = renderToStaticMarkup(createElement(TaskResolutionHeatmap, { month: new Date(2026, 11, 9),
     values: [{ day: 1, count: 2 }, { day: 4, count: 3 }] }));
   assert.match(html, /本月任务解决/);
-  assert.match(html, /5 项/);
+  assert.match(html, /5<\/strong> 项/);
   assert.match(html, /2026年12月任务解决热力图/);
   assert.match(html, /w-heatmap/);
+  for (let week = 1; week <= 5; week++) assert.match(html, new RegExp(`第${week}周`));
+  assert.doesNotMatch(html, /第6周/);
   const missing = renderToStaticMarkup(createElement(TaskResolutionHeatmap, { month: new Date(2026, 11, 9) }));
   assert.match(missing, /正在读取本月解决记录/);
-  assert.doesNotMatch(missing, /0 项/);
+  assert.doesNotMatch(missing, /0<\/strong> 项/);
   const emptyMonth = renderToStaticMarkup(createElement(TaskResolutionHeatmap, { month: new Date(2028, 1, 9), values: [] }));
-  assert.match(emptyMonth, /0 项/);
+  assert.match(emptyMonth, /0<\/strong> 项/);
   assert.match(emptyMonth, /2028年2月任务解决热力图/);
+  const sixWeeks = renderToStaticMarkup(createElement(TaskResolutionHeatmap, { month: new Date(2026, 7, 1), values: [] }));
+  assert.match(sixWeeks, /第6周/);
 });
 
 test('daily bars use a zero baseline and keep the month total at rest', () => {
-  const html = renderToStaticMarkup(createElement(StatCards, { variant: 'sparkline', chart: 'bars', stats: [
-    { icon: RiCoinsLine, label: 'qoder', value: '30', delta: 'credits', deltaColor: 'neutral', series: [0, 10, 20] },
+  const html = renderToStaticMarkup(createElement(StatCards, { stats: [
+    { label: 'qoder', value: '30', delta: 'credits', deltaColor: 'neutral', series: [0, 10, 20] },
   ] }));
   for (const height of [0, 50, 100]) assert.match(html, new RegExp(`height:${height}%`));
   assert.match(html, />30<\/p>/);
@@ -78,7 +81,6 @@ test('worker cards follow registration order and cap the dynamic grid at four', 
 
 test('overview shows a board title above four task lanes', () => {
   const html = render(empty);
-  assert.match(html, /🐝 持续发现任务中\.\.\./);
   assert.doesNotMatch(html, /overview-completed-heading|查看全部/);
   for (const label of ['待处理', '运行中', '已阻塞', '已完成']) assert.match(html, new RegExp(`暂无${label}`));
   assert.match(html, /<h2 id="task-board-title">任务看板<\/h2><div class="overview-task-panel"><div class="inbox-board"/);
@@ -115,5 +117,72 @@ test('summary and four-lane board stay together for every actionable inbox categ
     assert.equal((html.match(/class="inbox-lane"/g) ?? []).length, 4);
     assert.doesNotMatch(html, /overview-completed-heading|查看全部/);
   }
-  assert.match(render(empty), /🐝 持续发现任务中\.\.\./);
+});
+
+
+test('pending summary counts the same actionable items as the pending lane', () => {
+  const at = task.updatedAt;
+  const html = render({ ...empty,
+    events: [{ id: 'event', title: '事件', body: '', status: 'needs_human', sourceId: 'source', receivedAt: at, attachments: [] }],
+    requests: [{ id: 'question', taskId: task.id, kind: 'question', at, taskUpdatedAt: at }],
+    notices: [{ id: 'notice', title: '提醒', detail: '连接提醒', checkedAt: at }],
+    tasks: [{ ...task, state: 'blocked' }], completed: [task],
+  });
+  assert.match(html, /待解决 <strong>3<\/strong> 项/);
+  assert.match(html, /待处理<\/h2><span>3<\/span>/);
+  assert.doesNotMatch(html, /overview-heatmap-legend|新的任务会显示/);
+});
+
+test('all four lanes retain accessible scroll regions even when empty', () => {
+  const html = render(empty);
+  assert.equal((html.match(/class="inbox-scroll" role="region"/g) ?? []).length, 4);
+  assert.equal((html.match(/tabindex="0"/g) ?? []).length, 4);
+  assert.match(html, /待解决 <strong>0<\/strong> 项/);
+  for (const hint of ['新任务将在这里显示', '任务启动后显示在这里', '需要介入的任务将在这里显示', '已完成的任务将在这里显示']) assert.ok(html.includes(hint));
+  assert.match(html, /暂无运行中的任务/);
+  assert.equal((html.match(/class="inbox-lane-empty"><svg/g) ?? []).length, 4);
+});
+
+
+test('overview header exposes month selection and the live update indicator without a submit action', () => {
+  const html = renderToStaticMarkup(createElement(OverviewPage));
+  assert.doesNotMatch(html, /查看任务进展与本月运行情况/);
+  assert.match(html, /查看月份/);
+  const now = new Date();
+  const next = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+  assert.ok(html.includes(`${now.getFullYear()} 年 ${now.getMonth() + 1} 月`));
+  assert.ok(!html.includes(`${next.getFullYear()} 年 ${next.getMonth() + 1} 月`));
+  assert.doesNotMatch(html, /href="#\/new"|提交任务/);
+  assert.match(html, /class="live-indicator">每 60 秒更新/);
+  assert.equal((html.match(/持续发现任务中/g) ?? []).length, 1);
+  assert.match(html, /class="overview-discovery"><span class="system-dot" aria-hidden="true"><\/span>持续发现任务中/);
+});
+
+test('selected month range uses local calendar boundaries across leap years and year rollover', () => {
+  for (const [year, month, days] of [[2026, 11, 31], [2028, 1, 29], [2027, 1, 28]]) {
+    const range = overviewMonthRange(new Date(year!, month!, 15));
+    const start = new Date(range.get('from')!);
+    const end = new Date(range.get('to')!);
+    assert.equal(start.getFullYear(), year);
+    assert.equal(start.getMonth(), month);
+    assert.equal(start.getDate(), 1);
+    assert.equal(start.getHours(), 0);
+    assert.equal(end.getTime(), new Date(year!, month! + 1, 1).getTime());
+    assert.equal(new Date(end.getTime() - 1).getDate(), days);
+  }
+});
+
+
+test('today resolutions stays independent of the selected monthly total and preserves missing data', () => {
+  for (const month of [new Date(2026, 11, 10), new Date(2026, 10, 1)]) {
+    const html = renderToStaticMarkup(createElement(OverviewSummary, { month, inbox: {
+      ...empty, taskResolutions: [{ day: 1, count: 6 }], todayResolved: 2,
+    } }));
+    assert.match(html, /6<\/strong> 项/);
+    assert.match(html, /今天已解决<\/h3><p class="overview-resolution-total"><strong>2<\/strong> 项/);
+  }
+  const zero = renderToStaticMarkup(createElement(OverviewSummary, { month: new Date(), inbox: { ...empty, todayResolved: 0 } }));
+  assert.match(zero, /今天已解决<\/h3><p class="overview-resolution-total"><strong>0<\/strong> 项/);
+  const missing = renderToStaticMarkup(createElement(OverviewSummary, { month: new Date(), inbox: empty }));
+  assert.match(missing, /今天已解决<\/h3><p class="overview-resolution-total">—/);
 });

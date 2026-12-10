@@ -1,5 +1,5 @@
 import { useEffect, useId, useState, type ReactNode } from 'react';
-import { RiAlertLine, RiCheckboxCircleLine, RiFlashlightLine, RiInbox2Line, RiCoinsLine } from '@remixicon/react';
+import { RiAlertLine, RiCheckboxCircleLine, RiFlashlightLine, RiInbox2Line, RiPlayCircleLine, RiCalendarLine } from '@remixicon/react';
 import { Focusable, Link, Tooltip, TooltipTrigger } from 'react-aria-components';
 import { Chip, type ChipColor } from '@/components/base/badges/chip';
 import HeatMapExport from '@uiw/react-heat-map';
@@ -7,6 +7,7 @@ import { StatCards, type Stat } from '@/components/application/dashboard/stat-ca
 import { Badge } from '@/components/ui';
 import { ScrollFade, useScrollFade } from '@/components/foundations/scroll-fade/scroll-fade';
 import { api } from '../app/api';
+import { Select, SelectItem } from '@/components/base/select/select';
 import type { Event, RecordItem, Task } from '../shared/types';
 
 // The package's CommonJS default export is nested when loaded directly by Node.
@@ -18,7 +19,7 @@ type InboxRun = { id: string; taskId: string; stage: string; title: string; repo
 type WorkerUsage = { kind: string; credits: number | null; totalRuns: number; reportedRuns: number; daily?: { day: number; credits: number | null }[] };
 type Inbox = { events: Event[]; requests: (RecordItem & { taskTitle?: string; repoKey?: string; taskUpdatedAt: string })[]; tasks: Task[];
   notices?: InboxNotice[]; running?: InboxRun[]; completed?: Task[]; taskCredits?: Record<string, number | null>;
-  taskModels?: Record<string, string | null>; workerUsage?: WorkerUsage[]; taskResolutions?: { day: number; count: number }[] };
+  todayResolved?: number; taskModels?: Record<string, string | null>; workerUsage?: WorkerUsage[]; taskResolutions?: { day: number; count: number }[] };
 const approvalTitles: Record<string, string> = {
   edit_policy: '开发前策略审批', investigation: '开始调查审批', continue: '继续验证审批', functional_review: '功能验证异常审批', manual_delivery: '人工交付审批',
 };
@@ -31,20 +32,28 @@ function requestTitle(request: RecordItem) {
   return approvalTitles[proposal?.kind ?? ''] ?? '范围变更审批';
 }
 
-function BoardColumn({ title, count, tone, icon: Icon, children }: {
-  title: string; count: number; tone: string; icon: typeof RiAlertLine; children: ReactNode;
+function pendingCount(inbox: Inbox) {
+  return inbox.events.length + inbox.requests.length + (inbox.notices?.length ?? 0);
+}
+
+function BoardColumn({ title, count, tone, icon: Icon, emptyHint, children }: {
+  title: string; count: number; tone: string; icon: typeof RiAlertLine; emptyHint: string; children: ReactNode;
 }) {
   const heading = useId();
+  const EmptyIcon = tone === 'running' ? RiPlayCircleLine : Icon;
   const { progress, onScroll, reset } = useScrollFade();
   useEffect(() => { if (!count) reset(); }, [count, reset]);
   return <section className="inbox-lane" data-tone={tone} aria-labelledby={heading}>
     <header className="inbox-lane-heading"><Icon aria-hidden /><h2 id={heading}>{title}</h2><span>{count}</span></header>
-    {count ? <div className="inbox-scroll-wrap">
+    <div className="inbox-scroll-wrap">
       <div className="inbox-scroll" role="region" aria-labelledby={heading} tabIndex={0} onScroll={onScroll}>
-        <ul role="list" className="inbox-cards">{children}</ul>
+        {count ? <ul role="list" className="inbox-cards">{children}</ul>
+          : <div className="inbox-lane-empty"><EmptyIcon aria-hidden />
+            <span>暂无{title}{tone === 'running' ? '的' : ''}任务</span><p>{emptyHint}</p>
+          </div>}
       </div>
-      <ScrollFade progress={progress} surfaceClassName="from-background-secondary-default" />
-    </div> : <p className="inbox-lane-empty"><span>暂无{title}</span></p>}
+      <ScrollFade progress={progress} surfaceClassName="from-background-primary-default" />
+    </div>
   </section>;
 }
 
@@ -89,43 +98,73 @@ function BoardCard({ title, meta, repoKey, projectKey, model, credits, showUsage
   </li>;
 }
 
+export function overviewMonthRange(month: Date) {
+  return new URLSearchParams({
+    from: new Date(month.getFullYear(), month.getMonth(), 1).toISOString(),
+    to: new Date(month.getFullYear(), month.getMonth() + 1, 1).toISOString(),
+  });
+}
+
 export function OverviewPage({ projectGroups = [] }: { projectGroups?: { projectKey: string; repoKeys: string[] }[] }) {
   const projectByRepo = Object.fromEntries(projectGroups.flatMap(group => group.repoKeys.map(repoKey => [repoKey, group.projectKey])));
   const [overview, setOverview] = useState<Overview>();
   const [inbox, setInbox] = useState<Inbox>();
   const [error, setError] = useState('');
   const [month, setMonth] = useState(() => new Date());
+  const monthKey = `${month.getFullYear()}-${month.getMonth() + 1}`;
+  const monthLabel = `${month.getFullYear()} 年 ${month.getMonth() + 1} 月`;
+  const months = Array.from({ length: 25 }, (_, offset) => {
+    const date = new Date(month.getFullYear(), month.getMonth() + offset - 12, 1);
+    return { id: `${date.getFullYear()}-${date.getMonth() + 1}`, label: `${date.getFullYear()} 年 ${date.getMonth() + 1} 月`, date };
+  }).filter(item => item.date.getTime() <= Date.now());
   useEffect(() => { let live = true;
     const refresh = () => {
-      const now = new Date();
-      const period = new URLSearchParams({
-        from: new Date(now.getFullYear(), now.getMonth(), 1).toISOString(),
-        to: new Date(now.getFullYear(), now.getMonth() + 1, 1).toISOString(),
+      const today = new Date();
+      const sameMonth = month.getFullYear() === today.getFullYear() && month.getMonth() === today.getMonth();
+      const todayRange = new URLSearchParams({
+        from: new Date(today.getFullYear(), today.getMonth(), today.getDate()).toISOString(),
+        to: new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1).toISOString(),
       });
-      return Promise.all([api<Overview>('/api/overview'), api<Inbox>(`/api/inbox?${period}`)])
-        .then(([o, i]) => { if (live) { setOverview(o); setInbox(i); setMonth(now); setError(''); } })
+      return Promise.all([api<Overview>('/api/overview'), api<Inbox>(`/api/inbox?${overviewMonthRange(month)}`),
+        sameMonth ? Promise.resolve(undefined) : api<Inbox>(`/api/inbox?${todayRange}`)])
+        .then(([o, i, daily]) => { if (live) {
+          const todayResolved = (daily ?? i).taskResolutions?.filter(item => item.day === today.getDate()).reduce((sum, item) => sum + item.count, 0);
+          setOverview(o); setInbox({ ...i, todayResolved }); setError('');
+        } })
         .catch(cause => { if (live) setError(String(cause)); });
     };
     void refresh(); const timer = setInterval(refresh, 60_000);
     return () => { live = false; clearInterval(timer); };
-  }, []);
-  return <div className="stack overview"><header className="page-heading"><div>
+  }, [month]);
+  return <div className="stack overview"><header className="page-heading overview-heading"><div>
     <h1>待办总览</h1>
-    {overview && <div className="system-strip">
-      <span>来源 {overview.enabledSources} 个已启用</span>
-      <span>待路由事件 {overview.pendingEvents} 条</span>
-      <span>Worker 使用 {overview.runningWorkers} / {overview.workerCapacity ?? '—'}</span>
-    </div>}</div><span className="live-indicator"><span /> 每 60 秒更新 · {month.getFullYear()} 年 {month.getMonth() + 1} 月</span></header>
+    </div><div className="overview-heading-actions">
+      <Select size="sm" aria-label="查看月份" selectedKey={monthKey} className="overview-month-select" popoverClassName="w-40"
+        renderValue={<><RiCalendarLine aria-hidden /><span>{monthLabel}</span></>}
+        onSelectionChange={key => {
+          const selected = months.find(item => item.id === key);
+          if (selected && selected.id !== monthKey) { setMonth(selected.date); setInbox(undefined); setError(''); }
+        }}>
+        {months.map(item => <SelectItem key={item.id} id={item.id} textValue={item.label}>{item.label}</SelectItem>)}
+      </Select>
+    </div></header>
+    <div className="overview-status" role="group" aria-label="系统运行状态">
+      <span className="overview-discovery"><span className="system-dot" aria-hidden />持续发现任务中</span>
+      {overview && <div className="system-strip">
+        <span>来源 {overview.enabledSources} 个已启用</span>
+        <span>待路由事件 {overview.pendingEvents} 条</span>
+        <span>Worker {overview.runningWorkers} / {overview.workerCapacity ?? '—'}</span>
+      </div>}
+      <span className="live-indicator">每 60 秒更新</span>
+    </div>
     {error && <p role="alert" className="error">{error}</p>}
-    {!overview && !error && <p>正在加载工作台…</p>}
+    {!inbox && !error && <p role="status">正在加载所选月份…</p>}
     {inbox && !error && <OverviewSummary inbox={inbox} month={month} />}
     {inbox && !error && <OverviewInbox inbox={inbox} projectByRepo={projectByRepo} />}
   </div>;
 }
 
 export function OverviewSummary({ inbox, month }: { inbox: Inbox; month: Date }) {
-  const idle = !inbox.events.length && !inbox.requests.length && !(inbox.notices?.length ?? 0)
-    && !(inbox.running?.length ?? 0) && !inbox.tasks.length;
   const days = new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate();
   const labels = Array.from({ length: days }, (_, day) => `${month.getMonth() + 1}月${day + 1}日`);
   const format = (value: number) => value.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
@@ -137,26 +176,22 @@ export function OverviewSummary({ inbox, month }: { inbox: Inbox; month: Date })
     const status = !worker.totalRuns ? '本月暂无运行记录'
       : worker.credits == null ? '本月尚未上报 credits'
       : `${worker.reportedRuns}/${worker.totalRuns} 次运行已上报`;
-    return { label: `本月用量 · ${worker.kind}`, icon: RiCoinsLine,
+    return { label: `本月用量 · ${worker.kind}`,
       value: worker.credits == null ? '尚未上报' : format(worker.credits), delta: 'credits', deltaColor: 'neutral',
       series: hasDaily ? series : [], seriesLabels: labels, format: formatDay, caption: '每日用量暂不可用',
       hint: `${worker.kind}，${status}。${hasDaily ? labels.map((label, day) => `${label}：${formatDay(series[day])} credits`).join('；') : '每日用量暂不可用'}` };
   });
   return <div className="overview-summary" data-worker-count={workers.length}>
-    <div className="overview-summary-description"><RiCheckboxCircleLine aria-hidden />
-      <div><h2>🐝 持续发现任务中...</h2>
-        <p>{idle ? '新的任务会显示在下方看板。' : '查看待处理事项、运行进展与阻塞原因。'}</p></div>
-    </div>
     <div className="overview-summary-cards">
-    <TaskResolutionHeatmap month={month} values={inbox.taskResolutions} />
+    <TaskResolutionHeatmap month={month} values={inbox.taskResolutions} pending={pendingCount(inbox)} todayResolved={inbox.todayResolved} />
     {!!workers.length && <div className="overview-usage" aria-label="本月 Worker 每日用量" role="group">
-      <StatCards stats={workers} variant="sparkline" chart="bars" columns={workers.length === 1 ? 1 : 2} className="overview-worker-cards" />
+      <StatCards stats={workers} columns={workers.length === 1 ? 1 : 2} className="overview-worker-cards" />
     </div>}
     </div>
   </div>;
 }
 
-export function TaskResolutionHeatmap({ month, values }: { month: Date; values?: { day: number; count: number }[] }) {
+export function TaskResolutionHeatmap({ month, values, pending, todayResolved }: { month: Date; values?: { day: number; count: number }[]; pending?: number; todayResolved?: number }) {
   const first = new Date(month.getFullYear(), month.getMonth(), 1);
   const days = new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate();
   const last = new Date(month.getFullYear(), month.getMonth(), days);
@@ -166,8 +201,17 @@ export function TaskResolutionHeatmap({ month, values }: { month: Date; values?:
   const palette = { 0: 'var(--color-background-tertiary-default)', 2: 'var(--color-accent-200)',
     4: 'var(--color-accent-400)', 8: 'var(--color-accent-600)', 9: 'var(--color-accent-800)' };
   return <section className="overview-resolutions" aria-labelledby="resolution-title">
-    <header><h2 id="resolution-title">本月任务解决</h2><span>{values ? `${total} 项` : '加载中'}</span></header>
+    <div className="overview-resolution-copy overview-resolution-today"><h3>今天已解决</h3>
+      <p className="overview-resolution-total">{todayResolved === undefined ? '—' : <><strong>{todayResolved}</strong> 项</>}</p>
+      {pending !== undefined && <p className="overview-resolution-pending">待解决 <strong>{pending}</strong> 项</p>}
+    </div>
+    <div className="overview-resolution-copy overview-resolution-month"><h2 id="resolution-title">本月任务解决</h2>
+      <p className="overview-resolution-total">{values ? <><strong>{total}</strong> 项</> : '加载中'}</p>
+    </div>
     {values ? <div className="overview-heatmap-body">
+      <div className="overview-heatmap-weeks" aria-hidden style={{ gridTemplateColumns: `repeat(${weeks}, minmax(0, 1fr))` }}>
+        {Array.from({ length: weeks }, (_, week) => <span key={week}>第{week + 1}周</span>)}
+      </div>
       <div className="overview-heatmap-weekdays" aria-hidden>{['日', '一', '二', '三', '四', '五', '六'].map(label => <span key={label}>{label}</span>)}</div>
       <HeatMap startDate={first} endDate={last} value={values.filter(item => item.count > 0).map(item => ({ date: date(item.day), count: item.count }))}
       width="100%" height={124} rectSize={16} space={1} monthLabels={false} legendCellSize={0}
@@ -176,24 +220,21 @@ export function TaskResolutionHeatmap({ month, values }: { month: Date; values?:
       rectRender={(props, item) => {
         const inMonth = item.date.startsWith(`${month.getFullYear()}/${month.getMonth() + 1}/`);
         const label = `${item.date}：解决 ${item.count ?? 0} 个任务`;
-        // 首列距 body 左缘 30px（与星期列留空隙），末列距右缘 12px；-5 抵消组件内置 translate(5)
-        const ratio = item.column / (weeks - 1);
-        return <rect {...props} x={`calc(${ratio * 100}% + ${25 - ratio * 58}px)`}
+        // 左侧留 30px 给星期，右侧留 12px；每列间隔 6px，抵消组件内置 translate(5)。
+        return <rect {...props} x={`calc(${item.column * 100 / weeks}% + ${25 - item.column * 36 / weeks}px)`}
+          width={`calc(${100 / weeks}% - ${(42 + (weeks - 1) * 6) / weeks}px)`}
           visibility={inMonth ? undefined : 'hidden'} tabIndex={inMonth ? 0 : undefined}
           role="img" aria-label={label}><title>{label}</title></rect>;
       }} /></div> : <p className="muted">正在读取本月解决记录…</p>}
-    <div className="overview-heatmap-legend" aria-label="颜色越深，解决任务越多"><span>少</span>
-      {Object.entries(palette).map(([level, color]) => <i key={level} style={{ background: color }} aria-hidden />)}<span>多</span>
-    </div>
   </section>;
 }
 
 export function OverviewInbox({ inbox, projectByRepo = {} }: { inbox: Inbox; projectByRepo?: Record<string, string> }) {
-  const pending = inbox.events.length + inbox.requests.length + (inbox.notices?.length ?? 0);
+  const pending = pendingCount(inbox);
   return <section className="overview-tasks" aria-labelledby="task-board-title"><h2 id="task-board-title">任务看板</h2>
     <div className="overview-task-panel"><div className="inbox-board">
       <BoardColumn title="待处理" count={pending}
-        tone="events" icon={RiInbox2Line}>
+        tone="events" icon={RiInbox2Line} emptyHint="新任务将在这里显示">
         {inbox.notices?.map(item => <BoardCard key={item.id} title={item.title} meta={item.detail} updatedAt={item.checkedAt} label="未连接" />)}
         {inbox.events.map(event => <BoardCard key={event.id} title={event.title} meta={event.sourceId} repoKey={event.repoKey}
           projectKey={projectByRepo[event.repoKey ?? '']} updatedAt={event.receivedAt} label="待路由"
@@ -204,18 +245,18 @@ export function OverviewInbox({ inbox, projectByRepo = {} }: { inbox: Inbox; pro
           label={request.kind === 'question' ? '待回答' : '待审批'}
           href={taskActionsUrl(request.taskId)} />)}
       </BoardColumn>
-      <BoardColumn title="运行中" count={inbox.running?.length ?? 0} tone="running" icon={RiFlashlightLine}>
+      <BoardColumn title="运行中" count={inbox.running?.length ?? 0} tone="running" icon={RiFlashlightLine} emptyHint="任务启动后显示在这里">
         {inbox.running?.map(run => <BoardCard key={run.id} title={run.title} meta={run.stage} repoKey={run.repoKey}
           projectKey={projectByRepo[run.repoKey]} credits={inbox.taskCredits?.[run.taskId]}
           showUsage model={inbox.taskModels?.[run.taskId]} updatedAt={run.taskUpdatedAt}
           label="running" labelColor="lime" href={`#/tasks/${encodeURIComponent(run.taskId)}`} />)}
       </BoardColumn>
-      <BoardColumn title="已阻塞" count={inbox.tasks.length} tone="blocked" icon={RiAlertLine}>
+      <BoardColumn title="已阻塞" count={inbox.tasks.length} tone="blocked" icon={RiAlertLine} emptyHint="需要介入的任务将在这里显示">
         {inbox.tasks.map(task => <BoardCard key={task.id} title={task.title} repoKey={task.repoKey}
           projectKey={projectByRepo[task.repoKey]} updatedAt={task.updatedAt}
           label={task.state} labelColor="rose" href={taskActionsUrl(task.id)} />)}
       </BoardColumn>
-      <BoardColumn title="已完成" count={inbox.completed?.length ?? 0} tone="completed" icon={RiCheckboxCircleLine}>
+      <BoardColumn title="已完成" count={inbox.completed?.length ?? 0} tone="completed" icon={RiCheckboxCircleLine} emptyHint="已完成的任务将在这里显示">
         {inbox.completed?.map(task => <BoardCard key={task.id} title={task.title} repoKey={task.repoKey}
           projectKey={projectByRepo[task.repoKey]} credits={inbox.taskCredits?.[task.id]}
           showUsage model={inbox.taskModels?.[task.id]} updatedAt={task.updatedAt}

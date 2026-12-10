@@ -1,15 +1,16 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { RiAddLine, RiDashboardLine, RiFileList2Line, RiSettings3Line, RiSideBarLine } from '@remixicon/react';
 import { Button } from '@/components/ui';
 import { api } from './app/api';
-import { ManualSubmit } from './features/manual-submit';
-import { EventPage } from './pages/event';
 import { OverviewPage } from './pages/overview';
-import { TaskDetailPage } from './pages/task-detail';
-import { TasksPage } from './pages/tasks';
-import { SettingsPage } from './pages/settings';
 import { cx } from '@/utils/cx';
 import beeIcon from './assets/bee-icon.png';
+
+const ManualSubmit = lazy(() => import('./features/manual-submit').then(module => ({ default: module.ManualSubmit })));
+const EventPage = lazy(() => import('./pages/event').then(module => ({ default: module.EventPage })));
+const TaskDetailPage = lazy(() => import('./pages/task-detail').then(module => ({ default: module.TaskDetailPage })));
+const TasksPage = lazy(() => import('./pages/tasks').then(module => ({ default: module.TasksPage })));
+const SettingsPage = lazy(() => import('./pages/settings').then(module => ({ default: module.SettingsPage })));
 
 type Config = { actorId: string; repoKeys: string[]; unverifiedRepoKeys?: string[]; writableRepoKeys?: string[]; manualCloneRoot?: string; projectGroups: {
   projectKey: string; repoKeys: string[]; defaultRepoKey?: string }[] };
@@ -57,5 +58,5 @@ export default function App() {
     <nav className="workspace-breadcrumb" aria-label="面包屑"><a href="#/">工作台</a><span aria-hidden>›</span>
       <span>{navigation.find(item => item.id === section)?.label ?? '待办总览'}</span>
       {segments[1] && ['tasks', 'events'].includes(segments[0]) && <><span aria-hidden>›</span><span>{segments[0] === 'tasks' ? '任务详情' : '事件详情'}</span></>}
-    </nav></div>{page}</main></div></div>;
+    </nav></div><Suspense fallback={<p role="status">正在加载页面…</p>}>{page}</Suspense></main></div></div>;
 }
