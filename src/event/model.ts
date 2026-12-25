@@ -26,6 +26,7 @@ export const normalizedSourceEvent = z.object({
   }
 });
 export type NormalizedSourceEvent = z.infer<typeof normalizedSourceEvent>;
+export const selectedSkills = z.array(z.string().regex(/^[\w.-]+(?::[\w.-]+)?$/).max(200)).max(10);
 export type SourceFact = NormalizedSourceEvent & { id: string };
 export type MetadataFields = Readonly<Record<string, readonly string[]>>;
 export function validateMetadataFields(event: NormalizedSourceEvent, allowed: MetadataFields): void {

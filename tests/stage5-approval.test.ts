@@ -11,7 +11,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-function saveApprovedTask(store: SqliteStore, state: 'ready_to_merge' | 'waiting_human' | 'reviewing' | 'blocked', at: string) {
+function saveApprovedTask(store: SqliteStore, state: 'submitting_pr' | 'waiting_human' | 'reviewing' | 'blocked', at: string) {
   store.saveTask({ id: 'task', repoKey: 'repo', title: 'Task', scope: 'Task', state,
     iteration: 1, priority: 0, baseRef: 'c'.repeat(40), createdAt: at, updatedAt: at,
     mandate: { sourceEventId: 'event', repoKey: 'repo', goal: 'Task',
@@ -162,7 +162,7 @@ test('action approval binds reviewed source, target and policy without resuming 
   const sourceSha = 'a'.repeat(40);
   const targetSha = 'b'.repeat(40);
   try {
-    saveApprovedTask(store, 'ready_to_merge', at);
+    saveApprovedTask(store, 'submitting_pr', at);
     store.saveRecord({ id: 'review', taskId: 'task', kind: 'review', subjectSha: sourceSha,
       iteration: 1, verdict: 'pass', findings: [], at });
     store.saveTransition('task', 'waiting_human', 'Action approval', at, 'waiting', { kind: 'system', id: 'test' });
@@ -174,7 +174,7 @@ test('action approval binds reviewed source, target and policy without resuming 
         at, idempotencyKey: 'approval-key', changeTitle: '  自定义检索标题  ' } } });
     const input = { taskId: 'task', action: 'open_pr' as const, sourceSha,
       targetBranch: 'main', targetSha, policyVersion: 'v1' };
-    assert.equal(store.getTask('task')?.state, 'ready_to_merge');
+    assert.equal(store.getTask('task')?.state, 'submitting_pr');
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM run WHERE stage='develop'").get()?.n, 0);
     assert.equal(store.hasActionApproval(input), true);
     assert.equal(store.actionApproval(input)?.changeTitle, '自定义检索标题');
@@ -218,7 +218,7 @@ test('blocking findings invalidate action approval even with legacy human resolu
       sourceSha, reviewRecordId: 'review-pass', targetBranch: 'main', targetSha: 'b'.repeat(40), policyVersion: 'v1' });
     recordApproval(store, { requestId: 'request', actor: { kind: 'human', id: 'owner' },
       decision: 'approve', at, idempotencyKey: 'approve' });
-    store.saveTransition('task', 'ready_to_merge', 'Approved action', at, 'ready', { kind: 'human', id: 'owner' });
+    store.saveTransition('task', 'submitting_pr', 'Approved action', at, 'ready', { kind: 'human', id: 'owner' });
     const input = { taskId: 'task', action: 'open_pr' as const, sourceSha,
       targetBranch: 'main', targetSha: 'b'.repeat(40), policyVersion: 'v1' };
     assert.equal(store.hasActionApproval(input), true);
@@ -342,7 +342,7 @@ test('empty blocking review requires human retry on the same SHA before merge re
     await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId: 'task', event: { kind: 'result',
       runId: retry.id, status: 'succeeded', exitCode: 0, resultRef: 'second-result',
       review: { subjectSha: sourceSha, verdict: 'pass', findings: [] } } });
-    assert.equal(store.getTask('task')?.state, 'ready_to_merge');
+    assert.equal(store.getTask('task')?.state, 'waiting_human');
     assert.equal(store.latestReviewedSha('task'), sourceSha);
   } finally { store.close(); }
 });

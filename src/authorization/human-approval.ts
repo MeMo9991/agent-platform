@@ -16,6 +16,7 @@ export interface ApprovalStore {
   getTask(id: string): Task | undefined;
   getRecord(id: string): TaskRecord | undefined;
   approvalByKey(key: string): TaskRecord | undefined;
+  openPrSource(taskId: string): import('../agent/task/delivery-eligibility.js').OpenPrSource | undefined;
   latestReviewedSha(taskId: string): string | undefined;
   latestReview(taskId: string): Extract<TaskRecord, { kind: 'review' }> | undefined;
   latestTaskRun(taskId: string): Run | undefined;
@@ -34,7 +35,7 @@ function canApproveInvestigation(task: Task, eventId: string, latestRun: Run | u
 
 type Request = z.infer<typeof approvalRequest>;
 type ApprovalFacts = Pick<ApprovalStore, 'getTask' | 'getRecord' | 'latestTaskRun' | 'functionalReviewReady' | 'hasSuccessfulRun' |
-  'latestReviewedSha' | 'latestReview'>;
+  'latestReviewedSha' | 'latestReview' | 'openPrSource'>;
 
 function currentApprovalTask(store: ApprovalFacts, request: Request, taskId: string): Task | undefined {
   const current = store.getTask(taskId);
@@ -63,7 +64,9 @@ function currentApprovalTask(store: ApprovalFacts, request: Request, taskId: str
       : request.kind === 'edit_policy' ? current.baseRef === request.sourceSha
       : request.kind === 'continue' || request.kind === 'manual_delivery'
         ? store.hasSuccessfulRun(taskId, 'develop', request.sourceSha, undefined, request.iteration)
-        : (delivery ? store.latestReviewedSha(taskId) : current.baseRef) === request.sourceSha;
+        : request.kind === 'action' && request.action === 'open_pr'
+          ? store.openPrSource(taskId)?.subjectSha === request.sourceSha
+          : (delivery ? store.latestReviewedSha(taskId) : current.baseRef) === request.sourceSha;
   return ready ? current : undefined;
 }
 
@@ -87,9 +90,12 @@ function validateApprovalAuthority(store: ApprovalFacts, request: Request, curre
       (request.kind === 'action' && (request.action !== 'open_pr' || !proposed.allowedActions.includes('open_pr') ||
         proposed.allowedActions.some(action => action !== 'open_pr' && !current.mandate.allowedActions.includes(action))))))
     throw new Error('Scope request is outside supported authority');
-  if (request.kind === 'action' && (!['open_pr', 'merge'].includes(request.action) ||
-      !(proposed ?? current.mandate).allowedActions.includes(request.action) ||
-      store.latestReview(current.id)?.id !== request.reviewRecordId))
+  if (request.kind !== 'action') return;
+  const source = request.action === 'open_pr' ? store.openPrSource(current.id)
+    : { reviewRecordId: store.latestReview(current.id)?.id, developmentRecordId: undefined };
+  if (!['open_pr', 'merge'].includes(request.action) ||
+      !(proposed ?? current.mandate).allowedActions.includes(request.action) || !source ||
+      source.reviewRecordId !== request.reviewRecordId || source.developmentRecordId !== request.developmentRecordId)
     throw new Error('Action request is stale or outside the current Task Mandate');
 }
 

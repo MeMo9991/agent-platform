@@ -8,7 +8,7 @@ test('external effect intent persists before a matching receipt and rejects key 
   const sourceSha = 'a'.repeat(40);
   const targetSha = 'b'.repeat(40);
   try {
-    store.saveTask({ id: 'task', repoKey: 'repo', title: 'Task', scope: 'Task', state: 'ready_to_merge',
+    store.saveTask({ id: 'task', repoKey: 'repo', title: 'Task', scope: 'Task', state: 'submitting_pr',
       iteration: 1, priority: 0, createdAt: at, updatedAt: at, mandate: {
         sourceEventId: 'event', repoKey: 'repo', goal: 'Task', allowedActions: ['investigate'],
         maxAutoRisk: 'low', policyVersion: 'v1', authority: { kind: 'trusted_rule', ruleRef: 'rule' } } });

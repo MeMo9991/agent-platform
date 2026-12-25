@@ -57,7 +57,7 @@ export function applyLocalTaskCommand(store: TaskControlStore, input: LocalTaskI
     candidate!.state === 'waiting_human' && !hasOpenHumanRequest(candidate!.id) &&
     latestRunStatus(candidate!.id) === 'paused';
   const retryFunctional = (candidate: Task) => {
-    if (candidate.state !== 'waiting_human' || hasOpenHumanRequest(candidate.id)) return false;
+    if (!['waiting_human', 'blocked'].includes(candidate.state) || hasOpenHumanRequest(candidate.id)) return false;
     const previous = store.latestTaskRun(candidate.id);
     return previous?.stage === 'functional_verify' && previous.status === 'succeeded' &&
       Boolean(previous.commitSha && store.hasRetryableFunctionalResult(candidate.id, previous.id));
@@ -74,6 +74,11 @@ export function applyLocalTaskCommand(store: TaskControlStore, input: LocalTaskI
   if (input.kind === 'confirm_termination') {
     const pausedRun = store.taskRunAwaitingTermination(current.id);
     if (!pausedRun) throw new Error('No paused Run awaits termination confirmation');
+    if (pausedRun.iteration < current.iteration) {
+      applyTaskLifecycle(store, current, { kind: 'termination_observed', run: pausedRun }, context);
+      const version = store.saveTaskCommandReceipt(input.idempotencyKey, input.actorId, current.id, input.kind, input.reason);
+      return { taskId: current.id, version };
+    }
     if (!['waiting_human', 'paused', 'blocked'].includes(current.state))
       throw new Error('Task is not awaiting termination confirmation');
     if (store.activeTaskRun(current.id)) throw new Error('Another Run is already active');

@@ -150,7 +150,7 @@ export function createGitWorkspaceManager(repositories: Readonly<Record<string, 
     const developSource = run.stage === 'develop' && run.commitSha ? sourceForRun?.(run) : undefined;
     const pinned = run.stage === 'verify' || run.stage === 'functional_verify' || run.stage === 'review' ||
       (run.stage === 'develop' && !!run.commitSha && !!developSource);
-    const expectedBase = run.stage === 'develop' ? baseRefForRun?.(run) : undefined;
+    const expectedBase = run.stage === 'develop' || run.stage === 'investigate' ? baseRefForRun?.(run) : undefined;
     const path = clonePath(run);
     if (run.workspaceRef) {
       if (resolve(run.workspaceRef) !== path || !run.commitSha || !/^[a-f0-9]{40}$/.test(run.commitSha))
@@ -180,9 +180,14 @@ export function createGitWorkspaceManager(repositories: Readonly<Record<string, 
         throw new Error('Pinned source clone changed');
     } else {
       const candidate = taskBaseForRun?.(run);
-      if (candidate && resolve(candidate) !== path && resolve(candidate).startsWith(`${clonesRoot}/`)) {
+      let missing = false;
+      if (run.stage === 'investigate' && candidate && expectedBase) {
+        try { await lstat(candidate); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; missing = true; }
+      }
+      if (!missing && candidate && resolve(candidate) !== path && resolve(candidate).startsWith(`${clonesRoot}/`)) {
+        await verifyClone(candidate, repo.remote);
         source = await realpath(candidate);
-        await verifyClone(source, repo.remote);
         baseSha = await git(source, 'rev-parse', 'HEAD');
         if (await git(source, 'status', '--porcelain=v1', '--untracked-files=all'))
           throw new Error('Task base clone has uncommitted changes');
@@ -190,7 +195,9 @@ export function createGitWorkspaceManager(repositories: Readonly<Record<string, 
         try {
           await exec('git', ['clone', '--no-hardlinks', '--no-checkout', '--', cwd, path], { cwd });
           await exec('git', ['remote', 'set-url', 'origin', repo.remote], { cwd: path });
-          baseSha = await repo.fetchTarget(path);
+          baseSha = expectedBase && run.stage === 'investigate'
+            ? await git(path, 'rev-parse', '--verify', `${expectedBase}^{commit}`)
+            : await repo.fetchTarget(path);
         } catch (error) {
           await rm(path, { recursive: true, force: true });
           throw error;

@@ -5,21 +5,24 @@ import { approvalRequest } from '../../interaction/model.js';
 import { changeRef, changeSnapshot } from '../../repository-ci/model.js';
 import { policyEvaluationRecord } from '../task/model.js';
 import type { Task, TaskRecord } from '../task/model.js';
+import type { OpenPrSource } from '../task/delivery-eligibility.js';
+export type { OpenPrSource } from '../task/delivery-eligibility.js';
 import { defineInput } from './input-inbox.js';
 import { applyTaskLifecycle, type TaskLifecycleStore } from './task-lifecycle.js';
 
 const sha = z.string().regex(/^[a-f0-9]{40}$/);
 const deliveryCommandKind = 'delivery_command';
 export const deliveryFactKind = 'delivery_fact';
+const sourceBinding = { reviewRecordId: id.optional(), developmentRecordId: id.optional() };
 const dispatchBase = z.object({ recordId: id, status: z.enum(['queued', 'running']) });
 export const deliveryDispatch = z.discriminatedUnion('kind', [
   dispatchBase.extend({ kind: z.literal('open_pr'), expectedVersion: z.number().int().positive(),
-    reviewRecordId: id, reconcile: z.boolean() }),
+    ...sourceBinding, reconcile: z.boolean() }),
   dispatchBase.extend({ kind: z.literal('external_approval') }),
 ]);
 export type DeliveryDispatch = z.infer<typeof deliveryDispatch>;
 const request = z.object({ repoKey: id, targetBranch: id, sourceSha: sha, targetSha: sha, policyVersion: id });
-const proof = { taskId: id, expectedVersion: z.number().int().positive(), reviewRecordId: id, at: timestamp, policyDecision: policyEvaluationRecord.optional() };
+const proof = { taskId: id, expectedVersion: z.number().int().positive(), ...sourceBinding, at: timestamp, policyDecision: policyEvaluationRecord.optional() };
 export const resolveOpenRequest = z.strictObject({ effectId: id, expectedVersion: proof.expectedVersion,
   reason: id.max(2000), evidence: id.max(2000) });
 const deliveryCommand = z.discriminatedUnion('kind', [
@@ -51,7 +54,10 @@ type ApprovalRequest = z.infer<typeof approvalRequest>;
 export interface DeliveryInputStore extends TaskLifecycleStore {
   getTask(taskId: string): Task | undefined;
   taskVersion(taskId: string): number | undefined;
+  openPrSource(taskId: string): OpenPrSource | undefined;
   latestReview(taskId: string): Extract<TaskRecord, { kind: 'review' }> | undefined;
+  canPrepareManualPr(taskId: string): boolean;
+  closeFunctionalReviewForPr(taskId: string, sourceSha: string): void;
   latestReviewedSha(taskId: string): string | undefined;
   latestTaskFeedback(taskId: string): Extract<TaskRecord, { kind: 'manual_reopen' }> | undefined;
   latestDeliveryEffect(taskId: string, action: 'open_pr' | 'merge', doneOnly?: boolean): Effect | undefined;
@@ -142,7 +148,7 @@ export function applyDeliveryInput(store: DeliveryInputStore, value: DeliveryCom
     return;
   }
   if (value.kind === 'automatic_preflight_failed') {
-    if (task?.state === 'ready_to_merge' && task.mandate.authority.kind === 'auto_pr' &&
+    if (task?.state === 'submitting_pr' && task.mandate.authority.kind === 'auto_pr' &&
         task.mandate.policyVersion === policyVersion && canWrite(task.repoKey) && store.taskVersion(task.id) === value.expectedVersion)
       applyTaskLifecycle(store, task, { kind: 'delivery_waiting' },
         { reason: 'Automatic PR preflight failed', at: value.at, actor: { kind: 'system', id: 'auto-pr' },
@@ -150,9 +156,16 @@ export function applyDeliveryInput(store: DeliveryInputStore, value: DeliveryCom
     return;
   }
   if (value.kind === 'approval' || value.kind === 'open_intent' || value.kind === 'merge_intent') {
-    if (!task || task.state !== 'ready_to_merge' || store.taskVersion(task.id) !== value.expectedVersion ||
-        store.latestReview(task.id)?.id !== value.reviewRecordId ||
-        !('sourceSha' in value.request) || store.latestReviewedSha(task.id) !== value.request.sourceSha ||
+    const opening = value.kind === 'open_intent' || (value.kind === 'approval' &&
+      value.request.kind === 'action' && value.request.action === 'open_pr');
+    const manualPrApproval = value.kind === 'approval' && opening && store.canPrepareManualPr(value.taskId);
+    const reviewId = !opening && store.latestReview(value.taskId)?.id;
+    const source = opening ? store.openPrSource(value.taskId)
+      : reviewId ? { reviewRecordId: reviewId, developmentRecordId: undefined, subjectSha: store.latestReviewedSha(value.taskId) } : undefined;
+    if (!task || (opening ? !['submitting_pr', 'submitted'].includes(task.state) && !manualPrApproval : task.state !== 'submitted') ||
+        store.taskVersion(task.id) !== value.expectedVersion || !source ||
+        source.reviewRecordId !== value.reviewRecordId || source.developmentRecordId !== value.developmentRecordId ||
+        !('sourceSha' in value.request) || source.subjectSha !== value.request.sourceSha ||
         task.mandate.policyVersion !== policyVersion || value.request.policyVersion !== policyVersion)
       throw new Error('Task, approval or review changed before delivery preflight');
     if (value.policyDecision) {
@@ -168,7 +181,9 @@ export function applyDeliveryInput(store: DeliveryInputStore, value: DeliveryCom
     if (value.kind === 'approval') {
       if (value.request.taskId !== task.id || !['scope_change', 'action'].includes(value.request.kind))
         throw new Error('Delivery approval request does not match its Task');
-      applyTaskLifecycle(store, task, { kind: 'delivery_waiting' },
+      if (manualPrApproval && task.state === 'waiting_human' && source.developmentRecordId && source.subjectSha)
+        store.closeFunctionalReviewForPr(task.id, source.subjectSha);
+      else applyTaskLifecycle(store, task, { kind: 'delivery_waiting' },
         { reason: value.reason, at: value.at, actor: { kind: 'system', id: 'code-host' }, expectedVersion: value.expectedVersion });
       store.saveApprovalRequest(value.request);
       return;
@@ -203,7 +218,7 @@ export function applyDeliveryInput(store: DeliveryInputStore, value: DeliveryCom
         (effect.status === 'pending' || effect.status === 'uncertain' || effect.status === 'failed')) {
       if (effect.status === 'failed') store.rearmOpenEffect(effect.id);
       store.enqueueDeliveryDispatch({ recordId: effect.id, kind: 'open_pr', status: 'queued', expectedVersion: value.expectedVersion,
-        reviewRecordId: value.reviewRecordId, reconcile: effect.status === 'uncertain' ||
+        reviewRecordId: value.reviewRecordId, developmentRecordId: value.developmentRecordId, reconcile: effect.status === 'uncertain' ||
           (effect.status === 'pending' && effect.id !== value.effectId) });
     }
     return effect;
@@ -214,9 +229,11 @@ export function applyDeliveryInput(store: DeliveryInputStore, value: DeliveryCom
     throw new Error('Delivery observation does not match a stored intent');
   const { repoKey, sourceSha, targetBranch, targetSha, changeId } = effect.request;
   if (value.kind === 'open_rearm') {
-    if (effect.action !== 'open_pr' || task.state !== 'ready_to_merge' || !canWrite(repoKey) ||
+    const source = store.openPrSource(task.id);
+    if (effect.action !== 'open_pr' || !['submitting_pr', 'submitted'].includes(task.state) || !canWrite(repoKey) ||
         store.getDeliveryDispatch(effect.id)?.status !== 'running' ||
-        store.taskVersion(task.id) !== value.expectedVersion || store.latestReview(task.id)?.id !== value.reviewRecordId ||
+        store.taskVersion(task.id) !== value.expectedVersion || source?.subjectSha !== sourceSha ||
+        source.reviewRecordId !== value.reviewRecordId || source.developmentRecordId !== value.developmentRecordId ||
         effect.request.policyVersion !== policyVersion || value.targetSha !== targetSha ||
         (value.branchSha !== undefined && value.branchSha !== sourceSha) ||
         !store.hasActionApproval({ taskId: task.id, action: 'open_pr', sourceSha, targetBranch, targetSha, policyVersion }))
@@ -251,6 +268,8 @@ export function applyDeliveryInput(store: DeliveryInputStore, value: DeliveryCom
         effectId: effect.id, changeId: change.id, subjectSha: sourceSha, targetSha, status: 'pending', at: value.at });
       store.enqueueDeliveryDispatch({ recordId: value.approvalId, kind: 'external_approval', status: 'queued' });
     }
+    if (task.state === 'submitting_pr') applyTaskLifecycle(store, task, { kind: 'pr_submitted' },
+      { at: value.kind === 'open_observed' ? value.at : new Date().toISOString(), actor: { kind: 'system', id: 'code-host' } });
     return;
   }
   const { snapshot } = value;
@@ -260,7 +279,7 @@ export function applyDeliveryInput(store: DeliveryInputStore, value: DeliveryCom
       snapshot.preMergeTargetSha !== targetSha || !mergedSha || !sha.safeParse(mergedSha).success)
     throw new Error('Merged commit does not prove the approved source and target');
   if (effect.status === 'done' && effect.receipt?.mergedSha === mergedSha && task.state === 'release_pending') return;
-  if (task.state !== 'ready_to_merge' || effect.request.policyVersion !== policyVersion ||
+  if (task.state !== 'submitted' || effect.request.policyVersion !== policyVersion ||
       store.latestDeliveryEffect(task.id, 'merge')?.id !== effect.id ||
       !store.hasActionApproval({ taskId: task.id, action: 'merge', sourceSha, targetBranch, targetSha, changeRef: changeId, policyVersion }))
     throw new Error('Manual merge approval changed before receipt');

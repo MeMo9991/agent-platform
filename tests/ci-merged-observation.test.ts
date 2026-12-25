@@ -12,7 +12,7 @@ const mergedSha = 'c'.repeat(40);
 function fixture() {
   const store = new SqliteStore(':memory:');
   const at = new Date().toISOString();
-  store.saveTask({ id: 'task', repoKey: 'repo', title: 'Fix', scope: 'Fix', state: 'ready_to_merge',
+  store.saveTask({ id: 'task', repoKey: 'repo', title: 'Fix', scope: 'Fix', state: 'submitted',
     iteration: 1, priority: 0, createdAt: at, updatedAt: at,
     mandate: { sourceEventId: 'event', repoKey: 'repo', goal: 'Fix', allowedActions: ['investigate'],
       maxAutoRisk: 'low', policyVersion: 'p1', authority: { kind: 'trusted_rule', ruleRef: 'fixture' } } });
@@ -57,7 +57,7 @@ for (const scenario of ['source', 'target', 'missing-proof', 'inconsistent-ref']
       if (scenario === 'missing-proof') value.mergedSha = undefined;
       if (scenario === 'inconsistent-ref') value.change = { ...value.change, sourceSha: 'e'.repeat(40) };
       assert.equal(observe(value).mergeVerified, false);
-      assert.equal(store.getTask('task')?.state, 'ready_to_merge');
+      assert.equal(store.getTask('task')?.state, 'submitted');
     } finally { store.close(); }
   });
 
@@ -68,7 +68,7 @@ test('existing platform merge intent keeps its approval and receipt workflow', (
       idempotencyKey: 'merge', subjectSha: sourceSha, at: new Date().toISOString(),
       request: { repoKey: 'repo', sourceSha, targetSha, changeId: '42', targetBranch: 'main', policyVersion: 'p1' } });
     assert.equal(observe().mergeVerified, true);
-    assert.equal(store.getTask('task')?.state, 'ready_to_merge');
+    assert.equal(store.getTask('task')?.state, 'submitted');
     assert.equal(store.latestDeliveryEffect('task', 'merge')?.status, 'pending');
   } finally { store.close(); }
 });

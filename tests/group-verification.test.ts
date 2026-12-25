@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { SqliteStore } from '../src/storage/sqlite/store.js';
 import { createGitWorkspaceManager } from '../src/agent/worker/workspace.js';
 import { platformConfig, projectGroup, configuredGroupVerifier } from '../src/configuration/config.js';
 import { groupVerifier } from '../src/agent/worker/group-verifiers.js';
@@ -27,6 +28,7 @@ function repository(root: string, directory: string, repoKey: string) {
 
 test('group verification snapshots every repository and detects changed check inputs', async () => {
   const root = mkdtempSync(join(tmpdir(), 'agent-platform-group-'));
+  const store = new SqliteStore(':memory:');
   try {
     const first = repository(root, 'service-a', 'a');
     const second = repository(root, 'service-b', 'b');
@@ -45,11 +47,16 @@ test('group verification snapshots every repository and detects changed check in
     assert.equal(configuredGroupVerifier({ ...config.projectGroups[0]!, verification: false }), undefined);
     assert.equal(platformConfig.safeParse({ ...config, projectGroups: [{ ...config.projectGroups[0]!, verification: { checks: [] } }] }).success, false);
     const runtime = join(root, 'runtime');
+    const now = new Date().toISOString();
+    const originalBase = git(first.path, 'rev-parse', 'HEAD');
+    store.saveTask({ id: 'task', title: 'Change Maven project', scope: 'Change Maven project', repoKey: 'a',
+      state: 'verifying', iteration: 2, priority: 0, createdAt: now, updatedAt: now,
+      mandate: { sourceEventId: 'event', repoKey: 'a', goal: 'Change Maven project', policyVersion: 'p1',
+        allowedActions: ['investigate'], maxAutoRisk: 'low', authority: { kind: 'trusted_rule', ruleRef: 'test' } } });
     const workspace = createGitWorkspaceManager(repos, runtime, () => 'a',
       run => run.stage === 'verify' ? join(runtime, 'clones', 'develop') : undefined,
-      undefined, () => git(first.path, 'rev-parse', 'HEAD'), { a: { projectKey: 'other-maven-project', searchRoot: root,
+      undefined, run => store.workspaceBaseRef(run), { a: { projectKey: 'other-maven-project', searchRoot: root,
         buildFile: 'build/pom.xml', moduleSelection: 'changed-maven', repositories: repos } });
-    const now = new Date().toISOString();
     const develop = { id: 'develop', taskId: 'task', iteration: 1, stage: 'develop' as const,
       status: 'running' as const, priority: 0, attempt: 0, createdAt: now };
     const base = await workspace.prepare(develop);
@@ -59,7 +66,12 @@ test('group verification snapshots every repository and detects changed check in
     git(base.path, 'add', '.');
     git(base.path, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'change');
     const sha = git(base.path, 'rev-parse', 'HEAD');
-    const verify = { ...develop, id: 'verify', stage: 'verify' as const, commitSha: sha };
+    store.saveRecord({ id: 'development', taskId: 'task', runId: develop.id, kind: 'development',
+      baseSha: originalBase, commitSha: sha, diffRef: 'diff', postCheckVerified: true, at: now });
+    const verify = { ...develop, id: 'verify', stage: 'verify' as const, iteration: 2, commitSha: sha };
+    store.setTaskBaseRef('task', sha);
+    assert.equal(store.workspaceBaseRef(verify), originalBase);
+    assert.equal(store.workspaceBaseRef({ ...verify, stage: 'investigate' }), sha);
     await workspace.prepare(verify);
     const copy = await workspace.prepareCheckCopy!(verify);
     assert.equal(copy.groupManifest?.inputs.length, 2);
@@ -80,7 +92,7 @@ test('group verification snapshots every repository and detects changed check in
     writeFileSync(join(copy.path, 'build', 'pom.xml'), '<project>aggregate</project>\n');
     writeFileSync(copy.groupManifest!.buildFileRef, 'tampered\n');
     await assert.rejects(workspace.verifyGroupCheckCopy!(running), /build evidence changed/);
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
 test('repository Maven and npm verification are selected by type for arbitrary projects', () => {

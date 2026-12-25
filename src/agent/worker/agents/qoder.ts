@@ -6,6 +6,7 @@ import { agentModel, type AgentRunner } from '../model.js';
 import type { z } from 'zod';
 import type { runRequest } from '../model.js';
 import type { executionAttestation } from '../model.js';
+import { selectedQoderSkills } from './qoder-skills.js';
 import { buildQoderSystemPrompt } from './qoder/system-prompt.js';
 
 export interface IsolatedProcessLauncher {
@@ -18,7 +19,7 @@ export const unavailableQoderLauncher: IsolatedProcessLauncher = {
   launch() { throw new Error('Qoder OS isolation has not passed the real-process probe'); },
 };
 
-export function createQoderRunner(launcher: IsolatedProcessLauncher, logDirectory: string, model?: string): AgentRunner {
+export function createQoderRunner(launcher: IsolatedProcessLauncher, logDirectory: string, model?: string, resolveSkills = selectedQoderSkills): AgentRunner {
   const logPath = (runId: string, sessionId: string) => {
     if (!/^[A-Za-z0-9_-]+$/.test(runId) || !sessionId) throw new Error('Invalid Qoder log identity');
     return resolve(logDirectory, `${runId}-${createHash('sha256').update(sessionId).digest('hex')}.json`);
@@ -115,13 +116,18 @@ export function createQoderRunner(launcher: IsolatedProcessLauncher, logDirector
           throw new Error('Qoder attachment is outside the Run input directory or exceeds size limit');
         return canonical;
       });
+      const skills = resolveSkills(request.selectedSkills ?? []);
+      if (skills.selected.length && request.stage !== 'investigate') throw new Error('Selected Qoder Skills require investigate');
       const args = ['-p', '--input-format', 'text', '--output-format', 'stream-json', '--cwd', request.workspace.path,
         '--permission-mode', request.stage === 'develop' ? 'bypass_permissions' : 'dont_ask',
-        '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+        '--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers: skills.servers }),
+        ...skills.pluginDirs.flatMap(directory => ['--plugin-dir', directory]),
         '--setting-sources', 'user', ...(model === undefined ? [] : ['--model', model]),
         '--append-system-prompt', buildQoderSystemPrompt(request),
         ...(request.stage === 'investigate' ? ['--tools', 'Read', 'Grep', 'Glob',
-          '--allowed-tools', 'Read,Grep,Glob'] : []),
+          ...(skills.selected.length ? ['Skill'] : []), '--allowed-tools',
+          ['Read', 'Grep', 'Glob', ...(skills.selected.length ? ['Skill'] : []),
+            ...Object.keys(skills.servers).map(name => `mcp__${name}__*`)].join(',')] : []),
         ...(['verify', 'review'].includes(request.stage) ? ['--tools', 'Read', 'Grep', 'Glob', 'Skill',
           '--allowed-tools', 'Read,Grep,Glob,Skill'] : []),
         ...(request.stage === 'functional_verify' ? ['--tools', 'Read', 'Grep', 'Glob', 'Bash', 'Skill',

@@ -1,3 +1,4 @@
+import { discoverQoderSkills } from '../agent/worker/agents/qoder-skills.js';
 import { relative, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -180,8 +181,15 @@ const workspace = createGitWorkspaceManager(Object.fromEntries(platform.reposito
     const source = development?.runId ? runtime.store.getRun(development.runId) : undefined;
     return source?.stage === 'develop' && source.status === 'succeeded' &&
       source.commitSha === run.commitSha ? source.workspaceRef : undefined;
-  }, run => runtime.store.investigationWorkspace(run.taskId, run.iteration),
-  run => runtime.store.getTask(run.taskId)?.baseRef, groupVerifications);
+  }, run => {
+    if (run.stage !== 'investigate') return runtime.store.investigationWorkspace(run.taskId, run.iteration);
+    const source = runtime.store.pausedFeedbackSource(run.taskId, run.iteration);
+    if (source && (source.taskId !== run.taskId || !source.workspaceRef ||
+        resolve(source.workspaceRef) !== resolve(runtimeRoot, 'clones', source.id)))
+      throw new Error('Paused workspace identity changed');
+    return source?.workspaceRef;
+  },
+  run => runtime.store.workspaceBaseRef(run), groupVerifications);
 const delivery = createDeliveryRuntime({ store: runtime.store, kernel: coordinator,
   repositories: Object.fromEntries(platform.repositories.map(repo => [repo.repoKey, { ...repo,
     sensitivePaths: [...codeHostControlPaths, ...(repo.sensitivePaths ?? [])] }])),
@@ -231,6 +239,7 @@ const agentLinks = startup.agents;
 const api = platform.interaction ? await startLocalApi(runtime.store, coordinator, {
     ...platform.interaction,
     dashboard: { actorId: platform.interaction.actorId,
+      qoderSkills: qoderRuntime ? () => discoverQoderSkills(qoderPath) : undefined,
       repoKeys: platform.repositories.map(repo => repo.repoKey),
       unverifiedRepoKeys: platform.repositories.filter(repo => !verificationDisabledRepos.has(repo.repoKey) && !groupChecks[repo.repoKey])
         .map(repo => repo.repoKey),

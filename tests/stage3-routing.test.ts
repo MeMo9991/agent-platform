@@ -386,7 +386,7 @@ test('successful investigation requests SHA-bound edit scope and queues no devel
       { maxConcurrentRuns: 2, perRepoConcurrentRuns: 2, perAgentConcurrentRuns: 2, reservedHumanResume: 1 }, ['qoder'])!;
     store.setEventLinkStatus(taskId, store.getTask(taskId)!.originEventId!, 'pending', 'delivered');
     await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId,
-      event: { kind: 'result', runId: claimed.id, status: 'succeeded', exitCode: 0, resultRef: 'report-ref' } });
+      event: { kind: 'result', runId: claimed.id, status: 'succeeded', exitCode: 0, resultRef: 'report-ref', investigationVerdict: 'change_required' } });
     assert.equal(store.getTask(taskId)?.state, 'waiting_human');
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM run WHERE stage='develop'").get()?.n, 0);
     assert.equal(store.db.prepare(`SELECT json_extract(payload_json, '$.lifecycleAction') AS action
@@ -611,7 +611,7 @@ for (const format of ['structured', 'fenced', 'grilling', 'quoted-example', 'inv
 test(`a ${format} Qoder question waits for a human answer after durable termination`, async () => {
   const expectedPrompt = format === 'grilling'
     ? '❓ **Q1** - **Expected behavior**: Which service owns this behavior?\n\n➡️ Recommended: the API service.\n\n---\n\n❓ **Q2** - **Scope**: Preserve the existing interface?\n\n➡️ Recommended: yes.'
-    : 'Which service owns this behavior?';
+    : 'Which service owns this behavior?\nA. API service (recommended)\nB. Worker service';
   const store = new SqliteStore(':memory:', { [sourceId]: [] });
   try {
     store.registerSource(sourceId, 'fixture', 'fixture', true);
@@ -641,7 +641,7 @@ test(`a ${format} Qoder question waits for a human answer after durable terminat
           if (format === 'v1') return JSON.stringify({ version: 1, kind: 'needs_input', prompt: expectedPrompt });
           if (format === 'adapter') return 'ASK:' + expectedPrompt;
           if (format === 'unknown-v1') return 'I might need a decision before continuing.';
-          if (format === 'completed-v1') return JSON.stringify({ version: 1, kind: 'completed', report: { summary: 'Code checked' } });
+          if (format === 'completed-v1') return JSON.stringify({ version: 1, kind: 'completed', report: { summary: 'Code checked', verdict: 'no_change_required' } });
           if (format === 'failed-v1') return JSON.stringify({ version: 1, kind: 'failed', reason: 'Could not inspect source' });
           if (format === 'invalid') return '{"kind":"question","prompt":""}';
           if (format === 'quoted-example') return 'No open questions.\n\n```markdown\n❓ **Q1** - Quoted skill example only.\n```';
@@ -661,8 +661,13 @@ test(`a ${format} Qoder question waits for a human answer after durable terminat
     finished = true;
     assert.equal(await manager.poll(), 1);
     if (['invalid', 'quoted-example', 'unknown-v1', 'completed-v1', 'failed-v1'].includes(format)) {
-      const expectedStatus = format === 'failed-v1' ? 'failed' : ['invalid', 'unknown-v1'].includes(format) ? 'paused' : 'succeeded';
+      const expectedStatus = ['failed-v1', 'quoted-example'].includes(format) ? 'failed' : ['invalid', 'unknown-v1'].includes(format) ? 'paused' : 'succeeded';
       assert.equal(store.getRun(runId)?.status, expectedStatus);
+      if (format === 'completed-v1') {
+        assert.equal(store.getRun(runId)?.investigationVerdict, 'no_change_required');
+        assert.equal(store.getTask(taskId)?.state, 'closed');
+        assert.equal(store.hasOpenHumanRequest(taskId), false);
+      }
       assert.equal(store.db.prepare('SELECT count(*) AS n FROM worker_output WHERE run_id=?').get(runId)?.n, 1);
       assert.equal(store.openQuestionForRun(runId), undefined);
       assert.equal(store.db.prepare("SELECT count(*) AS n FROM run WHERE stage='develop'").get()?.n, 0);
@@ -677,12 +682,12 @@ test(`a ${format} Qoder question waits for a human answer after durable terminat
     assert.equal(await manager.recover(), 0);
     assert.equal(store.openQuestionForRun(runId)?.id, question?.id);
     await coordinator.onSignal({ kind: 'human_response', taskId,
-      response: { kind: 'answer', value: { questionId: question!.id, content: 'The API service',
+      response: { kind: 'answer', value: { questionId: question!.id, content: format === 'grilling' ? 'The API service' : 'A',
         idempotencyKey: 'investigate-answer', actor: { kind: 'human', id: 'owner' } } } });
     assert.equal(store.getTask(taskId)?.state, 'investigating');
     assert.equal(await manager.tick(), true);
     assert.equal(launches, 2);
-    assert.deepEqual(resumedAnswer, { questionId: question!.id, content: 'The API service', status: 'pending' });
+    assert.deepEqual(resumedAnswer, { questionId: question!.id, question: expectedPrompt, content: format === 'grilling' ? 'The API service' : 'A', status: 'pending' });
     assert.equal(store.db.prepare("SELECT status FROM task_record WHERE kind='answer'").get()?.status, 'delivered');
   } finally { store.close(); }
 });
@@ -718,6 +723,11 @@ for (const durableFinished of [true, false]) test(`restarted Run recovery ${dura
         async readDurable(id, session) { durableCalls++; assert.deepEqual([id, session], [runId, 'old-session']);
           if (!completionKnown) throw new Error('Durable status unavailable');
           return { kind: 'finished', runId, exitCode: 0, resultRef: '/trusted/result.json' }; },
+        async resultSummary() {
+          return JSON.stringify({ version: 1, kind: 'completed', report: {
+            summary: 'Checked before restart', verdict: 'no_change_required',
+          } });
+        },
         async cancel() { return { kind: 'accepted' }; } } },
       workspace: { async prepare() { throw new Error('Recovery must not create a workspace'); } },
       skills: { async load() { throw new Error('Recovery must not load Skill'); } },
@@ -1070,7 +1080,7 @@ test('followups held while a runner cannot accept input create one successor Run
       coordinator.processPending();
     }
     await submitWorkerReport(store, coordinator, { kind: 'agent_event', taskId,
-      event: { kind: 'result', runId: active.id, status: 'succeeded', exitCode: 0, resultRef: 'report' } });
+      event: { kind: 'result', runId: active.id, status: 'succeeded', exitCode: 0, resultRef: 'report', investigationVerdict: 'no_change_required' } });
     assert.equal(store.getTask(taskId)?.state, 'investigating');
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM run WHERE status='queued'").get()?.n, 1);
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM task_record WHERE kind='approval_request'").get()?.n, 0);

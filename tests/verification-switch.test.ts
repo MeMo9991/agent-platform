@@ -106,7 +106,7 @@ test('delivery accepts an explicit verification bypass but still requires review
   try {
     finishDevelopment();
     finishReview();
-    assert.equal(store.getTask('task')?.state, 'ready_to_merge');
+    assert.equal(store.getTask('task')?.state, 'waiting_human');
     const repo = { repoKey: 'repo', provider: 'github', hostUrl: 'https://github.com', projectRef: 'team/repo',
       targetBranch: 'main', credentialsRef: 'unconfigured', localChecks: [], autoPr: { enabled: true } };
     const host: CodeHost = { repoKey: 'repo', provider: 'github', async readTarget() { return targetSha; },

@@ -5,6 +5,7 @@ import { copyFile, lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } fro
 import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
+import { selectedQoderSkills } from './agents/qoder-skills.js';
 import { qoderPatPath, readQoderPat } from '../../infrastructure/credentials/qoder-credentials.js';
 import type { ExecutionBoundary } from './manager.js';
 import type { IsolatedProcessLauncher } from './agents/qoder.js';
@@ -17,7 +18,9 @@ export async function createMacSandboxProfile(input: { workspacePath: string; te
   ].map(path => realpath(resolve(path))));
   const resolveAll = async (paths: readonly string[] = []) =>
     [...new Set(await Promise.all(paths.map(path => realpath(resolve(path)))))];
-  const extraReads = await resolveAll(input.extraReadPaths);
+  // Read-mode profiles already grant access to the Qoder configuration tree.
+  const extraReads = (await resolveAll(input.extraReadPaths)).filter(path => input.mode !== 'read' ||
+    (path !== qoderConfig && !path.startsWith(`${qoderConfig}/`)));
   const extraWrites = await resolveAll(input.extraWritePaths);
   const extras = [...new Set([...extraReads, ...extraWrites])];
   if (workspace === home || temporary === home || workspace === temporary ||
@@ -82,7 +85,7 @@ export async function createMacQoderRuntime(input: { cloneRoot: string; profileR
     profilePath: string; checkProfilePath: string; digest: string; checkDigest: string;
     mode: 'read' | 'write'; launched: boolean;
     agentClosed: boolean; checking: boolean; agentRequired: boolean;
-    checkWorkspace?: string; cachePaths: string[]; qoderPat?: string }>();
+    checkWorkspace?: string; cachePaths: string[]; qoderPat?: string; skillEnv: Record<string, string>; skillNames: string[] }>();
   const matchProof = (proof: { verified: true; runId: string; repoKey: string; workspacePath: string;
     mode: 'read' | 'write'; adapterVersion: string; configDigest: string }, cwd: string) => {
     const saved = proofs.get(proof.runId);
@@ -99,7 +102,7 @@ export async function createMacQoderRuntime(input: { cloneRoot: string; profileR
     catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
   };
   const boundary: ExecutionBoundary = { async attest({ runId, repoKey, workspacePath, mode, mandate,
-    agentRequired = true, checkWorkspacePath, cachePaths = [] }) {
+    agentRequired = true, checkWorkspacePath, cachePaths = [], selectedSkills = [] }) {
     if (!/^[A-Za-z0-9_-]+$/.test(runId) || (mode === 'write' &&
         (!input.writeEnabled || mandate.repoKey !== repoKey || !mandate.allowedActions.includes('edit') ||
           !['human_approval', 'auto_pr'].includes(mandate.authority.kind)))) return undefined;
@@ -114,6 +117,8 @@ export async function createMacQoderRuntime(input: { cloneRoot: string; profileR
     if (checkWorkspace && (checkWorkspace === workspace || checkWorkspace.startsWith(`${workspace}/`) ||
         workspace.startsWith(`${checkWorkspace}/`)))
       throw new Error('Check workspace overlaps the Run clone');
+    if (selectedSkills.length && mode !== 'read') throw new Error('Selected skills require read isolation');
+    const skillPlan = selectedQoderSkills(selectedSkills, home);
     const temporary = await mkdtemp('/private/tmp/agent-platform-qoder-');
     if (mode === 'write') {
       const config = resolve(temporary, 'qoder-config');
@@ -123,7 +128,7 @@ export async function createMacQoderRuntime(input: { cloneRoot: string; profileR
     }
     const base = await createMacSandboxProfile({ workspacePath: workspace,
       temporaryPath: temporary, qoderConfigPath: qoderConfig, qoderLinkDirectory: qoderLink,
-      homePath: home, mode });
+      homePath: home, mode, extraReadPaths: skillPlan.paths });
     const checked = await createMacSandboxProfile({ workspacePath: workspace,
       temporaryPath: temporary, qoderConfigPath: qoderConfig, qoderLinkDirectory: qoderLink,
       homePath: home, mode, extraReadPaths: [...(checkWorkspace ? [checkWorkspace] : []), ...caches],
@@ -161,7 +166,7 @@ export async function createMacQoderRuntime(input: { cloneRoot: string; profileR
     }
     proofs.set(runId, { repoKey, workspace, temporary, profilePath, checkProfilePath,
       digest: base.digest, checkDigest, mode, launched: false, agentClosed: false, checking: false,
-      agentRequired, ...(checkWorkspace ? { checkWorkspace } : {}), cachePaths: caches, qoderPat });
+      agentRequired, ...(checkWorkspace ? { checkWorkspace } : {}), cachePaths: caches, qoderPat, skillEnv: skillPlan.env, skillNames: skillPlan.selected });
     return { verified: true, runId, repoKey, workspacePath: workspace,
       mode, adapterVersion: 'mac-sandbox-1', configDigest: base.digest };
   }, runCheck({ proof, command, args, cwd, env }) {
@@ -283,7 +288,9 @@ export async function createMacQoderRuntime(input: { cloneRoot: string; profileR
       cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
       env: { HOME: saved.mode === 'write' ? saved.temporary : home,
         USER: process.env.USER ?? '', LANG: process.env.LANG ?? 'en_US.UTF-8',
-        PATH: qoderLink + ':/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: saved.temporary,
+        PATH: qoderLink + ':/usr/bin:/bin:/usr/sbin:/sbin' +
+          (saved.skillNames.length ? ':/opt/homebrew/bin:/usr/local/bin' : ''), TMPDIR: saved.temporary,
+        ...saved.skillEnv,
         JAVA_TOOL_OPTIONS: `-Djava.io.tmpdir=${saved.temporary}`,
         ...(saved.qoderPat ? { QODERCN_PERSONAL_ACCESS_TOKEN: saved.qoderPat } : {}) },
     });

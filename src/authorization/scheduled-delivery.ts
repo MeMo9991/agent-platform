@@ -20,6 +20,7 @@ export interface ScheduledDeliveryStore extends DeliveryInputStore,
   hasOpenHumanRequest(taskId: string): boolean;
   scheduledApprovalOutstanding(taskId: string, reviewId: string, sourceSha: string): boolean;
   hasPendingMerge(taskId: string): boolean;
+  hasActiveOpenDeliveryWork(taskId: string, version: number): boolean;
   enqueueDeliveryWork(work: DeliveryWork): string | undefined;
   claimDeliveryWork(): DeliveryWork | undefined;
   settleDeliveryWork(id: string, result: DeliveryWorkResult): DeliveryWork | undefined;
@@ -45,7 +46,9 @@ export function createDeliveryRequests(store: ScheduledDeliveryStore, submit: In
   const { writableRepos } = access;
   const requested = defineInput(defineMessage('command', 'delivery_requested', request), work => {
     const task = store.getTask(work.taskId);
-    const ready = task?.state === 'ready_to_merge' || work.operation === 'open_reconcile' || work.operation === 'ci_refresh' ||
+    const ready = ['submitting_pr', 'submitted'].includes(task?.state ?? '') ||
+      (work.operation === 'prepare' && store.canPrepareManualPr(work.taskId)) ||
+      work.operation === 'open_reconcile' || work.operation === 'ci_refresh' ||
       (work.operation === 'merge_observe' && task?.state === 'release_pending');
     if (!ready || !task || store.taskVersion(work.taskId) !== work.expectedVersion)
       throw new Error('Task or version is unavailable for delivery preflight');
@@ -80,8 +83,9 @@ export function createDeliveryRequests(store: ScheduledDeliveryStore, submit: In
       if (opened && readable.has(repoKey)) {
         store.enqueueDeliveryWork({ id: randomUUID(), taskId, expectedVersion, operation: 'observe' });
       }
-      if (!readyToDeliver || !writableRepos.has(repoKey) || !access.autoPrEnabled(repoKey)) continue;
-      const automatic = authority === 'auto_pr' && !opened;
+      if (!readyToDeliver || !writableRepos.has(repoKey) || !access.autoPrEnabled(repoKey) ||
+          store.hasActiveOpenDeliveryWork(taskId, expectedVersion)) continue;
+      const automatic = authority === 'auto_pr' && !opened && !store.hasOpenHumanRequest(taskId);
       if (!automatic && !scheduledApprovalEligible(store, candidate)) continue;
       const effect = automatic ? store.latestDeliveryEffect(taskId, 'open_pr') : undefined;
       if (effect && effect.subjectSha === store.latestReviewedSha(taskId)) continue;
@@ -125,7 +129,7 @@ export function createDeliveryRequests(store: ScheduledDeliveryStore, submit: In
           if (!access.readableRepos().has(task.repoKey) || (operation === 'ci_refresh' && !effectId))
             throw new Error('No readable code-host change is available for change refresh');
           await delivery.status(taskId, effectId);
-          if (operation === 'observe' && store.getTask(taskId)?.state === 'ready_to_merge' && store.hasPendingMerge(taskId))
+          if (operation === 'observe' && store.getTask(taskId)?.state === 'submitted' && store.hasPendingMerge(taskId))
             await delivery.observeManualMerge(taskId);
           outcome = 'observed';
         } else {

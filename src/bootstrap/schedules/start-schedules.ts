@@ -37,7 +37,7 @@ export function createScheduledRuntime(database: string, configured: PlatformCon
       return reader.open(sourceId, ref);
     } } satisfies AttachmentReader]];
   }));
-  for (const repo of platform.repositories) metadata[`manual:${repo.repoKey}`] = ['contentDigest'];
+  for (const repo of platform.repositories) metadata[`manual:${repo.repoKey}`] = ['contentDigest', 'skills'];
   const store = new SqliteStore(database, metadata);
   try {
     store.transaction(() => {

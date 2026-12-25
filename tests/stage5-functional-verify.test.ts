@@ -117,7 +117,7 @@ test('interrupted functional verification requires approval before review', asyn
   } finally { store.close(); }
 });
 
-test('rejected functional review approval stays visible and can retry functional verification', async () => {
+test('rejected functional review approval blocks the task and can retry functional verification', async () => {
   const { store, coordinator } = interruptedFunctional();
   try {
     coordinator.onWorkerFailure(store.getRun('functional')!, 'Timed out', 'pause');
@@ -125,7 +125,7 @@ test('rejected functional review approval stays visible and can retry functional
       value: { requestId: 'functional-review-functional', actor: { kind: 'human', id: 'reviewer' },
         decision: 'reject', at: new Date().toISOString(), idempotencyKey: 'reject-review' } } });
     assert.equal(store.getRecord('functional-review-functional')?.status, 'rejected');
-    assert.equal(store.getTask('task')?.state, 'waiting_human');
+    assert.equal(store.getTask('task')?.state, 'blocked');
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM run WHERE stage='review'").get()?.n, 0);
     const version = Number(store.db.prepare("SELECT version FROM task WHERE id='task'").get()?.version);
     submitLocalTaskCommand(coordinator.submitInput, { actorId: 'owner', kind: 'retry', taskId: 'task',

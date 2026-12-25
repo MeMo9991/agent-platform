@@ -26,7 +26,7 @@ function fixture(store: SqliteStore): Run {
 test('protocol validates result types, stage reports, identity fields and UTF-8 limits', () => {
   const parse = (value: unknown, stage: Run['stage'] = 'investigate') =>
     parseWorkerOutput(JSON.stringify(value), { stage, protocol: 1 });
-  assert.equal(parse({ version: 1, kind: 'completed', report: { summary: 'Diagnosis' } }).outcome.kind, 'completed');
+  assert.equal(parse({ version: 1, kind: 'completed', report: { summary: 'Diagnosis', verdict: 'change_required' } }).outcome.kind, 'completed');
   assert.equal(parse({ version: 1, kind: 'failed', reason: 'Unavailable' }).outcome.kind, 'failed');
   for (const value of [
     { version: 2, kind: 'needs_input', prompt: 'Decide?' },
@@ -36,6 +36,8 @@ test('protocol validates result types, stage reports, identity fields and UTF-8 
     { version: 1, kind: 'completed', report: { summary: 'Diagnosis' }, prompt: 'But please answer' },
     { version: 1, kind: 'approved', action: 'merge' },
     { version: 1, kind: 'completed', report: {} },
+    { version: 1, kind: 'completed', report: { summary: 'Diagnosis' } },
+    { version: 1, kind: 'completed', report: { summary: 'Diagnosis', verdict: 'unknown' } },
   ]) assert.throws(() => parse(value));
   assert.throws(() => parse({ version: 1, kind: 'needs_input', prompt: 'Decide?' }, 'review'));
   assert.throws(() => parse({ version: 1, kind: 'completed', report: { summary: 'Looks good' } }, 'review'));
@@ -163,7 +165,7 @@ test('migration preserves legacy Runs and persisted results can enter the inbox 
 
 test('structured reports render readable conclusions without JSON wrappers', () => {
   const outcome = parseWorkerOutput(JSON.stringify({ version: 1, kind: 'completed', report: {
-    summary: 'Cause confirmed', evidence: ['Route.java:42'], assumptions: ['Production data unavailable'],
+    summary: 'Cause confirmed', verdict: 'no_change_required', evidence: ['Route.java:42'], assumptions: ['Production data unavailable'],
   } }), { stage: 'investigate', protocol: 1 }).outcome;
   const text = renderWorkerReport(outcome);
   assert.match(text, /Cause confirmed/);

@@ -10,10 +10,10 @@ const detail = (state: string, records: Detail['records'] = [], runs: Detail['ru
   records, runs, events: [],
 });
 
-test('takeover is offered only when the server can accept interruption', () => {
-  assert.equal(canInterruptTask(detail('ready_to_merge')), false);
+test('pause is offered only when the server can accept interruption', () => {
+  assert.equal(canInterruptTask(detail('submitting_pr')), true);
   assert.equal(canInterruptTask(detail('investigating')), true);
-  assert.equal(canInterruptTask(detail('investigating', [{ id: 'request', taskId: 'task-1', kind: 'approval_request', at: '', status: 'open' }])), false);
+  assert.equal(canInterruptTask(detail('investigating', [{ id: 'request', taskId: 'task-1', kind: 'approval_request', at: '', status: 'open' }])), true);
   assert.equal(canInterruptTask(detail('investigating', [], [{ id: 'run', stage: 'investigate', status: 'waiting_human', createdAt: '' }])), false);
   assert.equal(canInterruptTask(detail('investigating', [], [
     { id: 'old', stage: 'investigate', status: 'waiting_human', createdAt: '1' },

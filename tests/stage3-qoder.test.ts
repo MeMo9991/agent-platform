@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
-import type { ChildProcess } from 'node:child_process';
+import { execFileSync, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -26,18 +26,22 @@ test('Qoder reads edited investigate prompt text without a separate question pro
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('investigate prompt is read-only, avoids repeated searches and owns the question contract', () => {
-  const prompt = buildQoderSystemPrompt({ stage: 'investigate', mandate: { goal: 'Investigate' },
+test('investigate prompt bounds code reading and stops after verifying the primary path', () => {
+  const prompt = buildQoderSystemPrompt({ stage: 'investigate', outputProtocol: 1, mandate: { goal: 'Investigate' },
     workspace: { baseSha: 'a'.repeat(40) } } as Parameters<typeof buildQoderSystemPrompt>[0]);
   assert.match(prompt, /strictly read-only/);
-  assert.match(prompt, /Do not repeat the same tool call/);
-  assert.match(prompt, /"kind":"needs_input"/);
-  assert.match(prompt, /normal investigation conclusion/);
-  assert.match(prompt, /do not invoke external skills/);
+  assert.match(prompt, /Start with the smallest relevant range/);
+  assert.match(prompt, /Do not repeat the same tool call or reread an overlapping range/);
+  assert.match(prompt, /When the primary path and relevant rules are established, stop searching/);
+  assert.match(prompt, /Follow a shared caller only if/);
+  assert.match(prompt, /Reopen only decisions affected by the correction/i);
+  assert.match(prompt, /Do not invoke external skills unless/);
   assert.match(prompt, /frontier/);
   assert.match(prompt, /A question that depends on an unanswered question belongs to a later round/);
   assert.match(prompt, /actual human answers/);
-  assert.doesNotMatch(prompt, /First tool call|Invoke the `Skill` tool/);
+  assert.match(prompt, /replies like “A” using the paired question’s options/);
+  assert.equal(prompt.match(/"version":1,"kind":"needs_input"/g)?.length, 1);
+  assert.doesNotMatch(prompt, /iWork API|trace every caller/);
 });
 
 test('protocol v1 output contract is appended for every Qoder stage', () => {
@@ -52,22 +56,30 @@ test('protocol v1 output contract is appended for every Qoder stage', () => {
   }
 });
 
-test('develop prompt owns the question contract without a separate question.md', () => {
+test('develop prompt reuses the shared format and narrows revalidation to the change point', () => {
   const directory = mkdtempSync(join(tmpdir(), 'qoder-develop-prompt-'));
   try {
     writeFileSync(join(directory, 'system-prompt.md'), '{{mandate}}');
     writeFileSync(join(directory, 'develop.md'), 'Develop only');
+    writeFileSync(join(directory, 'worker-output.md'), 'Shared output');
     // A leftover empty question.md must not be loaded by any stage.
     writeFileSync(join(directory, 'question.md'), '');
     const request = { stage: 'develop', mandate: { goal: 'Develop' },
       workspace: { baseSha: 'a'.repeat(40) } } as Parameters<typeof buildQoderSystemPrompt>[0];
-    assert.match(buildQoderSystemPrompt(request, directory), /Develop only$/);
+    assert.match(buildQoderSystemPrompt(request, directory), /Develop only\nShared output$/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 
   const prompt = buildQoderSystemPrompt({ stage: 'develop', mandate: { goal: 'Develop' },
     workspace: { baseSha: 'a'.repeat(40) } } as Parameters<typeof buildQoderSystemPrompt>[0]);
-  assert.match(prompt, /"kind":"needs_input"/);
-  assert.match(prompt, /normal development result/);
+  assert.match(prompt, /Start at the change point identified by investigation/);
+  assert.match(prompt, /Widen the search only if/);
+  assert.match(prompt, /ask the blocking question.*before editing/);
+  assert.match(prompt, /Run existing checks only as needed/);
+  assert.match(prompt, /Add tests only if the task explicitly requests them or repository rules require them/);
+  assert.match(prompt, /Leave formal verification and review to their respective stages/);
+  assert.match(prompt, /A successful build alone does not prove the behavior works/);
+  assert.equal(prompt.match(/"version":1,"kind":"needs_input"/g)?.length, 1);
+  assert.doesNotMatch(prompt, /Ponytail|grilling/);
 });
 
 test('review prompt requires reviewer role and one raw JSON object', () => {
@@ -370,4 +382,48 @@ test('Qoder durable credits include resumed sessions, preserve zero and ignore m
       assert.equal(snapshot.kind !== 'unknown' && snapshot.usage, undefined);
     }
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('an explicit Skill selection provisions only its read-only tools in Qoder', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'qoder-selected-skill-'));
+  const name = 'cloudbom-db-assistant:cloudbom-sql-assistant';
+  const sourceSha = 'a'.repeat(40);
+  try {
+    const runner = createQoderRunner({ verified: true, launch(_command, args) {
+      assert.equal(args[args.indexOf('--plugin-dir') + 1], '/trusted/cloudbom');
+      assert.deepEqual(JSON.parse(args[args.indexOf('--mcp-config') + 1]!), {
+        mcpServers: { cloudbom_db: { command: 'python3', args: ['/trusted/cloudbom/server.py'] } },
+      });
+      assert.equal(args[args.indexOf('--allowed-tools') + 1], 'Read,Grep,Glob,Skill,mcp__cloudbom_db__*');
+      assert.match(args[args.indexOf('--append-system-prompt') + 1]!, /invoke the native Skill tool.*read-only MCP tools/);
+      assert.ok(args[args.indexOf('--append-system-prompt') + 1]!.includes(name));
+      throw new Error('Launch arguments verified');
+    } }, root, undefined, names => {
+      assert.deepEqual(names, [name]);
+      return { selected: [name], paths: [], pluginDirs: ['/trusted/cloudbom'], env: {},
+        servers: { cloudbom_db: { command: 'python3', args: ['/trusted/cloudbom/server.py'] } } };
+    });
+    const request = { taskId: 'task', runId: 'run', stage: 'investigate', repoKey: 'repo',
+      workspace: { repoKey: 'repo', path: root, baseSha: sourceSha }, selectedSkills: [name],
+      execution: { verified: true, runId: 'run', repoKey: 'repo', workspacePath: root, mode: 'read' },
+      input: { kind: 'task', runId: 'run', prompt: 'Read ontology', sourceEventIds: [] } } as Parameters<typeof runner.start>[0];
+    await assert.rejects(runner.start(request), /Launch arguments verified/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('iWork MCP serves only bounded read operations for SIT and UAT', () => {
+  const root = mkdtempSync(join(tmpdir(), 'qoder-iwork-tools-'));
+  try {
+    writeFileSync(join(root, 'k8s-log-fetch.js'), 'console.log(JSON.stringify(process.argv.slice(2)))');
+    const request = (id: number, environment: string, keyword: string) => JSON.stringify({
+      jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'fetch_logs', arguments: { environment, service: 'bommgmt', keyword } },
+    });
+    const output = execFileSync(process.execPath, ['src/agent/worker/agents/qoder-iwork.mjs', root], {
+      input: [request(1, 'sit', 'test error'), request(2, 'prod', 'test error'), request(3, 'sit', '${unsafe}')].join('\n') + '\n',
+      env: { TMPDIR: root }, encoding: 'utf8',
+    }).trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(JSON.parse(output[0].result.content[0].text), ['sit', 'bommgmt', 'test error']);
+    assert.equal(output[1].result.isError, true);
+    assert.equal(output[2].result.isError, true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

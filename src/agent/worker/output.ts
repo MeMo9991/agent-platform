@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { functionalVerificationEvidence, reviewEvidence, type Run } from './model.js';
+import { investigationVerdict, functionalVerificationEvidence, reviewEvidence, type Run } from './model.js';
 
 const text = z.string().trim().min(1).refine(value => Buffer.byteLength(value, 'utf8') <= 8192,
   'Worker text exceeds 8 KiB');
@@ -12,13 +12,14 @@ export type WorkerOutcome = z.infer<typeof workerOutcome>;
 export const workerReport = z.strictObject({ summary: text,
   evidence: z.array(text).optional(), decisions: z.array(text).optional(),
   assumptions: z.array(text).optional(), proposedChanges: z.array(text).optional() });
+export const investigationReport = workerReport.extend({ verdict: investigationVerdict });
 export type OutputContext = { stage: Run['stage']; protocol?: 1 };
 export type WorkerOutputAdapter = (raw: string, context: OutputContext) => unknown;
 
 export function renderWorkerReport(outcome: WorkerOutcome): string {
   if (outcome.kind === 'needs_input') return outcome.prompt;
   if (outcome.kind === 'failed') return outcome.reason;
-  const report = workerReport.parse(outcome.report);
+  const report = workerReport.extend({ verdict: investigationVerdict.optional() }).parse(outcome.report);
   const sections: [string, string[] | undefined][] = [
     ['代码证据', report.evidence], ['已确认决定', report.decisions],
     ['待验证假设', report.assumptions], ['修改说明', report.proposedChanges],
@@ -79,13 +80,13 @@ function grillingPrompt(raw: string): string | undefined {
   return undefined;
 }
 
-export function validateWorkerOutcome(value: unknown, stage: Run['stage']): WorkerOutcome {
+export function validateWorkerOutcome(value: unknown, stage: Run['stage'], legacy = false): WorkerOutcome {
   const outcome = workerOutcome.parse(value);
   if (outcome.kind === 'needs_input' && !['investigate', 'develop'].includes(stage))
     throw new Error(`Worker questions are unsupported in stage ${stage}`);
   if (outcome.kind === 'completed') {
     const schema = stage === 'review' ? reviewEvidence : stage === 'functional_verify'
-      ? functionalVerificationEvidence : workerReport;
+      ? functionalVerificationEvidence : stage === 'investigate' && !legacy ? investigationReport : workerReport;
     return { ...outcome, report: schema.parse(outcome.report) };
   }
   return outcome;
@@ -109,7 +110,7 @@ export function parseWorkerOutput(raw: string, context: OutputContext,
   if (prompt) return { outcome: validateWorkerOutcome({ version: 1, kind: 'needs_input', prompt }, context.stage), format: 'legacy' };
   const report = context.stage === 'review' ? parseReviewOutput(raw)
     : context.stage === 'functional_verify' ? value : { summary: raw.trim() };
-  return { outcome: validateWorkerOutcome({ version: 1, kind: 'completed', report }, context.stage), format: 'legacy' };
+  return { outcome: validateWorkerOutcome({ version: 1, kind: 'completed', report }, context.stage, true), format: 'legacy' };
 }
 
 export function parseReviewOutput(summary: string): z.infer<typeof reviewEvidence> {
