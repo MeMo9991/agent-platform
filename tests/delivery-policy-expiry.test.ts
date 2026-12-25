@@ -19,7 +19,7 @@ for (const expiresBefore of ['push', 'create', 'external-approval', 'never'] as 
     let approvals = 0;
     let checkingExternalApproval = false;
     try {
-      store.saveTask({ id: 'task', repoKey: 'repo', title: 'Fix', scope: 'Fix', state: 'ready_to_merge',
+      store.saveTask({ id: 'task', repoKey: 'repo', title: 'Fix', scope: 'Fix', state: 'submitting_pr',
         iteration: 1, priority: 0, baseRef: baseSha, createdAt: at, updatedAt: at,
         mandate: { sourceEventId: 'event', repoKey: 'repo', goal: 'Fix', allowedActions: ['investigate'],
           maxAutoRisk: 'low', policyVersion: 'p1', authority: { kind: 'trusted_rule', ruleRef: 'test' } } });

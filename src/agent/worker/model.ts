@@ -1,10 +1,12 @@
 import { z } from 'zod';
+import { selectedSkills } from '../../event/model.js';
 import { id, timestamp } from '../../shared/model.js';
 import { mandate } from '../task/model.js';
 import { loadedSkill, skillRef } from '../../skills/model.js';
 import type { WorkerOutputAdapter } from './output.js';
 
 export const runStage = z.enum(['investigate', 'develop', 'verify', 'functional_verify', 'review', 'release_prepare']);
+export const investigationVerdict = z.enum(['change_required', 'no_change_required']);
 export const runStatus = z.enum(['queued', 'running', 'waiting_human', 'paused', 'succeeded', 'failed', 'cancelled', 'completed']);
 export const agentUsage = z.discriminatedUnion('kind', [z.object({ kind: z.literal('unknown') }),
   z.object({ kind: z.literal('actual'), inputTokens: z.number().nonnegative(), outputTokens: z.number().nonnegative() }),
@@ -28,6 +30,7 @@ export const run = z.object({ id, taskId: id, iteration: z.number().int().positi
   processTerminationUnconfirmed: z.boolean().optional(),
   questionTerminationVerified: z.boolean().optional(),
   outputProtocol: z.literal(1).optional(),
+  investigationVerdict: investigationVerdict.optional(),
   usage: agentUsage.optional(), resultRef: id.optional(), createdAt: timestamp,
   startedAt: timestamp.optional(), endedAt: timestamp.optional() })
   .refine(value => !value.skillRef || value.skillRef.stage === value.stage, 'Run and SkillRef stages must match')
@@ -72,6 +75,7 @@ export const agentEvent = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('handback'), runId: id, eventId: id, reason: id }),
   z.object({ kind: z.literal('result'), runId: id, status: z.enum(['succeeded', 'failed']), exitCode: z.number().int().nullable(),
     resultRef: id.optional(), error: z.string().max(2048).optional(),
+    investigationVerdict: investigationVerdict.optional(),
     development: developmentEvidence.optional(), verification: verificationEvidence.optional(),
     functionalVerification: functionalVerificationEvidence.optional(), review: reviewEvidence.optional() }),
   z.object({ kind: z.literal('usage'), runId: id, usage: agentUsage }),
@@ -86,7 +90,7 @@ export const agentSnapshot = z.discriminatedUnion('kind', [
 ]);
 export const runRequest = z.object({ taskId: id, runId: id, stage: runStage, outputProtocol: z.literal(1).optional(), mandate, repoKey: id,
   workspace: workspaceRef, input: agentInput, skill: loadedSkill.optional(), execution: executionAttestation,
-  attachmentPaths: z.array(id).optional(),
+  attachmentPaths: z.array(id).optional(), selectedSkills: selectedSkills.optional(),
   timeoutMs: z.number().int().positive() });
 export type AgentInput = z.infer<typeof agentInput>;
 export type AgentEvent = z.infer<typeof agentEvent>;

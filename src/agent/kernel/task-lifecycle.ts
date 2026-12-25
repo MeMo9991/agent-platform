@@ -80,10 +80,10 @@ export function planExplicitReopen(task: Task, approvalId: string, agentKind: st
 }
 
 export function planManualReopen(task: Task, eventId: string, recordId: string, agentKind: string,
-  { at, actor }: Context, approvalRequired = false) {
-  if (!continuationReopenStates.has(task.state)) throw new Error('Task cannot start a new investigation now');
+  { at, actor }: Context, approvalRequired = false, baseRef?: string) {
+  if (task.state !== 'paused' && !continuationReopenStates.has(task.state)) throw new Error('Task cannot start a new investigation now');
   const next: Task = { ...task, state: approvalRequired ? 'waiting_human' : 'queued',
-    iteration: task.iteration + 1, baseRef: undefined, updatedAt: at,
+    iteration: task.iteration + 1, baseRef, updatedAt: at,
     mandate: { ...task.mandate, sourceEventId: eventId, allowedActions: ['investigate'], maxAutoRisk: 'low',
       authority: { kind: 'human_approval', approvalRef: recordId } } };
   return { task: next,
@@ -96,6 +96,7 @@ export function planManualReopen(task: Task, eventId: string, recordId: string, 
 export function taskStopStateReason(state: TaskState, command: StopAction): string | undefined {
   if (command === 'cancel') return canTransitionTask(state, 'cancelled') ? undefined : 'Task cannot be cancelled now';
   if (command === 'complete') return canTransitionTask(state, 'closed') ? undefined : 'Task cannot be marked complete now';
+  if (command === 'pause' && ['verifying', 'reviewing', 'submitting_pr', 'submitted', 'blocked', 'failed'].includes(state)) return;
   if (!['queued', 'investigating', 'developing', 'waiting_human'].includes(state))
     return 'Task cannot be paused or taken over now';
 }
@@ -113,8 +114,8 @@ type LifecycleAction =
   | { kind: 'termination_confirmed'; requestReview: boolean }
   | { kind: 'task_retried'; previous: Run; idempotencyKey: string; stage: Run['stage']; commitSha?: string; repeatReview: boolean }
   | { kind: 'takeover_completed'; disposition: 'resume' | 'cancel'; idempotencyKey: string; previous?: Run; commitSha?: string }
-  | { kind: 'investigation_transferred' | 'delivery_waiting' |
-      'functional_review_requested' | 'merge_confirmed' | 'external_merge_confirmed' };
+  | { kind: 'investigation_transferred' | 'delivery_waiting' | 'approval_rejected' |
+      'functional_review_requested' | 'pr_submitted' | 'merge_confirmed' | 'external_merge_confirmed' };
 
 function planLifecycle(task: Task, action: LifecycleAction, { at, reason }: Context): Plan {
   const transition = (state: TaskState, fallback: string): readonly Transition[] =>
@@ -131,7 +132,7 @@ function planLifecycle(task: Task, action: LifecycleAction, { at, reason }: Cont
       if (task.state !== 'waiting_human') throw new Error('Task is not waiting for approval');
       const { request, agentKind, idempotencyKey } = action;
       if (request.kind === 'manual_delivery') return {};
-      if (request.kind === 'action') return { transitions: transition('ready_to_merge', 'Approved code-host action') };
+      if (request.kind === 'action') return { transitions: transition(request.action === 'open_pr' ? 'submitting_pr' : 'submitted', 'Approved code-host action') };
       if (request.kind === 'edit_policy') return { transitions: transition('developing', '开发前策略审批通过'),
         run: queueForSignal(task, 'develop', request.id, agentKind, at) };
       if (request.kind === 'continue' || request.kind === 'functional_review') {
@@ -142,10 +143,14 @@ function planLifecycle(task: Task, action: LifecycleAction, { at, reason }: Cont
           requestKey: `${request.kind === 'continue' ? 'policy' : 'functional-review'}:${idempotencyKey}` }, at) };
       }
       if (request.proposedMandate.allowedActions.some(value => value === 'open_pr' || value === 'merge'))
-        return { transitions: transition('ready_to_merge', 'Approved code-host scope') };
+        return request.proposedMandate.allowedActions.includes('merge')
+          ? { transitions: transition('submitted', 'Approved code-host scope') } : {};
       return { transitions: transition('developing', 'Approved edit scope'),
         run: queueForSignal(task, 'develop', request.id, agentKind, at) };
     }
+    case 'approval_rejected':
+      if (task.state !== 'waiting_human') throw new Error('Task is not waiting for approval');
+      return { transitions: transition('blocked', '审批被驳回') };
     case 'answer_saved': {
       const { run } = action;
       if (run.status !== 'waiting_human' || (run.stage !== 'investigate' && run.stage !== 'develop'))
@@ -186,7 +191,8 @@ function planLifecycle(task: Task, action: LifecycleAction, { at, reason }: Cont
       return {
         transitions: state && state !== task.state ? transition(state, decision.reason ?? `Agent ${event.kind}`) : undefined,
         replace: result && changeRun(run, { ...release, status: state === 'failed' || state === 'blocked' ? 'failed' : result.status,
-          resultRef: result.resultRef, commitSha: result.development?.commitSha ?? run.commitSha, endedAt: at }),
+          resultRef: result.resultRef, investigationVerdict: run.stage === 'investigate' ? result.investigationVerdict : undefined,
+          commitSha: result.development?.commitSha ?? run.commitSha, endedAt: at }),
         run: queueStage ? queueRun(task, { stage: queueStage, agentKind, priority: run.priority, commitSha,
           requestKey: `${task.id}:${task.iteration}:${queueStage}:${run.id}` }, at) : undefined,
       };
@@ -228,16 +234,19 @@ function planLifecycle(task: Task, action: LifecycleAction, { at, reason }: Cont
     case 'functional_review_requested':
       return task.state !== 'waiting_human' ? { transitions: transition('waiting_human', 'Functional review requested') } : {};
     case 'delivery_waiting':
-      if (task.state !== 'ready_to_merge') throw new Error('Task is not ready for delivery');
-      return { transitions: transition('waiting_human', 'Delivery requires a human decision') };
+      if (!['submitting_pr', 'submitted', 'waiting_human', 'paused', 'blocked'].includes(task.state)) throw new Error('Task is not ready for delivery');
+      return task.state === 'waiting_human' ? {} : { transitions: transition('waiting_human', 'Delivery requires a human decision') };
+    case 'pr_submitted':
+      if (task.state !== 'submitting_pr') throw new Error('Task is not submitting a PR/MR');
+      return { transitions: transition('submitted', 'PR/MR 提交成功') };
     case 'external_merge_confirmed':
-      if (task.state !== 'ready_to_merge') throw new Error('Task is not ready for the external merge observation');
+      if (task.state !== 'submitted') throw new Error('Task is not ready for the external merge observation');
       return { transitions: [
         { state: 'merging', reason: 'Code-host merge evidence verified' },
         { state: 'merged', reason: 'Merge outside the platform confirmed; no release authorized' },
       ] };
     case 'merge_confirmed':
-      if (task.state !== 'ready_to_merge') throw new Error('Task is not ready for the merge receipt');
+      if (task.state !== 'submitted') throw new Error('Task is not ready for the merge receipt');
       return { transitions: [
         { state: 'merging', reason: 'Platform merge receipt verified' },
         { state: 'merged', reason: 'Platform confirmed merged commit' },
@@ -253,22 +262,26 @@ export function applyTaskLifecycle(store: TaskLifecycleStore, expected: Task, ac
         (context.expectedVersion !== undefined && store.taskVersion(task.id) !== context.expectedVersion))
       throw new Error('Task state, iteration or version changed before applying the lifecycle action');
     const { transitions = [], replace, run } = planLifecycle(task, action, context);
+    const lifecycleAction = action.kind === 'worker_advanced' && action.decision.investigationNoChange
+      ? 'investigation_no_change' : action.kind;
     let state = task.state;
     for (const step of transitions) {
-      if (!canTransitionTask(state, step.state)) throw new Error(`Invalid task transition ${state} -> ${step.state}`);
+      if (!canTransitionTask(state, step.state, lifecycleAction)) throw new Error(`Invalid task transition ${state} -> ${step.state}`);
       state = step.state;
     }
     if ('run' in action && action.run) {
       const expectedRun = action.run;
       const current = store.getRun(expectedRun.id);
-      if (!current || current.taskId !== task.id || current.iteration !== task.iteration ||
+      const priorTermination = action.kind === 'termination_observed' && current?.status === 'paused' &&
+        current.processTerminationUnconfirmed && current.iteration < task.iteration;
+      if (!current || current.taskId !== task.id || (current.iteration !== task.iteration && !priorTermination) ||
           current.stage !== expectedRun.stage || current.status !== expectedRun.status || current.attempt !== expectedRun.attempt ||
           current.workerId !== expectedRun.workerId || current.sessionId !== expectedRun.sessionId)
         throw new Error('Run changed before applying the lifecycle action');
     }
     if (replace) store.replaceRun(replace.after, replace.before.status);
     for (const step of transitions)
-      store.saveTransition(task.id, step.state, step.reason, context.at, randomUUID(), context.actor, action.kind);
+      store.saveTransition(task.id, step.state, step.reason, context.at, randomUUID(), context.actor, lifecycleAction);
     if (run) store.saveRun(run);
   });
 }

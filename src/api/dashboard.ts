@@ -1,3 +1,5 @@
+import { selectedSkills } from '../event/model.js';
+import type { QoderSkill } from '../agent/worker/agents/qoder-skills.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -27,7 +29,7 @@ import { readTaskResolutions } from './task-resolutions.js';
 
 const submit = z.object({ projectKey: z.string().min(1).optional(), repoKey: z.string().min(1).optional(),
   body: z.string().trim().min(1).max(20_000),
-  idempotencyKey: z.string().min(1).max(200), images: z.array(z.object({ data: z.string(), mimeType: z.string() })).max(2).default([]) }).strict();
+  idempotencyKey: z.string().min(1).max(200), skills: selectedSkills.default([]), images: z.array(z.object({ data: z.string(), mimeType: z.string() })).max(2).default([]) }).strict();
 const decision = z.object({ expectedVersion: z.number().int().positive(), value: z.record(z.string(), z.unknown()) }).strict();
 const allowedImageTypes: Record<string, string> = { 'image/png': '89504e470d0a1a0a',
   'image/jpeg': 'ffd8ff', 'image/gif': '47494638', 'image/webp': '52494646' };
@@ -110,13 +112,15 @@ function safeRecord(record: Record<string, unknown>, evidenceRoot: string, store
       ? (record[key] as unknown[]).map(value => typeof value === 'string' ? safeText(value) : '')
       : ['content', 'command', 'postCheckError', 'reason', 'changeTitle'].includes(key) && typeof record[key] === 'string'
         ? safeText(record[key] as string) : record[key];
+  if (record.kind === 'manual_reopen' && typeof record.nextIteration === 'number')
+    selected.nextIteration = record.nextIteration;
   if (record.kind === 'approval_request' && record.request && typeof record.request === 'object') {
     const request = record.request as Record<string, unknown>;
     const proposed = request.proposedMandate as Record<string, unknown> | undefined;
     selected.request = { id: request.id, kind: request.kind, runId: request.runId, sourceSha: request.sourceSha,
-      verificationSkipped: request.verificationSkipped,
+      iteration: request.iteration, verificationSkipped: request.verificationSkipped,
       action: request.action, targetBranch: request.targetBranch, targetSha: request.targetSha,
-      changeRef: request.changeRef, reviewRecordId: request.reviewRecordId, policyVersion: request.policyVersion,
+      changeRef: request.changeRef, reviewRecordId: request.reviewRecordId, developmentRecordId: request.developmentRecordId, policyVersion: request.policyVersion,
       reason: typeof request.reason === 'string' ? safeText(request.reason) : undefined,
       proposedMandate: proposed ? { allowedActions: proposed.allowedActions, maxAutoRisk: proposed.maxAutoRisk } : undefined };
     if (record.status === 'open' && request.kind === 'action' && request.action === 'open_pr') {
@@ -130,12 +134,13 @@ function safeRecord(record: Record<string, unknown>, evidenceRoot: string, store
           AND json_extract(a.payload_json,'$.decision')='approve' AND a.at<=?
           AND json_extract(r.payload_json,'$.request.sourceSha') IS ?
           AND json_extract(r.payload_json,'$.request.reviewRecordId') IS ?
+          AND json_extract(r.payload_json,'$.request.developmentRecordId') IS ?
           AND json_extract(r.payload_json,'$.request.iteration') IS ?
           AND json_extract(r.payload_json,'$.request.policyVersion') IS ?
           AND json_extract(r.payload_json,'$.request.targetBranch') IS ?
           AND json_extract(r.payload_json,'$.request.targetSha')<>?
         ORDER BY a.at DESC,a.id DESC LIMIT 1`).get(String(record.taskId), String(record.at),
-          request.sourceSha as string, request.reviewRecordId as string ?? null,
+          request.sourceSha as string, request.reviewRecordId as string ?? null, request.developmentRecordId as string ?? null,
           request.iteration as number ?? null, request.policyVersion as string,
           request.targetBranch as string, request.targetSha as string);
       if (previous && typeof previous.targetSha === 'string') selected.reapproval = {
@@ -221,6 +226,7 @@ function safeEvent(store: SqliteStore, id: string, sourceRepoKeys: Readonly<Reco
     supersededBy = next;
   }
   return { ...publicEvent, supersededBy, allowedRepoKeys: sourceRepoKeys[event.sourceId],
+    skills: selectedSkills.safeParse(metaData.skills).data,
     repositorySelection: ['repository-name', 'file-name', 'default'].includes(String(metaData.repositorySelection))
       ? metaData.repositorySelection : undefined,
     taskId: linkedTaskId(store, id), attachments: attachments.map(item => ({ id: item.id, kind: item.kind,
@@ -265,6 +271,7 @@ export type DashboardOptions = { actorId: string; repoKeys: readonly string[];
   investigationApprovalSources?: ReadonlySet<string>;
   imageDirectory: string; attachmentReaders: Readonly<Record<string, AttachmentReader>>;
   workerCapacity?: number;
+  qoderSkills?: () => Promise<QoderSkill[]>;
   workerKinds?: readonly string[];
   evidenceRoot?: string; takeoverEvidence?: TakeoverEvidencePorts; settingsPaths?: SettingsPaths;
   settingsSnapshot?: SettingsSnapshot;
@@ -288,6 +295,9 @@ export async function handleDashboard(request: IncomingMessage, response: Server
           ({ projectKey, repoKeys: group.repoKeys, defaultRepoKey: group.defaultRepoKey })),
         manualCloneRoot: options.manualCloneRoot,
         writableRepoKeys: options.writableRepoKeys ?? [] }); return true;
+    }
+    if (request.method === 'GET' && path === '/api/qoder/skills') {
+      send(response, 200, await options.qoderSkills?.() ?? []); return true;
     }
     if (path === '/api/settings' && request.method === 'GET') {
       if (!options.settingsPaths) throw new Error('Settings are unavailable');
@@ -359,7 +369,7 @@ export async function handleDashboard(request: IncomingMessage, response: Server
       const activeRuns = store.db.prepare(`SELECT r.id, r.task_id AS taskId, r.stage, t.title, t.repo_key AS repoKey, t.updated_at AS taskUpdatedAt
         FROM run r JOIN task t ON t.id=r.task_id AND t.iteration=r.iteration WHERE r.status=?${inPeriod(taskPeriod)}
         ORDER BY r.priority DESC,r.created_at,r.id LIMIT ? OFFSET ?`);
-      const completed = store.db.prepare(`SELECT t.id FROM task t WHERE state IN ('closed','merged','released')${inPeriod(taskPeriod)}
+      const completed = store.db.prepare(`SELECT t.id FROM task t WHERE state IN ('submitted','closed','merged','released')${inPeriod(taskPeriod)}
         ORDER BY updated_at DESC,id LIMIT ? OFFSET ?`)
         .all(...range, limit, offset).map(row => safeTask(store, String(row.id)));
       const notices = (options.agentLinks ?? []).filter(agent => !agent.linked && (!range.length
@@ -529,7 +539,9 @@ export async function handleDashboard(request: IncomingMessage, response: Server
       const ciWork = store.latestDeliveryWork(id, 'ci');
       const mergeIntent = merge?.result === 'manual_ready' ? store.latestDeliveryEffect(id, 'merge')?.request : undefined;
       const mergeWork = merge && { ...merge, changeId: mergeIntent?.changeId, targetSha: mergeIntent?.targetSha };
+      const openPrSource = store.openPrSource(id);
       send(response, 200, { task, runs, records, events, deliveryWork, mergeWork, ciWork,
+        openPrSource, manualPrApprovalAvailable: store.canPrepareManualPr(id),
         ciStatus: readCiStatus(store, task), stopCommand: stop && {
         id: stop.id, kind: stop.command.kind, status: stop.status, reason: stop.reason, version: stop.version } }); return true;
     }
@@ -600,6 +612,12 @@ export async function handleDashboard(request: IncomingMessage, response: Server
       const rawInput = await readBody(request);
       const feedbackInput = feedbackMatch ? submit.extend({ expectedVersion: z.number().int().positive() }).parse(rawInput) : undefined;
       const input = feedbackInput ?? submit.parse(rawInput);
+      const skills = [...new Set(input.skills)];
+      if (skills.length) {
+        const available = await options.qoderSkills?.() ?? [];
+        if (skills.some(name => !available.some(skill => skill.name === name && skill.available)))
+          throw new Error('Selected Qoder Skill is unavailable');
+      }
       const feedbackTask = feedbackMatch ? store.getTask(decodeURIComponent(feedbackMatch[1]!)) : undefined;
       if (feedbackMatch && !feedbackTask) { send(response, 404, { error: 'Task not found' }); return true; }
       if (feedbackTask && input.repoKey !== feedbackTask.repoKey) throw new Error('Feedback repository must match the original Task');
@@ -614,7 +632,7 @@ export async function handleDashboard(request: IncomingMessage, response: Server
       const created: string[] = [];
       try {
         const images = input.images.map(image => ({ bytes: imageBytes(image.data, image.mimeType), mimeType: image.mimeType }));
-        const digest = createHash('sha256').update(JSON.stringify([...(feedbackTask ? [feedbackTask.id] : []), repoKey, input.body,
+        const digest = createHash('sha256').update(JSON.stringify([...(feedbackTask ? [feedbackTask.id] : []), repoKey, input.body, ...(skills.length ? [skills] : []),
           images.map(image => [image.mimeType, createHash('sha256').update(image.bytes).digest('hex')])])).digest('hex');
         const attachments = images.map(image => {
           const bytes = image.bytes;
@@ -630,14 +648,14 @@ export async function handleDashboard(request: IncomingMessage, response: Server
             actorId: options.actorId, idempotencyKey: input.idempotencyKey,
             event: { sourceId, externalId: `${options.actorId}:${input.idempotencyKey}`, revision: '1',
               kind: 'manual_task_feedback', title: input.body.split('\n')[0]!.slice(0, 200), body: input.body,
-              repoKey, attachments, metaData: { contentDigest: digest } } });
+              repoKey, attachments, metaData: { contentDigest: digest, ...(skills.length ? { skills } : {}) } } });
           if (result.duplicate) for (const path of created) rmSync(path, { force: true });
           send(response, 200, { ...result, status: 'done' }); return true;
         }
-        const result = await createEventIngress(store, { [sourceId]: ['contentDigest'] }).accept({ sourceId,
+        const result = await createEventIngress(store, { [sourceId]: ['contentDigest', 'skills'] }).accept({ sourceId,
           externalId: `${options.actorId}:${input.idempotencyKey}`, revision: '1', kind: 'manual_task',
           title: input.body.split('\n')[0]!.slice(0, 200), body: input.body, repoKey,
-          attachments, metaData: { contentDigest: digest } });
+          attachments, metaData: { contentDigest: digest, ...(skills.length ? { skills } : {}) } });
         if (result.duplicate && store.get(result.eventId)?.metaData.contentDigest !== digest)
           throw new Error('Idempotency key belongs to another submission');
         if (result.duplicate) for (const path of created) rmSync(path, { force: true });

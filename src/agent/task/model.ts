@@ -18,7 +18,7 @@ export const mandate = z.object({ sourceEventId: id, repoKey: id, goal: id, allo
 });
 export type TaskMandate = z.infer<typeof mandate>;
 export const taskState = z.enum(['new', 'triaged', 'queued', 'investigating', 'developing', 'verifying', 'reviewing',
-  'ready_to_merge', 'merging', 'merged', 'release_pending', 'releasing', 'released', 'closed',
+  'submitting_pr', 'submitted', 'merging', 'merged', 'release_pending', 'releasing', 'released', 'closed',
   'waiting_human', 'paused', 'blocked', 'failed', 'cancelled']);
 export type TaskState = z.infer<typeof taskState>;
 export const task = z.object({ id, originEventId: id.optional(), repoKey: id, title: id, scope: id, mandate,
@@ -30,6 +30,7 @@ export const subscription = z.object({ taskId: id, sourceId: id, targetKind: z.e
   targetKey: id, mode: z.enum(['handle', 'context']) });
 export type Subscription = z.infer<typeof subscription>;
 const recordBase = z.object({ id, taskId: id, runId: id.optional(), eventId: id.optional(), at: timestamp });
+const historicalTaskState = z.union([taskState, z.literal('ready_to_merge')]);
 // Legacy record schemas keep existing task history readable; no commands produce them.
 const reviewResolutionRecord = recordBase.extend({ kind: z.literal('review_resolution'), reviewRecordId: id,
   findingIndex: z.number().int().nonnegative(), subjectSha: id,
@@ -68,11 +69,11 @@ export const taskRecord = z.discriminatedUnion('kind', [
   recordBase.extend({ kind: z.literal('reopen'), relatedTaskId: id, evidenceRunId: id,
     evidenceRecordId: id, finding: z.enum(['original_defect_reproduced', 'prior_fix_caused_defect']),
     reviewedSha: id, previousIteration: z.number().int().positive(), nextIteration: z.number().int().positive(),
-    previousState: taskState, previousUpdatedAt: timestamp, previousBaseSha: id.optional(), idempotencyKey: id,
+    previousState: historicalTaskState, previousUpdatedAt: timestamp, previousBaseSha: id.optional(), idempotencyKey: id,
     actor: actorRef.extend({ kind: z.literal('human') }), reason: id }),
-  recordBase.extend({ kind: z.literal('manual_reopen'), eventId: id,
+  recordBase.extend({ kind: z.literal('manual_reopen'), eventId: id, sourceRunId: id.optional(),
     previousIteration: z.number().int().positive(), nextIteration: z.number().int().positive(),
-    expectedVersion: z.number().int().positive(), previousState: taskState,
+    expectedVersion: z.number().int().positive(), previousState: historicalTaskState,
     idempotencyKey: id, actor: actorRef.extend({ kind: z.literal('human') }), reason: id }),
   recordBase.extend({ kind: z.literal('reopen_transfer'), targetTaskId: id, reopeningRecordId: id,
     evidenceRunId: id }),
@@ -119,7 +120,7 @@ export const taskRecord = z.discriminatedUnion('kind', [
       merged: z.boolean(), mergedSha: id.optional() }).optional(),
     resolution: z.object({ actorId: id, at: timestamp, reason: id.max(2000), evidence: id.max(2000) }).optional() }),
   recordBase.extend({ kind: z.literal('release'), environment: id, version: id, status: z.enum(['pending', 'succeeded', 'failed']) }),
-  recordBase.extend({ kind: z.literal('state_change'), from: taskState, to: taskState, reason: id, actor: actorRef,
+  recordBase.extend({ kind: z.literal('state_change'), from: historicalTaskState, to: historicalTaskState, reason: id, actor: actorRef,
     lifecycleAction: id.optional(), evidenceRefs: z.array(evidenceRef).optional() }),
 ]);
 export type TaskRecord = z.infer<typeof taskRecord>;

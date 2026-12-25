@@ -1,12 +1,49 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync, execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { dirname, resolve } from 'node:path';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { createMacSandboxProfile, createMacQoderRuntime } from '../src/agent/worker/mac-sandbox.js';
 import { createQoderRunner } from '../src/agent/worker/agents/qoder.js';
+import { selectedQoderSkills } from '../src/agent/worker/agents/qoder-skills.js';
+
+for (const installation of ['directory', 'symlink'] as const) {
+  test(`iWork ${installation} installation builds a read profile without expanding write permissions`, async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'agent-iwork-profile-')));
+    const home = join(root, 'home');
+    const qoder = join(home, '.qoder-cn');
+    const installedSkill = join(qoder, 'skills', 'iwork-api');
+    const skill = installation === 'symlink' ? join(home, 'external-skills', 'iwork-api') : installedSkill;
+    const workspace = join(root, 'clone');
+    const temporary = join(root, 'temporary');
+    const link = join(home, '.local', 'bin');
+    try {
+      for (const path of [dirname(installedSkill), skill, workspace, temporary, link]) mkdirSync(path, { recursive: true });
+      writeFileSync(join(skill, 'SKILL.md'), 'Read-only iWork fixture');
+      if (installation === 'symlink') symlinkSync(skill, installedSkill, 'dir');
+      const plan = selectedQoderSkills(['iwork-api'], home);
+      assert.equal(plan.paths[0], skill);
+      const input = { workspacePath: workspace, temporaryPath: temporary, qoderConfigPath: qoder,
+        qoderLinkDirectory: link, homePath: home, mode: 'read' as const };
+      const { profile } = await createMacSandboxProfile({ ...input, extraReadPaths: plan.paths });
+      const baseline = await createMacSandboxProfile({ ...input, extraReadPaths: plan.paths.slice(1) });
+      assert.equal(profile.split('\n').find(line => line.startsWith('(deny file-write*')),
+        baseline.profile.split('\n').find(line => line.startsWith('(deny file-write*')));
+      if (installation === 'directory') {
+        assert.equal(profile, baseline.profile);
+        await assert.rejects(createMacSandboxProfile({ ...input, mode: 'write', extraReadPaths: plan.paths }), /overlap/);
+        await assert.rejects(createMacSandboxProfile({ ...input, extraWritePaths: [skill] }), /overlap/);
+      } else {
+        assert.ok(profile.includes(`(require-not (subpath ${JSON.stringify(skill)}))`));
+        assert.ok(!baseline.profile.includes(`(require-not (subpath ${JSON.stringify(skill)}))`));
+      }
+      for (const path of [home, workspace, root])
+        await assert.rejects(createMacSandboxProfile({ ...input, extraReadPaths: [path] }), /overlap/);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
 
 test('macOS sandbox limits read and write paths for each Run mode',
   { skip: process.platform !== 'darwin' }, async () => {

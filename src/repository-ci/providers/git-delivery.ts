@@ -49,9 +49,10 @@ export const gitDelivery: DeliveryGit = {
       { cwd, maxBuffer: 10 * 1024 * 1024 })).stdout;
     return { changed, diff };
   },
-  async pushBranch(repo, cwd, sourceSha, branch) {
+  async pushBranch(repo, cwd, sourceSha, branch, previousSha) {
+    if (previousSha) await git('git', ['merge-base', '--is-ancestor', previousSha, sourceSha], { cwd });
     await authenticatedGit(repo, cwd, ['push', '--porcelain',
-      `--force-with-lease=refs/heads/${branch}:`,
+      `--force-with-lease=refs/heads/${branch}:${previousSha ?? ''}`,
       `${repo.hostUrl}/${repo.projectRef}.git`, `${sourceSha}:refs/heads/${branch}`]);
   },
 };

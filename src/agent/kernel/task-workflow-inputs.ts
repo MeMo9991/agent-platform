@@ -32,11 +32,13 @@ export interface TaskWorkflowStore extends Pick<EventLoopStore, 'commitRoute' | 
     to: 'delivered' | 'handled' | 'uncertain' | 'handback'): void;
   handbackEvent(taskId: string, eventId: string, reason: string): void;
   saveApprovalRequest(input: z.infer<typeof approvalRequest>): void;
+  enqueueApprovedPr(taskId: string, expectedVersion: number): string | undefined;
   recordAnswer(input: z.infer<typeof answer>): { task: Task; run: Run } | undefined;
   get(id: string): SourceEvent | undefined;
   claimHumanRoute(eventId: string): void;
   auditHumanRoute(eventId: string, decision: RouteDecision,
     value: z.infer<typeof routeReviewDecision>, taskId: string | undefined): void;
+  manualFeedbackForIteration(taskId: string, iteration: number): Extract<TaskRecord, { kind: 'manual_reopen' }> | undefined;
   getRecord(id: string): TaskRecord | undefined;
   openQuestionForRun(runId: string): TaskRecord | undefined;
   hasPendingInput(taskId: string): boolean;
@@ -223,6 +225,12 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
       const run = store.getRun(signal.runId);
       const task = store.getTask(signal.taskId);
       if (!run || !task) throw new Error('Recovery Task or Run is missing');
+      if (run.taskId === task.id && run.iteration < task.iteration && run.status === 'paused' && run.processTerminationUnconfirmed) {
+        if (signal.observation.kind === 'unknown') return;
+        if (!run.sessionId || run.sessionId !== signal.observation.sessionId) throw new Error('Recovery Session does not match the Run');
+        applyTaskLifecycle(store, task, { kind: 'termination_observed', run }, { at: new Date().toISOString(), actor });
+        return;
+      }
       const decision = decideRunRecovery(task, run, signal.observation, !!store.openQuestionForRun(run.id));
       if (decision === 'keep_paused') return;
       if (decision === 'pause') {
@@ -256,6 +264,7 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
           error: signal.observation.error,
           development: signal.observation.development, verification: signal.observation.verification,
           functionalVerification: signal.observation.functionalVerification,
+          investigationVerdict: signal.observation.investigationVerdict,
           review: signal.observation.review } });
     },
     answerQuestion(taskId, value) {
@@ -276,7 +285,8 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
       if (!request || store.getTask(request.taskId)?.mandate.policyVersion !== policyVersion)
         throw new Error('Approval policy is stale');
       store.transaction(() => {
-        if (!store.approvalByKey(value.idempotencyKey) && request.kind === 'approval_request') {
+        const prior = store.approvalByKey(value.idempotencyKey);
+        if (!prior && request.kind === 'approval_request') {
           const pending = request.request as z.infer<typeof approvalRequest>;
           const currentPolicy = reviewPolicy?.repositories?.[store.getTask(request.taskId)!.repoKey] ?? reviewPolicy;
           if (value.decision === 'approve' && pending.kind === 'continue' && !pending.policyFacts &&
@@ -288,7 +298,12 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
             throw new Error('Approval policy configuration is stale');
         }
         const approved = recordApproval(store, value);
-        if (!approved) return;
+        if (!approved) {
+          if (!prior && value.decision === 'reject' && request.kind === 'approval_request')
+            applyTaskLifecycle(store, store.getTask(request.taskId)!, { kind: 'approval_rejected' },
+              { at: value.at, actor: value.actor });
+          return;
+        }
         if (request.kind !== 'approval_request') throw new Error('Approval request changed');
         const approvedRequest = request.request as z.infer<typeof approvalRequest>;
         if (approvedRequest.kind === 'investigation') {
@@ -310,6 +325,12 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
           applyTaskLifecycle(store, approved, { kind: 'approval_granted', request: approvedRequest,
             verificationDisabled: verificationDisabled(approved.repoKey),
             idempotencyKey: value.idempotencyKey, agentKind }, { at: value.at, actor: value.actor });
+          if (approvedRequest.kind === 'action' && approvedRequest.action === 'open_pr' &&
+              automaticDeliveryConfigured(approved.repoKey)) {
+            const version = store.taskVersion(approved.id);
+            if (!version || !store.enqueueApprovedPr(approved.id, version))
+              throw new Error('Approved PR/MR could not be queued');
+          }
         }
       });
     },
@@ -382,12 +403,16 @@ export function createTaskWorkflowInputs(store: TaskWorkflowStore, policyVersion
         let decision = decideAgentEvent(task, run, event, store.hasPendingInput(task.id), previousReviewBlocks,
           verificationConfigured(task.repoKey), developmentChecksRequired(task.repoKey),
           functionalVerificationConfigured(task.repoKey), verificationDisabled(task.repoKey));
+        if (decision.investigationNoChange) {
+          const previousState = store.manualFeedbackForIteration(task.id, task.iteration)?.previousState;
+          if (previousState === 'paused' || previousState === 'merged' || previousState === 'released')
+            decision = { ...decision, state: previousState };
+        }
         if (run.stage === 'functional_verify' && event.kind === 'result' &&
             event.functionalVerification?.verdict === 'fail' &&
             store.countFunctionalFailures(task.id, task.iteration) >= 2)
           decision = { state: 'waiting_human', reason: 'Functional verification failed after two repair attempts' };
-        if (run.stage === 'review' && event.kind === 'result' && decision.state === 'ready_to_merge' &&
-            !automaticDeliveryConfigured(task.repoKey))
+        if (decision.reviewPassed && !automaticDeliveryConfigured(task.repoKey))
           decision = { state: 'waiting_human', needsManualDeliveryApproval: true,
             reason: 'Automatic code-host delivery is not configured; human approval is required for manual delivery' };
         const at = new Date().toISOString();

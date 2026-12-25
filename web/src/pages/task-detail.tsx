@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { Fragment, useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { Diff, Hunk, parseDiff } from 'react-diff-view';
 import 'react-diff-view/style/index.css';
 import { Focusable, Tooltip, TooltipTrigger } from 'react-aria-components';
@@ -6,9 +6,11 @@ import { RiChatNewLine, RiCheckLine, RiCloseLine, RiFileCopyLine, RiPauseLine, R
 import { api } from '../app/api';
 import { Badge, Button, Card } from '../components/ui';
 import { Input } from '@/components/base/input/input';
+import { Textarea } from '@/components/base/textarea/textarea';
 import { Chip } from '@/components/base/badges/chip';
 import { Tab, TabList, TabPanel, Tabs } from '@/components/base/tabs/tabs';
 import type { Detail, RecordItem, ReviewFinding, Run } from '../shared/types';
+import { TaskFeedbackDialog } from '../features/task-feedback-dialog';
 import { canInterruptTask } from '../shared/task-command-availability';
 
 function QuestionReview({ taskId, version, targetId, onDone }: { taskId: string; version: number;
@@ -41,6 +43,7 @@ function WorkerConclusion({ taskId, runId }: { taskId: string; runId: string }) 
   const [content, setContent] = useState<string>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [copyStatus, setCopyStatus] = useState('');
   async function load() {
     setLoading(true); setError('');
     try {
@@ -50,12 +53,29 @@ function WorkerConclusion({ taskId, runId }: { taskId: string; runId: string }) 
     } catch (cause) { setError(String(cause)); }
     finally { setLoading(false); }
   }
+  async function copyConclusion(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyStatus('已复制');
+    } catch {
+      setCopyStatus('复制失败，请选中文本后手动复制');
+    }
+  }
   return <><button type="button" className="task-development-toggle" aria-expanded={open} aria-controls={id}
-    onClick={() => { setOpen(!open); if (!open && content === undefined && !loading) void load(); }}>输出结论</button>
+    onClick={() => { setOpen(!open); setCopyStatus(''); if (!open && content === undefined && !loading) void load(); }}>输出结论</button>
     <div id={id} hidden={!open}>
       {loading && <p className="muted">读取中…</p>}
       {error && <p role="alert" className="error">{error}</p>}
-      {content && <p className="task-worker-conclusion">{content}</p>}
+      {open && content && <div className="task-worker-conclusion">
+        <div className="task-worker-conclusion-heading">
+          <span id={`${id}-label`}>结论正文</span>
+          <div className="task-worker-conclusion-copy">
+            <span role="status">{copyStatus}</span>
+            <Button type="button" size="xs" onClick={() => void copyConclusion(content)}>复制全文</Button>
+          </div>
+        </div>
+        <Textarea aria-labelledby={`${id}-label`} value={content} isReadOnly rows={8} autoResize maxRows={20} />
+      </div>}
     </div></>;
 }
 
@@ -235,11 +255,10 @@ function Commands({ detail, actorId, onDone }: { detail: Detail; actorId: string
     setError(''); setReceipt(''); setBusy(true);
     try {
       const key = commandKeys.current[kind] ??= crypto.randomUUID();
-      const result = await api<{ version?: number }>(`/api/tasks/${encodeURIComponent(detail.task.id)}/commands`,
+      await api(`/api/tasks/${encodeURIComponent(detail.task.id)}/commands`,
         { method: 'POST', body: { kind, expectedVersion: detail.task.version, idempotencyKey: key,
           ...(reason ? { reason } : {}) } });
       delete commandKeys.current[kind];
-      if (result.version !== undefined) setReceipt(`命令已记录，任务版本 ${result.version}`);
       onDone();
     } catch (cause) { setError(String(cause)); }
     finally { setBusy(false); }
@@ -267,25 +286,29 @@ function Commands({ detail, actorId, onDone }: { detail: Detail; actorId: string
     : stop.status === 'uncertain' ? `${stopLabel}结果待核对`
     : `${stopLabel}请求已接收，正在处理`;
   const commandStatus = receipt || stopStatus;
+  const controlsDisabled = busy || stopPending || !!detail.task.owner;
   return <div className="task-command-menu">
-    <div className="task-command-actions" role="group" aria-label="任务操作">{([
-      { kind: 'pause', label: '暂停', icon: RiPauseLine },
-      { kind: 'resume', label: '恢复', icon: RiPlayLine },
-      { kind: 'retry', label: '重试', icon: RiRestartLine },
-      { kind: 'cancel', label: '取消', icon: RiCloseLine },
-      { kind: 'reopen', label: '补充问题', icon: RiChatNewLine },
-      { kind: 'complete', label: '标记完成', icon: RiCheckLine },
-    ] as const).map(({ kind, label, icon }) =>
-      <TaskCommandButton key={kind} label={label} icon={icon}
-        hint={kind === 'pause' && !canInterrupt ? `${label}：当前状态或待处理请求不允许中断任务` : undefined}
-        disabled={busy || stopPending || !!detail.task.owner || (kind === 'pause' && !canInterrupt) ||
-          (kind === 'reopen' && !['merged', 'released', 'closed'].includes(detail.task.state))}
-        onClick={() => { if (kind === 'reopen') location.hash = `#/new/reopen/${encodeURIComponent(detail.task.id)}`;
-          else void command(kind); }} />)}
+    <h2>运行与会话</h2>
+    <div className="task-command-actions" role="group" aria-label="任务操作">
+      {([
+        { kind: 'pause', label: '暂停', icon: RiPauseLine },
+        { kind: 'resume', label: '恢复', icon: RiPlayLine },
+        { kind: 'retry', label: '重试', icon: RiRestartLine },
+        { kind: 'cancel', label: '取消', icon: RiCloseLine },
+      ] as const).map(({ kind, label, icon }) =>
+        <TaskCommandButton key={kind} label={label} icon={icon}
+          hint={kind === 'pause' && !canInterrupt ? '暂停：当前状态或待处理请求不允许中断任务' : undefined}
+          disabled={controlsDisabled || (kind === 'pause' && !canInterrupt)} onClick={() => void command(kind)} />)}
+      <TaskFeedbackDialog detail={detail} onDone={() => { setReceipt('补充问题已提交'); onDone(); }}
+        renderTrigger={(available, open) => <TaskCommandButton label="调查" icon={RiChatNewLine}
+          hint={!available ? '任务暂停并停止运行后，或结束后可补充问题' : undefined}
+          disabled={controlsDisabled || !available} onClick={open} />} />
+      <TaskCommandButton label="标记完成" icon={RiCheckLine} disabled={controlsDisabled}
+        onClick={() => void command('complete')} />
       {detail.runs.some(run => run.status === 'paused' && run.processTerminationUnconfirmed) &&
-        <TaskCommandButton label="确认进程终止" icon={RiStopCircleLine} disabled={busy || stopPending || !!detail.task.owner}
+        <TaskCommandButton label="确认进程终止" icon={RiStopCircleLine} disabled={controlsDisabled}
           onClick={() => void command('confirm_termination')} />}
-      </div>
+    </div>
     {detail.task.state === 'paused' && detail.task.owner === actorId && <form onSubmit={finishTakeover} className="stack task-takeover-inline">
       <h3>提交接管结果</h3><label>处理摘要<textarea value={takeoverSummary}
         onChange={event => { setTakeoverSummary(event.target.value); setTakeoverKey(crypto.randomUUID()); }} required maxLength={2000} /></label>
@@ -300,6 +323,8 @@ function Commands({ detail, actorId, onDone }: { detail: Detail; actorId: string
           required pattern="[a-f0-9]{40}" placeholder="40 位 Git 提交 SHA" /></label>}</>}
       <Button type="submit" disabled={busy}>记录结果</Button></form>}
     {detail.task.owner && detail.task.owner !== actorId && <p className="muted">由 {detail.task.owner} 接管中</p>}
+    {detail.runs.some(run => run.processTerminationUnconfirmed && (run.iteration ?? detail.task.iteration) < detail.task.iteration) &&
+      <p role="status">补充问题已保存，等待原执行停止。确认进程终止后继续调查。</p>}
     {error && <p role="alert" className="error">{error.includes('version') ? '任务已更新，请刷新后重新决定' : error}</p>}
     {commandStatus && <p role="status">{commandStatus}</p>}
   </div>;
@@ -377,35 +402,42 @@ export function TaskDetailPage({ id, actorId, writableRepoKeys, manualCloneRoot 
   const mergedSha = detail?.records.filter(item => item.kind === 'effect' && item.action === 'merge' &&
     item.receipt?.merged && item.receipt.observedSourceSha === latestReview?.subjectSha).at(-1)?.receipt?.mergedSha ??
     (reviewedCi?.mergeVerified ? reviewedCi.mergedSha : undefined);
-  const prApproval = latestReview && detail?.records.filter(item => item.kind === 'approval_request' &&
-    item.request?.action === 'open_pr' && item.request.reviewRecordId === latestReview.id).at(-1);
-  const prEffect = latestReview && detail?.records.filter(item => item.kind === 'effect' &&
-    item.action === 'open_pr' && item.subjectSha === latestReview.subjectSha).at(-1);
+  const prSource = detail?.openPrSource ?? (latestReview?.verdict === 'pass'
+    ? { subjectSha: latestReview.subjectSha, reviewRecordId: latestReview.id, developmentRecordId: undefined } : undefined);
+  const prApproval = prSource && detail?.records.filter(item => item.kind === 'approval_request' &&
+    item.request?.action === 'open_pr' && item.request.reviewRecordId === prSource.reviewRecordId &&
+    item.request.developmentRecordId === prSource.developmentRecordId &&
+    (item.request.iteration === undefined || item.request.iteration === detail.task.iteration)).at(-1);
+  const prEffect = prSource && detail?.records.filter(item => item.kind === 'effect' &&
+    item.action === 'open_pr' && item.subjectSha === prSource.subjectSha).at(-1);
   const approvedPrTitle = detail?.records.find(item => item.kind === 'approval' &&
     item.requestId === prApproval?.id && item.decision === 'approve')?.changeTitle;
   const prScopeApproval = latestReview && openDecisions.find(item => item.request?.kind === 'scope_change' &&
     item.request.sourceSha === latestReview.subjectSha && item.request.proposedMandate?.allowedActions.includes('open_pr'));
-  const manualPrReady = Boolean(detail && latestReview?.verdict === 'pass' && detail.task.state === 'ready_to_merge' &&
-    detail.task.mandate.authority.kind !== 'auto_pr');
-  const retryOpen = Boolean(detail?.task.state === 'ready_to_merge' && prEffect &&
-    !prEffect.dispatchStatus && ['pending', 'uncertain'].includes(prEffect.status ?? ''));
-  const canOpenChange = (manualPrReady || retryOpen) && writableRepoKeys.includes(detail?.task.repoKey ?? '') &&
-    !prEffect?.receipt?.changeId && prEffect?.status !== 'done' && prApproval?.status !== 'open';
-  const showPrApprovalStage = latestReview?.verdict === 'pass' &&
-    (manualPrReady || prScopeApproval || detail?.task.mandate.authority.kind === 'auto_pr' || prApproval || prEffect || reviewedCi);
-  const showPrDelivery = prApproval?.status === 'approved' || prEffect?.status === 'done';
+  const manualPrPreflight = detail?.manualPrApprovalAvailable === true;
+  const manualPrReady = Boolean(detail && prSource && (manualPrPreflight ||
+    (detail.task.state === 'submitting_pr' && detail.task.mandate.authority.kind !== 'auto_pr')));
   const preflight = detail?.deliveryWork;
   const preflightActive = preflight?.status === 'queued' || preflight?.status === 'running';
+  const retryOpen = detail?.task.state === 'submitting_pr' && prApproval?.status === 'approved' &&
+    !prEffect?.dispatchStatus && (preflight?.status === 'failed' ||
+      ['pending', 'uncertain', 'failed'].includes(prEffect?.status ?? ''));
+  const canRequestPrApproval = manualPrReady && prApproval?.status !== 'open' && prApproval?.status !== 'approved';
+  const canOpenChange = (canRequestPrApproval || retryOpen) && writableRepoKeys.includes(detail?.task.repoKey ?? '') &&
+    !prEffect?.receipt?.changeId && prEffect?.status !== 'done';
+  const showPrApprovalStage = prSource &&
+    (manualPrReady || prScopeApproval || detail?.task.mandate.authority.kind === 'auto_pr' || prApproval || prEffect || reviewedCi);
+  const showPrDelivery = prApproval?.status === 'approved' || prEffect?.status === 'done';
   const prStageStatus = prEffect?.status === 'done' ? 'PR 已提交'
     : prEffect?.dispatchStatus === 'queued' ? '等待提交 PR'
     : prEffect?.dispatchStatus === 'running' ? '正在提交 PR'
-    : preflightActive ? '交付预检已受理'
+    : preflightActive ? prApproval?.status === 'approved' ? '已批准，正在准备提交 PR' : '交付预检已受理'
     : preflight?.status === 'failed' && !prScopeApproval && prApproval?.status !== 'open' ? '交付预检失败'
     : prEffect?.status === 'uncertain' ? '提交结果待核实'
     : prEffect?.status === 'failed' ? '提交失败'
     : prEffect?.status === 'pending' ? '提交结果待核实'
     : prScopeApproval ? '等待范围审批'
-    : prApproval?.status === 'approved' ? '已批准，等待提交'
+    : prApproval?.status === 'approved' ? '已批准，等待自动提交'
     : prApproval?.status === 'rejected' ? '已驳回'
     : prApproval?.status === 'invalidated' ? '审批已失效'
     : prApproval?.status === 'open' ? '等待用户审批'
@@ -423,16 +455,15 @@ export function TaskDetailPage({ id, actorId, writableRepoKeys, manualCloneRoot 
     : mergeWork?.result === 'manual_ready' ? `请在平台人工合并变更请求 ${mergeWork.changeId ?? ''}，并确认目标 SHA ${mergeWork.targetSha ?? ''}`
     : mergeWork?.result === 'pending' ? '平台尚未确认合并' : '';
   return <div className="stack detail-page"><div className="task-back-actions"><a className="back-link" href={initialTab === 'actions' ? '#/' : '#/tasks'}>
-      {initialTab === 'actions' ? '← 返回待办总览' : '← 返回任务列表'}</a></div>
+      {initialTab === 'actions' ? '← 返回待办总览' : '← 返回任务列表'}</a>
+    </div>
     {error && <p role="alert" className="error">{error}</p>}
     {(hostResult || ciRefreshStatus) && <div role="status">{hostResult || ciRefreshStatus}</div>}
     {!detail && !error && <p>正在加载…</p>}
     {detail && <><header className="detail-heading"><span className="eyebrow">任务 / {detail.task.id}</span>
       <h1 ref={heading} tabIndex={-1} title={detail.task.title}>{detail.task.title}</h1>
-      <div className="detail-meta-row"><div className="detail-meta"><Badge>{detail.task.state}</Badge>
-        <span>{detail.task.repoKey}</span><span>第 {detail.task.iteration} 轮</span><span>版本 {detail.task.version}</span></div>
-        <Commands detail={detail} actorId={actorId} onDone={() => setRevision(value => value + 1)} />
-      </div></header>
+      <div className="detail-meta"><Badge>{detail.task.state}</Badge>
+        <span>{detail.task.repoKey}</span><span>第 {detail.task.iteration} 轮</span><span>版本 {detail.task.version}</span></div></header>
       <Tabs key={`${id}:${initialTab}`} defaultSelectedKey={initialTab}>
         <div className="task-tabs-scroll"><TabList aria-label="任务详情分组">
           <Tab id="overview">概览</Tab>
@@ -477,28 +508,39 @@ export function TaskDetailPage({ id, actorId, writableRepoKeys, manualCloneRoot 
         <p className="muted">工作区会按保留策略清理；请及时保存需要交付的提交。</p>
         <p className="muted">完成代码托管平台操作后，可用任务操作中的“标记完成”记录处理结果。</p>
       </Card>}
-      {(reviewedCi?.ready && detail.task.state === 'ready_to_merge' || pendingMergeReceipt || mergeWork) &&
+      {(reviewedCi?.ready && detail.task.state === 'submitted' || pendingMergeReceipt || mergeWork) &&
         <Card><h2>人工合并</h2><div className="actions task-host-actions">
-          {reviewedCi?.ready && detail.task.state === 'ready_to_merge' &&
+          {reviewedCi?.ready && detail.task.state === 'submitted' &&
             <Button disabled={hostBusy || mergeActive} onClick={() => void submitMerge('prepare')}>发起合并审批</Button>}
           {pendingMergeReceipt && <Button disabled={hostBusy || mergeActive} onClick={() => void submitMerge('observe')}>核验人工合并回执</Button>}
         </div><p role="status">{mergeStatus}</p></Card>}
         </TabPanel>
         <TabPanel id="execution" shouldForceMount className="stack task-tab-panel">
-      <Card><h2>运行与会话</h2>{detail.runs.length ? detail.runs.map((run, index) => {
+      <Card><Commands detail={detail} actorId={actorId} onDone={() => setRevision(value => value + 1)} />
+        {detail.runs.length ? detail.runs.map((run, index) => {
         const review = run.stage === 'review' ? detail.records.find(item => item.kind === 'review' && item.runId === run.id) : undefined;
         const development = run.stage === 'develop' ? detail.records.find(item => item.kind === 'development' && item.runId === run.id) : undefined;
         const failureReason = ['succeeded', 'completed'].includes(run.status) ? undefined : run.reason;
-        return <div className="run-row task-run" key={run.id}>
+        const reopen = run.stage === 'investigate' && run.iteration !== undefined
+          ? detail.records.find(item => item.kind === 'manual_reopen' && item.nextIteration === run.iteration)
+          : undefined;
+        const feedback = reopen?.eventId ? detail.events.find(event => event.id === reopen.eventId)?.body : undefined;
+        return <Fragment key={run.id}>
+        {run.iteration !== undefined && run.iteration !== detail.runs[index - 1]?.iteration &&
+          <h3 className="task-run-round">第 {run.iteration} 轮</h3>}
+        <div className="run-row task-run">
         <div className="task-run-heading"><strong>{run.stage}</strong><Badge>{run.status}</Badge>
-          <Chip color="gray" variant="caption">{run.agentKind ?? 'Agent 待定'}</Chip></div>
-        {(run.sessionId || run.commitSha || failureReason) && <dl className="task-run-meta">
+          <Chip color="gray" variant="caption">{run.agentKind ?? 'Agent 待定'}</Chip>
+          {run.investigationVerdict === 'no_change_required' && run.status === 'succeeded' &&
+            <Chip color="gray" variant="caption">本轮无需开发</Chip>}</div>
+        {(run.sessionId || run.commitSha || failureReason || feedback) && <dl className="task-run-meta">
           {run.sessionId && <div><dt>Session</dt><dd><code>{run.sessionId}</code>
             <Button variant="secondary" size="xs" iconOnly leadingIcon={RiFileCopyLine} className="task-quiet-icon-button"
               aria-label={`复制 Session ${run.sessionId}`} title="复制 Session ID"
               onClick={() => void navigator.clipboard.writeText(run.sessionId!)} /></dd></div>}
           {run.commitSha && <div><dt>提交 SHA</dt><dd><code>{run.commitSha}</code></dd></div>}
           {failureReason && <div className="task-run-reason"><dt>原因</dt><dd title={failureReason}><code>{failureReason}</code></dd></div>}
+          {feedback && <div className="task-run-feedback"><dt>补充问题</dt><dd>{feedback}</dd></div>}
         </dl>}
         <div className="task-run-outputs">
         {run.hasConclusion && ['investigate', 'develop'].includes(run.stage) && <WorkerConclusion taskId={id} runId={run.id} />}
@@ -506,14 +548,16 @@ export function TaskDetailPage({ id, actorId, writableRepoKeys, manualCloneRoot 
           <DevelopmentDiff record={development} />}
         </div>
         {review && <ReviewStageDetails review={review} nextRun={detail.runs[index + 1]} />}
-      </div>; }) : <p className="muted">尚无运行</p>}
-        {showPrApprovalStage && <div className="run-row task-run"><div className="task-run-heading task-pr-heading">
+      </div></Fragment>; }) : <p className="muted">尚无运行</p>}
+        {showPrApprovalStage && <>
+          <hr className="task-pr-divider" />
+          <div className="run-row task-run"><div className="task-run-heading task-pr-heading">
           <strong>提交 PR 审批</strong><span role="status"><Chip color={prEffect?.status === 'done' ? 'lime'
             : prApproval?.status === 'rejected' || prEffect?.status === 'failed' ? 'rose' : 'yellow'}
             variant="caption">{prStageStatus}</Chip></span>
           {canOpenChange && <Button disabled={hostBusy || preflightActive || !!prEffect?.dispatchStatus}
-            onClick={() => void openChange(retryOpen || prApproval?.status === 'approved')}>
-            {retryOpen ? '核对并继续交付' : prApproval?.status === 'approved' ? '创建 PR/MR' : '发起 PR/MR 审批'}
+            onClick={() => void openChange(Boolean(retryOpen))}>
+            {retryOpen ? '重试提交 PR/MR' : manualPrPreflight ? '手动提交审批' : '发起 PR/MR 审批'}
           </Button>}
           {showPrDelivery && prEffect?.status === 'done' &&
             <Button variant="secondary" size="xs" iconOnly leadingIcon={RiRefreshLine} className="task-quiet-icon-button"
@@ -525,8 +569,7 @@ export function TaskDetailPage({ id, actorId, writableRepoKeys, manualCloneRoot 
               {prApproval?.status === 'approved' ? '审批通过' : prApproval?.status === 'rejected' ? '审批未通过'
                 : prApproval?.status === 'invalidated' ? '审批已失效'
                   : prApproval?.status === 'open' ? '待审批' : '尚未发起'}</Chip></span></summary>
-          <p className="muted">审查通过后发起审批；批准后创建 PR，合并由人工操作。</p>
-          <dl className="task-run-meta"><div><dt>源 SHA</dt><dd><code>{latestReview?.subjectSha}</code></dd></div>
+          <dl className="task-run-meta"><div><dt>源 SHA</dt><dd><code>{prSource?.subjectSha}</code></dd></div>
             {prApproval && <div><dt>审批请求</dt><dd><code>{prApproval.id}</code></dd></div>}
             {prApproval?.status === 'approved' && <div><dt>PR/MR 标题</dt><dd>{approvedPrTitle ?? detail.task.title}</dd></div>}
             {prApproval?.request?.targetBranch && <div><dt>目标分支</dt><dd><code>{prApproval.request.targetBranch}</code></dd></div>}
@@ -551,28 +594,8 @@ export function TaskDetailPage({ id, actorId, writableRepoKeys, manualCloneRoot 
             {mergedSha && <dl className="task-run-meta"><div className="task-review-wide"><dt>已核实合并提交</dt>
               <dd><code>{mergedSha}</code></dd></div></dl>}
           </details>}
-        </div>}</Card>
-      <Card><details className="task-evidence-details"><summary><strong>开发证据</strong>
-        <span className="task-evidence-expand">展开全部</span><span className="task-evidence-collapse">收起全部</span></summary>
-        {detail.records.some(item => ['development', 'check', 'group_verification'].includes(item.kind))
-        ? detail.records.filter(item => ['development', 'check', 'group_verification'].includes(item.kind)).map(item =>
-          <div className="run-row task-evidence-item" key={item.id}>{item.kind === 'group_verification' ? <>
-            <strong>项目组构建输入 · {item.projectKey}</strong>
-            <p>受审 SHA <code>{item.subjectSha}</code> · 构建文件 <code>{item.buildFile}</code> · SHA-256 <code>{item.buildFileSha256}</code>
-              {item.buildFileEvidence?.available && <> · 已保存构建文件快照</>}</p>
-            {item.changedModules?.length && <p>测试模块：{item.changedModules.map(module => <code key={module}>{module} </code>)}</p>}
-            {item.inputs?.map(input => <p key={input.repoKey}><code>{input.repoKey}</code>（{input.directory}）<code>{input.sha}</code></p>)}
-          </> : item.kind === 'development' ? <>
-            <strong title={`提交 ${item.commitSha}`}>提交 {item.commitSha}</strong><p className="muted">基线 {item.baseSha} · 提交后复核：{item.postCheckVerified ? '通过' : item.postCheckError ?? '未通过'}</p>
-            <p>Diff 记录 {item.diff?.recordId} · {item.diff?.sha256 ? `SHA-256 ${item.diff.sha256} · ${item.diff.bytes} 字节`
-              : item.diff?.truncated ? '文件超过预览上限' : '文件暂不可读取'}</p>
-          </> : <>
-            <strong title={`检查 ${item.result} · ${[item.command, ...(item.args ?? [])].filter(Boolean).join(' ')}`}>
-              检查 {item.result} · {[item.command, ...(item.args ?? [])].filter(Boolean).join(' ')}</strong>
-            <p className="muted">受审 SHA {item.subjectSha} · 退出码 {item.exitCode ?? '未知'} · 终止确认：{item.terminationConfirmed ? '是' : '否'}</p>
-            <p>日志记录 {item.log?.recordId} · {item.log?.sha256 ? `SHA-256 ${item.log.sha256} · ${item.log.bytes} 字节`
-              : item.log?.truncated ? '文件超过预览上限' : '文件暂不可读取'}</p></>}</div>)
-        : <p className="muted">尚无开发证据</p>}</details></Card>
+          </div>
+        </>}</Card>
         </TabPanel>
         <TabPanel id="timeline" shouldForceMount className="stack task-tab-panel">
       <Card><h2>事实时间线</h2>{detail.records.length ? <ol className="timeline">{detail.records.map(item =>

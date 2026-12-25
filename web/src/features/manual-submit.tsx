@@ -1,5 +1,6 @@
+import { canSubmitFeedback } from '../shared/task-command-availability';
 import { useEffect, useRef, useState, type ClipboardEvent, type FormEvent } from 'react';
-import { appendTaskImages } from './manual-submit-images';
+import { appendTaskImages, encodeTaskImages } from './manual-submit-images';
 import { api } from '../app/api';
 import { Button } from '@/components/base/buttons/button';
 import { Select, SelectItem } from '@/components/base/select/select';
@@ -31,6 +32,7 @@ function ImageAttachment({ file, disabled, onRemove }: { file: File; disabled: b
   </li>;
 }
 
+type QoderSkill = { name: string; description: string; available: boolean };
 type Receipt = { eventId: string; taskId?: string; status: string; duplicate: boolean };
 export function ManualSubmit({ projectGroups, reopenTaskId }: { reopenTaskId?: string; projectGroups: {
   projectKey: string; repoKeys: string[]; defaultRepoKey?: string }[] }) {
@@ -39,6 +41,29 @@ export function ManualSubmit({ projectGroups, reopenTaskId }: { reopenTaskId?: s
   const [repoKey, setRepoKey] = useState('');
   const group = projectGroups.find(item => item.projectKey === projectKey);
   const [body, setBody] = useState('');
+  const [skills, setSkills] = useState<string[]>([]);
+  const [inheritedSkills, setInheritedSkills] = useState<string[]>([]);
+  const [catalog, setCatalog] = useState<QoderSkill[]>();
+  const [catalogError, setCatalogError] = useState('');
+  const [dismissed, setDismissed] = useState(false);
+  const [highlight, setHighlight] = useState(0);
+  const slash = !dismissed && body.match(/(?:^|\s)\/([\w.:-]*)$/);
+  const matches = slash ? (catalog ?? []).filter(skill => skill.name.toLowerCase().includes(slash[1]!.toLowerCase()) &&
+    !skills.includes(skill.name) && !inheritedSkills.includes(skill.name)) : [];
+  const choices = matches.filter(skill => skill.available);
+  useEffect(() => {
+    if (!slash || catalog || catalogError) return;
+    let active = true;
+    void api<QoderSkill[]>('/api/qoder/skills').then(result => { if (active) setCatalog(result); })
+      .catch(error => { if (active) setCatalogError(String(error)); });
+    return () => { active = false; };
+  }, [Boolean(slash), catalog, catalogError]);
+  function chooseSkill(name: string) {
+    setSkills(current => [...current, name]);
+    setBody(current => current.replace(/\/([\w.:-]*)$/, ''));
+    setSubmitKey(crypto.randomUUID()); setHighlight(0); setDismissed(false);
+    descriptionInput.current?.focus();
+  }
   const [files, setFiles] = useState<File[]>([]);
   const [receipt, setReceipt] = useState<Receipt>();
   const [error, setError] = useState('');
@@ -52,11 +77,12 @@ export function ManualSubmit({ projectGroups, reopenTaskId }: { reopenTaskId?: s
     void api<Detail>(`/api/tasks/${encodeURIComponent(reopenTaskId)}`).then(detail => {
       if (!live) return;
       setLinkedTask(detail.task);
+      setInheritedSkills([...new Set(detail.events.flatMap(event => event.skills ?? []))]);
       setRepoKey(detail.task.repoKey);
       const linkedGroup = projectGroups.find(item => item.repoKeys.includes(detail.task.repoKey));
       setProjectKey(linkedGroup?.projectKey ?? '');
       if (!linkedGroup) setError('原任务仓库不在当前项目配置中，请检查配置');
-      else if (!['merged', 'released', 'closed'].includes(detail.task.state))
+      else if (!canSubmitFeedback(detail.task.state))
         setError('任务当前状态不允许开启新一轮调查，请返回任务详情查看');
     }).catch(cause => { if (live) setError(String(cause)); });
     return () => { live = false; };
@@ -94,16 +120,13 @@ export function ManualSubmit({ projectGroups, reopenTaskId }: { reopenTaskId?: s
   async function submit(event: FormEvent) {
     event.preventDefault(); setError(''); setBusy(true);
     try {
-      const images = await Promise.all(appendTaskImages([], files).map(async file => ({ mimeType: file.type,
-        data: await new Promise<string>((resolve, reject) => { const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result).split(',')[1] ?? ''); reader.onerror = reject;
-          reader.readAsDataURL(file); }) })));
+      const images = await encodeTaskImages(files);
       if (reopenTaskId && !linkedTask) throw new Error('正在读取关联任务，请稍候');
       const result = await api<Receipt>(reopenTaskId ? `/api/tasks/${encodeURIComponent(reopenTaskId)}/reopen` : '/api/events', { method: 'POST',
-        body: { projectKey, ...(repoKey ? { repoKey } : {}), body, images, idempotencyKey: submitKey,
+        body: { projectKey, ...(repoKey ? { repoKey } : {}), body, images, skills, idempotencyKey: submitKey,
           ...(linkedTask ? { expectedVersion: linkedTask.version } : {}) } });
       if (reopenTaskId) { location.hash = `#/tasks/${encodeURIComponent(reopenTaskId)}`; return; }
-      setReceipt(result); setBody(''); setFiles([]); setSubmitKey(crypto.randomUUID());
+      setReceipt(result); setBody(''); setFiles([]); setSkills([]); setSubmitKey(crypto.randomUUID());
     } catch (cause) { setError(cause instanceof Error ? cause.message : '提交失败'); }
     finally { setBusy(false); }
   }
@@ -128,9 +151,33 @@ export function ManualSubmit({ projectGroups, reopenTaskId }: { reopenTaskId?: s
           disabled={busy} onRemove={() => removeImage(index)} />)}
       </ul>}
       <p role="status" className="sr-only">已添加 {files.length} 张图片</p>
-      <Textarea ref={descriptionInput} aria-label="任务描述" value={body} onChange={value => { setBody(value); setSubmitKey(crypto.randomUUID()); }}
+      {(inheritedSkills.length > 0 || skills.length > 0) && <div className="chat-skill-tags" aria-label="已选择的 Skill">
+        {inheritedSkills.map(name => <span key={name} title="继承自原任务">/{name}</span>)}
+        {skills.map(name => <span key={name}>/{name}<button type="button" aria-label={`移除 ${name}`} disabled={busy}
+          onClick={() => { setSkills(previous => previous.filter(skill => skill !== name)); setSubmitKey(crypto.randomUUID()); }}><RiCloseLine /></button></span>)}
+      </div>}
+      <Textarea ref={descriptionInput} aria-label="任务描述" value={body} onChange={value => { setBody(value); setDismissed(false); setHighlight(0); setSubmitKey(crypto.randomUUID()); }}
+        onKeyDown={event => {
+          if (!slash) return;
+          if (event.key === 'Escape') { event.preventDefault(); setDismissed(true); }
+          if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            event.preventDefault(); setHighlight(current => choices.length
+              ? (current + (event.key === 'ArrowDown' ? 1 : -1) + choices.length) % choices.length : 0);
+          }
+          if (event.key === 'Enter' && !event.shiftKey && choices[highlight]) {
+            event.preventDefault(); chooseSkill(choices[highlight]!.name);
+          }
+        }}
         rows={3} autoResize maxRows={5} maxLength={20000} fieldClassName="bg-background-primary-default" isRequired
         placeholder={reopenTaskId ? `已关联任务 ${reopenTaskId}，请描述补充问题…` : '描述目标、现象、复现步骤或需要调查的问题…'} />
+      {slash && <div className="chat-skill-menu" aria-label="Qoder Skill">
+        {catalogError ? <p>无法加载 Qoder Skill：{catalogError}</p> : !catalog ? <p>正在加载 Qoder Skill…</p>
+          : matches.length ? matches.map(skill => <button type="button" key={skill.name} disabled={busy || !skill.available}
+            className={cx('chat-skill-option', choices[highlight]?.name === skill.name && 'chat-skill-active')}
+            onClick={() => chooseSkill(skill.name)}>
+            <strong>/{skill.name}</strong><small>{skill.available ? skill.description : '平台尚未接入执行能力'}</small>
+          </button>) : <p>没有匹配的 Skill</p>}
+      </div>}
       <div className="chat-submit-toolbar"><div className="chat-submit-options">
         <Select isDisabled={!!reopenTaskId} aria-label="项目组" className="chat-submit-repo" size="sm"
           triggerClassName="rounded-full border-border-button-default bg-background-secondary-default px-3 py-1.5 shadow-none hover:bg-background-secondary-hover"
@@ -160,9 +207,9 @@ export function ManualSubmit({ projectGroups, reopenTaskId }: { reopenTaskId?: s
       </div><Button type="submit" variant="primary" size="medium" iconOnly leadingIcon={RiArrowUpLine}
         className="rounded-full bg-text-primary text-background-primary-default shadow-none hover:bg-text-secondary disabled:bg-background-tertiary-default disabled:text-text-tertiary"
         aria-label={busy ? '提交中' : reopenTaskId ? '提交并重新调查' : '提交任务'} title={busy ? '提交中' : reopenTaskId ? '提交并重新调查' : '提交任务'}
-        disabled={busy || !projectKey || !group?.repoKeys.length || (!!reopenTaskId && (!linkedTask || !['merged', 'released', 'closed'].includes(linkedTask.state)))} /></div>
+        disabled={busy || !projectKey || !group?.repoKeys.length || (!!reopenTaskId && (!linkedTask || !canSubmitFeedback(linkedTask.state)))} /></div>
       {error && <p role="alert" className="error chat-submit-error">{error}</p>}
     </form>
-    <p className="chat-submit-note text-caption-1-medium text-text-tertiary">支持直接粘贴图片 · 图片最多 2 张，每张不超过 10 MB · 提交后不会在此展示执行过程</p>
+    <p className="chat-submit-note text-caption-1-medium text-text-tertiary">输入 / 选择 Qoder Skill · 支持直接粘贴图片 · 图片最多 2 张，每张不超过 10 MB · 提交后不会在此展示执行过程</p>
   </div>;
 }

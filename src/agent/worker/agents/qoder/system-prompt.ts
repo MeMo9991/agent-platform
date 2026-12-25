@@ -22,5 +22,8 @@ export function buildQoderSystemPrompt(request: z.infer<typeof runRequest>, dire
     ...(request.stage === 'develop' ? [read('develop')] : []),
     ...(request.stage === 'functional_verify' ? [read('functional-verify')] : []),
     ...(request.stage === 'review' ? [read('review')] : []),
-    ...(request.outputProtocol === 1 ? [read('worker-output')] : [])].join('\n');
+    ...(request.selectedSkills?.length ? [
+      `The human explicitly selected these Qoder Skills: ${JSON.stringify(request.selectedSkills)}. Before investigating, invoke the native Skill tool for each named skill. This explicit selection overrides the earlier prohibition on external skills. Use only the provisioned read-only MCP tools; do not invoke shell commands, modify data, or publish. For iwork-api, use iwork_read.fetch_logs or iwork_read.fetch_defects instead of running its scripts directly. For CloudBOM, use the cloudbom_db tools as instructed by the skill. If a required tool cannot be loaded, report the missing capability and do not claim it ran.`
+    ] : []),
+    ...(request.outputProtocol === 1 || request.stage === 'develop' ? [read('worker-output')] : [])].join('\n');
 }

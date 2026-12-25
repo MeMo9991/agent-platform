@@ -53,7 +53,7 @@ export function ciObservationHandler(store: CiObservationStore) {
         store.latestReviewedSha(taskId) === effect.request.sourceSha &&
         policyVersion === effect.request.policyVersion && changeReady(snapshot),
     };
-    if (observation.mergeVerified && task.state === 'ready_to_merge' && !store.latestDeliveryEffect(taskId, 'merge'))
+    if (observation.mergeVerified && task.state === 'submitted' && !store.latestDeliveryEffect(taskId, 'merge'))
       applyTaskLifecycle(store, task, { kind: 'external_merge_confirmed' },
         { at, actor: { kind: 'system', id: 'code-host' } });
     if (prior) {

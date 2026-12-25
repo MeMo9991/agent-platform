@@ -1,3 +1,4 @@
+import { selectedSkills } from '../../event/model.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
@@ -6,6 +7,7 @@ import { claimStop, recordStopResult, type StopExecutionStore } from '../kernel/
 import type { Task, TaskMandate } from '../task/model.js';
 import type { AgentRunner, Run, WorkspaceManager } from './model.js';
 import { z } from 'zod';
+import { investigationReport } from './output.js';
 import { readWorkerOutcome, workerOutputId, type WorkerOutputStore, type WorkerOutputReceipt } from './output-ingress.js';
 export { parseReviewOutput } from './output.js';
 import { bindingOfRun, reviewEvidence, functionalVerificationEvidence, type executionAttestation, type developmentEvidence,
@@ -31,7 +33,7 @@ const defaultVerifyPlan: VerifyPlan = { mode: 'agent', workspace: 'clone', prepa
 export interface ExecutionBoundary {
   attest(input: { runId: string; repoKey: string; workspacePath: string; mode: 'read' | 'write';
     mandate: TaskMandate; agentRequired?: boolean; checkWorkspacePath?: string;
-    cachePaths?: readonly string[] }): Promise<ExecutionAttestation | undefined>;
+    selectedSkills?: readonly string[]; cachePaths?: readonly string[] }): Promise<ExecutionAttestation | undefined>;
   runCheck?(input: { proof: ExecutionAttestation; command: string; args: readonly string[];
     timeoutMs: number; cwd: string; signal: AbortSignal; env?: Readonly<Record<string, string>> }): {
       completion: Promise<{ result: 'passed' | 'failed' | 'timeout' | 'unavailable';
@@ -70,6 +72,7 @@ export interface WorkerStore extends StopExecutionStore, WorkerOutputStore {
   workerAnswers(taskId: string): Extract<TaskRecord, { kind: 'answer' }>[];
   recentSuccessfulRunIds(taskId: string, excludedRunId: string): string[];
   recentDevelopmentIds(taskId: string): string[];
+  latestReview(taskId: string, iteration?: number): Extract<TaskRecord, { kind: 'review' }> | undefined;
   latestReviewedSha(taskId: string): string | undefined;
   latestCi(taskId: string): Extract<TaskRecord, { kind: 'ci' }> | undefined;
   latestDeliveryEffect(taskId: string, action: 'open_pr' | 'merge', doneOnly?: boolean): Extract<TaskRecord, { kind: 'effect' }> | undefined;
@@ -332,6 +335,8 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
         ? error.message : 'Platform verification failed', 'pause');
       return;
     }
+    // The stop worker releases this check workspace once the running check has exited.
+    if (input.store.hasInFlightStop(task.id) && verification.checks.every(check => check.terminationConfirmed)) return;
     try {
       await input.coordinator.onSignal({ kind: 'agent_event', taskId: task.id, binding: bindingOfRun(run),
         event: { kind: 'result', runId: run.id, status: 'succeeded', exitCode: 0, verification } });
@@ -526,15 +531,18 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
           at: new Date().toISOString() });
       }
     }
+    const investigation = run.stage === 'investigate' && output?.outcome?.kind === 'completed'
+      ? investigationReport.safeParse(output.outcome.report).data : undefined;
+    const investigationVerdict = investigation?.verdict;
     try {
       if (recovered) await input.coordinator.onSignal({ kind: 'recovery', taskId: run.taskId, runId: run.id, binding: bindingOfRun(run),
         observation: { kind: 'finished', sessionId: run.sessionId!, exitCode: snapshot.exitCode,
           resultRef: snapshot.resultRef, error, ...(output?.outcome?.kind === 'failed' ? { workerStatus: 'failed' as const } : {}), development, verification,
-          functionalVerification, review } }, output && `${output.id}:recovered`);
+          functionalVerification, review, investigationVerdict } }, output && `${output.id}:recovered`);
       else await input.coordinator.onSignal({ kind: 'agent_event', taskId: run.taskId, binding: bindingOfRun(run),
         event: { kind: 'result', runId: run.id, status: successful ? 'succeeded' : 'failed',
           exitCode: snapshot.exitCode, resultRef: snapshot.resultRef, error,
-          development, verification, functionalVerification, review } }, output && `${output.id}:result`);
+          development, verification, functionalVerification, review, investigationVerdict } }, output && `${output.id}:result`);
     } finally {
       if (run.workspaceRef) await rm(resolve(run.workspaceRef, '.git', 'agent-input'), { recursive: true, force: true });
       if (run.execution) await input.boundary.release?.(run.execution);
@@ -613,7 +621,16 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
     const runner = input.runners[message.target.agentKind];
     let confirmed = false;
     try {
-      confirmed = (await runner?.cancel(message.target.sessionId))?.kind === 'accepted';
+      if (message.target.sessionId) confirmed = (await runner?.cancel(message.target.sessionId))?.kind === 'accepted';
+      else {
+        const run = input.store.getRun(message.target.runId);
+        if (run?.stage === 'verify' && run.workerId === workerId && run.execution &&
+            verifyPlanFor(run.execution.repoKey).mode === 'platform') {
+          await input.workspace.cleanupCheckCopy?.(run);
+          await input.boundary.release?.(run.execution);
+          confirmed = true;
+        }
+      }
     } catch { confirmed = false; }
     recordStopResult(input.store, message.id, confirmed,
       confirmed ? undefined : 'Agent termination is unconfirmed; inspect the Run');
@@ -693,8 +710,14 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
       if (workspace.repoKey !== task.repoKey) throw new Error('Workspace repository mismatch');
       if (claimed.stage === 'investigate' || claimed.stage === 'develop')
         input.store.setTaskBaseRef(task.id, workspace.baseSha);
+      const investigationLinks = claimed.stage === 'investigate' ? input.store.workerEventLinks(task.id) : undefined;
+      const skills = [...new Set((investigationLinks ?? []).flatMap(({ eventId }) => {
+        const event = input.store.get(eventId);
+        return event?.sourceId === `manual:${task.repoKey}` && event.metaData.skills !== undefined
+          ? selectedSkills.parse(event.metaData.skills) : [];
+      }))];
       const attestation = await input.boundary.attest({ runId: claimed.id, repoKey: task.repoKey, workspacePath: workspace.path,
-        mode, mandate: task.mandate });
+        mode, mandate: task.mandate, ...(skills.length ? { selectedSkills: skills } : {}) });
       attested = attestation;
       if (!attestation || !attestation.verified || attestation.runId !== claimed.id ||
           attestation.repoKey !== task.repoKey || attestation.workspacePath !== workspace.path ||
@@ -704,7 +727,7 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
       if (!latest || latest.iteration !== claimed.iteration || latest.state === 'paused' ||
           (mode === 'write' && !latest.mandate.allowedActions.includes('edit')))
         throw new Error('Task or Mandate changed before CLI start');
-      const linkedEvents = input.store.workerEventLinks(task.id);
+      const linkedEvents = investigationLinks ?? input.store.workerEventLinks(task.id);
       const initialEventIds = linkedEvents.filter(link => link.status === 'pending').map(link => link.eventId);
       pendingEventIds = initialEventIds;
       const pendingAnswers = humanResume ? input.store.pendingRunAnswers(claimed.id) : [];
@@ -808,26 +831,48 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
           finding: record.finding, reviewedSha: record.reviewedSha, resultRef: evidenceRun.resultRef,
           conclusion: { kind: 'unverified_agent_conclusion', text } };
       }
-      const answeredFacts = input.store.workerAnswers(task.id)
-        .map(({ questionId, content, status }) => ({ questionId, content, status }));
+      const answeredFacts = input.store.workerAnswers(task.id).map(({ questionId, runId, content, status }) => {
+        const question = input.store.getRecord(questionId);
+        if (question?.kind !== 'question' || question.taskId !== task.id || question.runId !== runId)
+          throw new Error('Human answer does not match a question in this Task and Run');
+        return { questionId, question: question.prompt, content, status };
+      });
+      async function stageDiff(reference: string, name: string) {
+        const evidenceRoot = await realpath(resolve(input.checkLogDirectory ?? '.runtime/check-logs', '..', 'evidence'));
+        const diffPath = await realpath(reference);
+        if (!diffPath.startsWith(`${evidenceRoot}/`) || (await stat(diffPath)).size > 2 * 1024 * 1024)
+          throw new Error('Development diff is outside the trusted evidence directory or too large');
+        const directory = resolve(workspace.path, '.git', 'agent-input');
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        const stagedDiff = resolve(directory, name);
+        await writeFile(stagedDiff, await readFile(diffPath), { mode: 0o600, flag: 'wx' });
+        return stagedDiff;
+      }
       let reviewEvidenceFacts;
       if (claimed.stage === 'review') {
         if (!claimed.commitSha) throw new Error('Review has no pinned SHA');
         const record = input.store.verifiedDevelopment(task.id, claimed.commitSha);
         if (record?.kind !== 'development' || !record.diffRef) throw new Error('Review diff evidence is missing');
-        const evidenceRoot = await realpath(resolve(input.checkLogDirectory ?? '.runtime/check-logs', '..', 'evidence'));
-        const diffPath = await realpath(record.diffRef);
-        if (!diffPath.startsWith(`${evidenceRoot}/`) || (await stat(diffPath)).size > 2 * 1024 * 1024)
-          throw new Error('Review diff is outside the trusted evidence directory or too large');
-        const directory = resolve(workspace.path, '.git', 'agent-input');
-        await mkdir(directory, { recursive: true, mode: 0o700 });
-        const stagedDiff = resolve(directory, 'review.patch');
-        await writeFile(stagedDiff, await readFile(diffPath), { mode: 0o600, flag: 'wx' });
+        const stagedDiff = await stageDiff(record.diffRef, 'review.patch');
         const checks = input.store.checksForSubject(task.id, claimed.commitSha);
         reviewEvidenceFacts = { sourceSha: claimed.commitSha, diffPath: stagedDiff,
           checks: checks.map(({ command, args, result, exitCode }) => ({ command, args, result, exitCode })) };
       }
-      const facts = { taskId: task.id, iteration: task.iteration, repoKey: task.repoKey,
+      const feedback = claimed.stage === 'investigate' && latest.mandate.authority.kind === 'human_approval'
+        ? input.store.getRecord(latest.mandate.authority.approvalRef) : undefined;
+      let correction;
+      if (feedback?.kind === 'manual_reopen' && feedback.previousState === 'paused' && feedback.nextIteration === task.iteration) {
+        const review = input.store.latestReview(task.id, feedback.previousIteration);
+        const development = input.store.verifiedDevelopment(task.id, workspace.baseSha);
+        const patch = development?.cumulativeDiffRef ?? development?.diffRef;
+        correction = { diffPath: patch ? await stageDiff(patch, 'previous.patch') : undefined,
+          feedbackEventId: feedback.eventId, sourceRunId: feedback.sourceRunId,
+          baseSha: input.store.firstDevelopmentBase(task.id) ?? workspace.baseSha, sourceSha: workspace.baseSha,
+          reviewFindings: review?.subjectSha === workspace.baseSha ? review.findings : undefined,
+          checks: input.store.checksForSubject(task.id, workspace.baseSha).map(({ command, result, exitCode }) =>
+            ({ command, result, exitCode })) };
+      }
+      const facts = { selectedSkills: skills, correction, taskId: task.id, iteration: task.iteration, repoKey: task.repoKey,
         scope: task.scope, baseSha: claimed.stage === 'functional_verify' ? workspace.baseSha
           : task.baseRef ?? workspace.baseSha, previousResults, parentTaskFacts,
         reopenEvidence: claimed.stage === 'review' ? undefined : reopenEvidence, reviewEvidence: reviewEvidenceFacts,
@@ -842,7 +887,7 @@ export function createWorkerManager(input: { store: WorkerStore; coordinator: Ke
         mandate: latest.mandate, repoKey: latest.repoKey, workspace,
         input: { kind: 'task' as const, runId: claimed.id, prompt: reviewContract,
           sourceEventIds: initialEventIds }, execution: attestation,
-        attachmentPaths, timeoutMs: input.maxRunMs };
+        attachmentPaths, ...(skills.length ? { selectedSkills: skills } : {}), timeoutMs: input.maxRunMs };
       if (mode === 'write') {
         const current = input.store.getTask(task.id);
         if (!current || current.iteration !== claimed.iteration || !['queued', 'developing'].includes(current.state) ||

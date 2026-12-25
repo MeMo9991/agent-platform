@@ -5,7 +5,7 @@ export type RecoveryObservation = { kind: 'unknown'; reason: string } |
 
 
 export type WorkflowDecision = { state?: TaskState; queueStage?: 'investigate' | 'develop' | 'verify' | 'functional_verify' | 'review';
-  needsScopeApproval?: boolean; needsManualDeliveryApproval?: boolean; reason?: string };
+  investigationNoChange?: boolean; reviewPassed?: boolean; needsScopeApproval?: boolean; needsManualDeliveryApproval?: boolean; reason?: string };
 
 export function hasBlockingReviewFindings(findings: readonly { severity: string }[]): boolean {
   return findings.some(finding => typeof finding.severity !== 'string' ||
@@ -64,8 +64,13 @@ export function decideAgentEvent(task: Task, run: Run, event: AgentEvent, hasPen
       ? { state: 'developing', queueStage: 'develop', reason: 'Review blocking findings require repair' }
       : { state: 'waiting_human', reason: 'Automatic repair limit reached' };
   }
+  if (run.stage === 'investigate' && event.investigationVerdict !== 'change_required' &&
+      event.investigationVerdict !== 'no_change_required')
+    return { state: 'blocked', reason: '调查结果缺少有效的开发判定，请重试' };
   if (hasPendingInput && (run.stage === 'investigate' || run.stage === 'develop'))
     return { queueStage: run.stage };
+  if (run.stage === 'investigate' && event.investigationVerdict === 'no_change_required')
+    return { state: 'closed', investigationNoChange: true, reason: '本轮无需开发' };
   if (run.stage === 'investigate') return task.mandate.allowedActions.includes('edit')
     ? { state: 'developing', queueStage: 'develop' }
     : { state: 'waiting_human', needsScopeApproval: true };
@@ -78,7 +83,7 @@ export function decideAgentEvent(task: Task, run: Run, event: AgentEvent, hasPen
     ? { state: 'verifying', queueStage: 'functional_verify' }
     : { state: 'reviewing', queueStage: 'review' };
   if (run.stage === 'functional_verify') return { state: 'reviewing', queueStage: 'review' };
-  if (run.stage === 'review') return { state: 'ready_to_merge' };
+  if (run.stage === 'review') return { state: 'waiting_human', reviewPassed: true, reason: '审查通过，等待提交 PR/MR 审批' };
   throw new Error(`Stage ${run.stage} is not executed in stage three`);
 }
 

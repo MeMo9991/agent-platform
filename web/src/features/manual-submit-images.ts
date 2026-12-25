@@ -6,3 +6,13 @@ export function appendTaskImages(existing: readonly File[], incoming: readonly F
     throw new Error('仅支持 PNG、JPEG、GIF、WebP 图片');
   return files;
 }
+
+export function encodeTaskImages(files: readonly File[]) {
+  return Promise.all(appendTaskImages([], files).map(async file => ({ mimeType: file.type,
+    data: await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '');
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    }) })));
+}

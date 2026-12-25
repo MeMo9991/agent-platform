@@ -17,6 +17,7 @@ export interface StopInboxStore extends InputInboxStore, TaskLifecycleStore {
   taskVersion(id: string): number | undefined;
   activeTaskRun(taskId: string): Run | undefined;
   taskRunAwaitingTermination(taskId: string): Run | undefined;
+  hasPendingTaskDelivery(taskId: string): boolean;
   hasOpenHumanRequest(taskId: string): boolean;
   hasInFlightStop(taskId: string): boolean;
   closeHumanRequests(taskId: string): void;
@@ -31,7 +32,7 @@ export interface StopInboxStore extends InputInboxStore, TaskLifecycleStore {
 }
 
 export type StopExecutionStore = Pick<StopInboxStore, 'transaction' | 'getTask' | 'taskVersion' | 'activeTaskRun' |
-  'taskRunAwaitingTermination' | 'hasOpenHumanRequest' | 'nextStopWork' | 'replaceStopWork' | 'getKernelInput' | 'enqueueInput'>;
+  'hasPendingTaskDelivery' | 'taskRunAwaitingTermination' | 'hasOpenHumanRequest' | 'nextStopWork' | 'replaceStopWork' | 'getKernelInput' | 'enqueueInput'>;
 
 export function submitStopCommand(store: StopInboxStore, input: StopCommand): StopWork {
   const command = stopCommand.parse(input);
@@ -57,7 +58,7 @@ export function submitStopCommand(store: StopInboxStore, input: StopCommand): St
   });
 }
 
-function stopBlockReason(store: Pick<StopExecutionStore, 'taskVersion' | 'hasOpenHumanRequest' | 'taskRunAwaitingTermination'>,
+function stopBlockReason(store: Pick<StopExecutionStore, 'taskVersion' | 'hasPendingTaskDelivery' | 'hasOpenHumanRequest' | 'taskRunAwaitingTermination'>,
   command: StopCommand, task: Task | undefined, run: Run | undefined) {
   if (!task || store.taskVersion(command.taskId) !== command.expectedVersion)
     return 'Task version changed; reload before deciding';
@@ -65,11 +66,12 @@ function stopBlockReason(store: Pick<StopExecutionStore, 'taskVersion' | 'hasOpe
     return 'Human takeover result is required first';
   const blocked = taskStopStateReason(task.state, command.kind);
   if (blocked) return blocked;
-  if (command.kind === 'pause' || command.kind === 'takeover') {
-    if (run?.status === 'waiting_human' || store.hasOpenHumanRequest(task.id))
-      return 'Resolve the pending human request before this command';
-  }
-  if (store.taskRunAwaitingTermination(task.id)) return 'Agent termination is unconfirmed; command was not applied';
+  if (command.kind === 'pause' && (task.owner || store.hasPendingTaskDelivery(task.id)))
+    return 'Resolve the takeover or pending delivery before pausing';
+  if ((command.kind === 'takeover' && (run?.status === 'waiting_human' || store.hasOpenHumanRequest(task.id))) ||
+      (command.kind === 'pause' && run?.status === 'waiting_human' && !run.questionTerminationVerified))
+    return 'Resolve the pending human request before this command';
+  if ((command.kind !== 'pause' || run) && store.taskRunAwaitingTermination(task.id)) return 'Agent termination is unconfirmed; command was not applied';
 }
 
 function sameTarget(run: Run | undefined, target: StopWork['target']): boolean {
@@ -91,7 +93,7 @@ function applyStop(store: StopInboxStore, message: StopWork,
   } else if (blocked || !current) {
     store.replaceStopWork({ ...message, status: 'rejected', reason: blocked }, status);
   } else if (status === 'pending' && run?.status === 'running') {
-    if (!run.agentKind || !run.sessionId) {
+    if (!run.agentKind || (!run.sessionId && !(command.kind === 'pause' && run.stage === 'verify' && run.execution))) {
       store.replaceStopWork({ ...message, status: 'rejected', reason: 'Run has no interruptible Agent session' }, status);
     } else {
       store.replaceStopWork({ ...message, status: 'stop_requested', target: { runId: run.id,

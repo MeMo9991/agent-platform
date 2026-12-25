@@ -10,6 +10,7 @@ import { subscription, type Subscription } from '../../agent/task/model.js';
 import { routeDecision } from '../../agent/router/model.js';
 import { continuationReopenStates, transitionTask } from '../../agent/task/transition.js';
 import { isBlockingReview } from '../../agent/task/workflow.js';
+import { latestEligibleReview, openPrSource, canPrepareManualPr, prReviewSource, carriedPrVerificationChecks } from '../../agent/task/delivery-eligibility.js';
 import type { TaskTransitionResult } from '../../agent/task/transition.js';
 import type { z } from 'zod';
 import type { actorRef } from '../../shared/model.js';
@@ -30,6 +31,7 @@ import { migration12 } from './migrations/012.js';
 import { migration13 } from './migrations/013.js';
 import { migration14 } from './migrations/014.js';
 import { migration15 } from './migrations/015.js';
+import { migratePrSubmissionStates } from './migrations/016.js';
 import { workerOutputReceipt, type WorkerOutputReceipt } from '../../agent/worker/output-ingress.js';
 import { stopWork, type StopWork } from '../../agent/kernel/stop-work.js';
 import { inputEntry, type InputEntry } from '../../agent/kernel/input-inbox.js';
@@ -70,6 +72,7 @@ export class SqliteStore implements EventRepository {
         if (version < 13) this.db.exec(migration13);
         if (version < 14) this.db.exec(migration14);
         if (version < 15) this.db.exec(migration15);
+        if (version < 16) migratePrSubmissionStates(this.db);
         this.db.exec(`PRAGMA user_version=${schemaVersion}`);
       });
     } catch (error) { this.db.close(); throw error; }
@@ -235,6 +238,9 @@ export class SqliteStore implements EventRepository {
   functionalReviewReady(taskId: string, runId: string, iteration: number, sha: string): boolean {
     const run = this.getRun(runId);
     const latest = this.db.prepare('SELECT id FROM run WHERE task_id=? ORDER BY created_at DESC,id DESC LIMIT 1').get(taskId);
+    if (run && run.iteration < iteration)
+      return run.commitSha === sha && this.getTask(taskId)?.iteration === iteration &&
+        this.prReviewSource(taskId)?.id === runId;
     return run?.taskId === taskId && run.iteration === iteration && run.stage === 'functional_verify' &&
       (['paused', 'failed'].includes(run.status) || (run.status === 'succeeded' && Boolean(this.db.prepare(`
         SELECT 1 FROM task_record WHERE run_id=? AND kind='functional_verification' AND subject_sha=?
@@ -525,7 +531,7 @@ export class SqliteStore implements EventRepository {
     return version;
   }
   latestTaskRun(taskId: string) {
-    const row = this.db.prepare('SELECT id FROM run WHERE task_id=? ORDER BY created_at DESC,id DESC LIMIT 1').get(taskId);
+    const row = this.db.prepare('SELECT id FROM run WHERE task_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1').get(taskId);
     return row && this.getRun(String(row.id));
   }
   activeTaskRun(taskId: string) {
@@ -571,11 +577,17 @@ export class SqliteStore implements EventRepository {
     return Boolean(this.db.prepare(`SELECT 1 FROM task_record WHERE task_id=? AND kind='policy_warning'
       AND json_extract(payload_json,'$.ruleId')=? AND json_extract(payload_json,'$.gate')=?`).get(taskId, ruleId, gate));
   }
+  workspaceBaseRef(run: Pick<Run, 'taskId' | 'stage' | 'commitSha'>): string | undefined {
+    const baseRef = this.getTask(run.taskId)?.baseRef;
+    // A follow-up investigation can leave the Task base at the PR source SHA.
+    return run.stage === 'verify' && run.commitSha && baseRef === run.commitSha
+      ? this.firstDevelopmentBase(run.taskId) : baseRef;
+  }
   firstDevelopmentBase(taskId: string) {
     const sha = this.db.prepare(`SELECT json_extract(payload_json,'$.baseSha') AS sha FROM task_record
       WHERE task_id=? AND kind='development'
       AND rowid>COALESCE((SELECT max(feedback.rowid) FROM task_record feedback
-        WHERE feedback.task_id=task_record.task_id AND feedback.kind='manual_reopen'),0) ORDER BY at,id LIMIT 1`).get(taskId)?.sha;
+        WHERE feedback.task_id=task_record.task_id AND feedback.kind='manual_reopen' AND json_extract(feedback.payload_json,'$.previousState')<>'paused'),0) ORDER BY at,id LIMIT 1`).get(taskId)?.sha;
     return sha == null ? undefined : String(sha);
   }
   recoverableRunIds(workerId: string) {
@@ -603,6 +615,22 @@ export class SqliteStore implements EventRepository {
       .map(row => ({ runId: String(row.id), repoKey: String(row.repoKey),
         reason: row.reason == null ? undefined : String(row.reason) }));
   }
+  feedbackSourceRun(taskId: string, iteration: number): Run | undefined {
+    const row = this.db.prepare(`SELECT id FROM run WHERE task_id=? AND iteration=? AND workspace_ref IS NOT NULL
+      AND stage IN ('develop','investigate') ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(taskId, iteration);
+    if (row) return this.getRun(String(row.id));
+    return this.pausedFeedbackSource(taskId, iteration);
+  }
+  manualFeedbackForIteration(taskId: string, iteration: number): Extract<TaskRecord, { kind: 'manual_reopen' }> | undefined {
+    const row = this.db.prepare(`SELECT id FROM task_record WHERE task_id=? AND kind='manual_reopen'
+      AND json_extract(payload_json,'$.nextIteration')=?`).get(taskId, iteration);
+    const record = row && this.getRecord(String(row.id));
+    return record?.kind === 'manual_reopen' ? record : undefined;
+  }
+  pausedFeedbackSource(taskId: string, iteration: number): Run | undefined {
+    const feedback = this.manualFeedbackForIteration(taskId, iteration);
+    return feedback?.previousState === 'paused' && feedback.sourceRunId ? this.getRun(feedback.sourceRunId) : undefined;
+  }
   investigationWorkspace(taskId: string, iteration: number): string | undefined {
     const row = this.db.prepare(`SELECT workspace_ref FROM run WHERE task_id=? AND iteration=?
       AND stage='investigate' AND status='succeeded' AND workspace_ref IS NOT NULL
@@ -619,7 +647,7 @@ export class SqliteStore implements EventRepository {
   }
   workerEventLinks(taskId: string) {
     return this.db.prepare(`WITH cycle AS (
-      SELECT rowid,event_id FROM task_record WHERE task_id=? AND kind='manual_reopen' ORDER BY rowid DESC LIMIT 1
+      SELECT rowid,event_id FROM task_record WHERE task_id=? AND kind='manual_reopen' AND json_extract(payload_json,'$.previousState')<>'paused' ORDER BY rowid DESC LIMIT 1
     ) SELECT event_id,status,CASE WHEN (SELECT rowid FROM cycle) IS NULL
       OR rowid>(SELECT rowid FROM cycle) OR event_id=(SELECT event_id FROM cycle) THEN 1 ELSE 0 END AS includeAttachments
       FROM task_record WHERE task_id=? AND kind='event_link'
@@ -673,7 +701,7 @@ export class SqliteStore implements EventRepository {
     const row = this.db.prepare(`SELECT id FROM task_record WHERE task_id=? AND kind='effect'
       AND json_extract(payload_json,'$.action')=? AND (?=0 OR status='done')
       AND rowid>COALESCE((SELECT max(feedback.rowid) FROM task_record feedback
-        WHERE feedback.task_id=task_record.task_id AND feedback.kind='manual_reopen'),0)
+        WHERE feedback.task_id=task_record.task_id AND feedback.kind='manual_reopen' AND json_extract(feedback.payload_json,'$.previousState')<>'paused'),0)
       ORDER BY at DESC,id DESC LIMIT 1`).get(taskId, action, Number(doneOnly));
     const record = row && this.getRecord(String(row.id));
     return record?.kind === 'effect' ? record : undefined;
@@ -700,10 +728,24 @@ export class SqliteStore implements EventRepository {
       json_extract(task.mandate,'$.authority.kind') AS authority,
       EXISTS (SELECT 1 FROM task_record AS effect WHERE effect.task_id=task.id AND effect.kind='effect'
         AND effect.status='done' AND json_extract(effect.payload_json,'$.action')='open_pr') AS opened
-      FROM task WHERE task.state IN ('ready_to_merge', 'waiting_human')`).all()
-      .filter(row => row.state === 'ready_to_merge' || row.opened).map(row => ({ taskId: String(row.id),
+      FROM task WHERE task.state IN ('submitting_pr', 'submitted', 'waiting_human')`).all()
+      .map(row => ({ taskId: String(row.id),
         version: Number(row.version), repoKey: String(row.repo_key), authority: String(row.authority),
-        opened: Boolean(row.opened), readyToDeliver: row.state === 'ready_to_merge' }));
+        opened: Boolean(row.opened), readyToDeliver: row.state === 'submitting_pr' || row.state === 'waiting_human' }));
+  }
+  enqueueApprovedPr(taskId: string, expectedVersion: number): string | undefined {
+    return this.transaction(() => {
+      // A fresh approval can arrive while the old preflight is still reporting its result.
+      this.db.prepare(`UPDATE delivery_work SET status='done',result='superseded'
+        WHERE task_id=? AND operation='open' AND expected_version<? AND status IN ('queued','running')`)
+        .run(taskId, expectedVersion);
+      const effectId = this.latestDeliveryEffect(taskId, 'open_pr')?.id;
+      return this.enqueueDeliveryWork({ id: randomUUID(), taskId, expectedVersion, operation: 'open', effectId });
+    });
+  }
+  hasActiveOpenDeliveryWork(taskId: string, version: number): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM delivery_work WHERE task_id=? AND expected_version=?
+      AND operation='open' AND status IN ('queued','running') LIMIT 1`).get(taskId, version));
   }
   enqueueDeliveryWork(work: DeliveryWork): string | undefined {
     const prior = this.db.prepare(`SELECT id,expected_version,effect_id FROM delivery_work WHERE task_id=? AND operation=?
@@ -730,7 +772,7 @@ export class SqliteStore implements EventRepository {
       RETURNING task_id,operation,expected_version,effect_id`).get(result === 'failed' ? 'failed' : 'done', result, id);
     if (!row) {
       const prior = this.db.prepare("SELECT result FROM delivery_work WHERE id=? AND status IN ('done','failed')").get(id);
-      if (prior?.result === result) return;
+      if (prior?.result === result || prior?.result === 'superseded') return;
       throw new Error('Delivery work is no longer running or has a different result');
     }
     return { id, taskId: String(row.task_id), expectedVersion: Number(row.expected_version),
@@ -792,7 +834,7 @@ export class SqliteStore implements EventRepository {
     });
   }
   latestTaskFeedback(taskId: string): Extract<TaskRecord, { kind: 'manual_reopen' }> | undefined {
-    const row = this.db.prepare("SELECT id FROM task_record WHERE task_id=? AND kind='manual_reopen' ORDER BY rowid DESC LIMIT 1").get(taskId);
+    const row = this.db.prepare("SELECT id FROM task_record WHERE task_id=? AND kind='manual_reopen' AND json_extract(payload_json,'$.previousState')<>'paused' ORDER BY rowid DESC LIMIT 1").get(taskId);
     const record = row && this.getRecord(String(row.id));
     return record?.kind === 'manual_reopen' ? record : undefined;
   }
@@ -810,7 +852,7 @@ export class SqliteStore implements EventRepository {
     const value = normalizedSourceEvent.parse(input);
     const owner = this.getTask(taskId);
     const source = this.db.prepare("SELECT kind FROM event_source WHERE id=?").get(value.sourceId);
-    validateMetadataFields(value, { [value.sourceId]: ['contentDigest'] });
+    validateMetadataFields(value, { [value.sourceId]: ['contentDigest', 'skills'] });
     if (!owner || owner.repoKey !== value.repoKey || value.sourceId !== `manual:${owner.repoKey}` || source?.kind !== 'manual')
       throw new Error('Manual feedback source does not match the Task');
     this.db.prepare(`INSERT INTO source_event
@@ -824,13 +866,16 @@ export class SqliteStore implements EventRepository {
     const value = task.parse(next);
     const record = this.getRecord(recordId);
     const event = record?.eventId && this.get(record.eventId);
+    const paused = previous.state === 'paused';
+    const source = paused ? this.feedbackSourceRun(previous.id, previous.iteration) : undefined;
     if (record?.kind !== 'manual_reopen' || record.taskId !== previous.id || !event ||
         record.previousState !== previous.state || record.previousIteration !== previous.iteration ||
         record.nextIteration !== value.iteration || this.taskVersion(previous.id) !== record.expectedVersion ||
-        !continuationReopenStates.has(previous.state) || !['queued','waiting_human'].includes(value.state) ||
-        previous.owner || this.hasActiveRun(previous.id) || this.hasInFlightStop(previous.id) ||
-        this.hasOpenHumanRequest(previous.id) || this.taskRunAwaitingTermination(previous.id) || this.hasPendingTaskDelivery(previous.id) ||
-        value.iteration !== previous.iteration + 1 || value.baseRef !== undefined ||
+        (!paused && !continuationReopenStates.has(previous.state)) || !['queued','waiting_human'].includes(value.state) ||
+        previous.owner || this.activeTaskRun(previous.id) || this.hasInFlightStop(previous.id) ||
+        this.hasOpenHumanRequest(previous.id) || (!paused && this.taskRunAwaitingTermination(previous.id)) || this.hasPendingTaskDelivery(previous.id) ||
+        value.iteration !== previous.iteration + 1 ||
+        record.sourceRunId !== source?.id || value.baseRef !== (paused ? source?.commitSha ?? previous.baseRef : undefined) ||
         value.id !== previous.id || value.repoKey !== previous.repoKey || value.originEventId !== previous.originEventId ||
         value.title !== previous.title || value.scope !== previous.scope || value.createdAt !== previous.createdAt ||
         value.parentTaskId !== previous.parentTaskId || value.priority !== previous.priority || value.owner !== previous.owner ||
@@ -839,9 +884,9 @@ export class SqliteStore implements EventRepository {
         value.mandate.allowedActions.join(',') !== 'investigate' || value.mandate.maxAutoRisk !== 'low' ||
         value.mandate.authority.kind !== 'human_approval' || value.mandate.authority.approvalRef !== recordId)
       throw new Error('Invalid manual Task reopen plan');
-    const changed = this.db.prepare(`UPDATE task SET state=?,iteration=?,mandate=?,base_ref=NULL,updated_at=?,payload_json=?
+    const changed = this.db.prepare(`UPDATE task SET state=?,iteration=?,mandate=?,base_ref=?,updated_at=?,payload_json=?
       WHERE id=? AND state=? AND iteration=? AND version=?`).run(value.state, value.iteration,
-        JSON.stringify(value.mandate), value.updatedAt, JSON.stringify(value), previous.id, previous.state,
+        JSON.stringify(value.mandate), value.baseRef ?? null, value.updatedAt, JSON.stringify(value), previous.id, previous.state,
         previous.iteration, record.expectedVersion);
     if (changed.changes !== 1) throw new Error('Task changed before reopening');
   }
@@ -917,14 +962,48 @@ export class SqliteStore implements EventRepository {
         at: new Date().toISOString() });
     });
   }
-  latestReview(taskId: string): Extract<TaskRecord, { kind: 'review' }> | undefined {
-    const current = this.getTask(taskId);
-    if (!current) return undefined;
+  latestReviewRecord(taskId: string): Extract<TaskRecord, { kind: 'review' }> | undefined {
     const row = this.db.prepare(`SELECT payload_json FROM task_record WHERE task_id=? AND kind='review'
       ORDER BY at DESC,rowid DESC LIMIT 1`).get(taskId);
-    if (!row) return undefined;
-    const review = taskRecord.parse(JSON.parse(String(row.payload_json)));
-    return review.kind === 'review' && review.iteration === current.iteration ? review : undefined;
+    const record = row && taskRecord.parse(JSON.parse(String(row.payload_json)));
+    return record?.kind === 'review' ? record : undefined;
+  }
+  runsForIteration(taskId: string, iteration: number): Run[] {
+    return this.db.prepare(`SELECT payload_json FROM run WHERE task_id=? AND iteration=?
+      ORDER BY created_at DESC,rowid DESC`).all(taskId, iteration)
+      .map(row => run.parse(JSON.parse(String(row.payload_json))));
+  }
+  openHumanRequests(taskId: string) {
+    return this.db.prepare(`SELECT kind, json_extract(payload_json,'$.request.kind') AS requestKind,
+      json_extract(payload_json,'$.request.sourceSha') AS sourceSha FROM task_record
+      WHERE task_id=? AND kind IN ('question','approval_request') AND status='open'`).all(taskId)
+      .map(row => ({ kind: String(row.kind), requestKind: row.requestKind, sourceSha: row.sourceSha }));
+  }
+  functionalVerificationRecords(taskId: string, runId: string, sha: string) {
+    return this.db.prepare(`SELECT id FROM task_record WHERE task_id=? AND run_id=?
+      AND kind='functional_verification' AND subject_sha=?`).all(taskId, runId, sha)
+      .map(row => this.getRecord(String(row.id))).filter(record => record?.kind === 'functional_verification');
+  }
+  latestReview(taskId: string, iteration?: number) {
+    return latestEligibleReview(this, taskId, iteration);
+  }
+  openPrSource(taskId: string) {
+    return openPrSource(this, taskId);
+  }
+  canPrepareManualPr(taskId: string): boolean {
+    return canPrepareManualPr(this, taskId);
+  }
+  closeFunctionalReviewForPr(taskId: string, sourceSha: string): void {
+    this.db.prepare(`UPDATE task_record SET status='invalidated', payload_json=json_set(payload_json,'$.status','invalidated')
+      WHERE task_id=? AND kind='approval_request' AND status='open'
+        AND json_extract(payload_json,'$.request.kind')='functional_review'
+        AND json_extract(payload_json,'$.request.sourceSha')=?`).run(taskId, sourceSha);
+  }
+  prReviewSource(taskId: string): Run | undefined {
+    return prReviewSource(this, taskId);
+  }
+  carriedPrVerificationChecks(review: Run) {
+    return carriedPrVerificationChecks(this, review);
   }
   latestReviewedSha(taskId: string): string | undefined {
     const review = this.latestReview(taskId);
@@ -949,11 +1028,12 @@ export class SqliteStore implements EventRepository {
   actionApproval(input: { taskId: string; action: 'open_pr' | 'merge'; sourceSha: string;
     targetBranch: string; targetSha: string; changeRef?: string; policyVersion: string }): Extract<TaskRecord, { kind: 'approval' }> | undefined {
     const current = this.getTask(input.taskId);
-    const review = this.latestReview(input.taskId);
-    if (!current || current.state !== 'ready_to_merge' || !review ||
+    const review = input.action === 'merge' ? this.latestReview(input.taskId) : undefined;
+    const source = input.action === 'open_pr' ? this.openPrSource(input.taskId)
+      : review && !isBlockingReview(review) ? { reviewRecordId: review.id, developmentRecordId: undefined, subjectSha: review.subjectSha } : undefined;
+    if (!current || (input.action === 'merge' ? current.state !== 'submitted' : !['submitting_pr', 'submitted'].includes(current.state)) || !source ||
         current.mandate.policyVersion !== input.policyVersion ||
-        !current.mandate.allowedActions.includes(input.action) ||
-        this.latestReviewedSha(input.taskId) !== input.sourceSha) return undefined;
+        !current.mandate.allowedActions.includes(input.action) || source.subjectSha !== input.sourceSha) return undefined;
     const abandonedAt = input.action === 'open_pr' && this.db.prepare(`SELECT MAX(json_extract(payload_json,'$.resolution.at')) AS at
       FROM task_record WHERE task_id=? AND kind='effect' AND status='abandoned'
       AND json_extract(payload_json,'$.action')='open_pr'`).get(input.taskId)?.at;
@@ -965,7 +1045,8 @@ export class SqliteStore implements EventRepository {
       const request = approvalRequest.parse(record.request);
       if (request.kind !== 'action' || request.action !== input.action ||
           (request.iteration !== undefined && request.iteration !== current.iteration) ||
-          request.sourceSha !== input.sourceSha || request.reviewRecordId !== review.id ||
+          request.sourceSha !== input.sourceSha || request.reviewRecordId !== source.reviewRecordId ||
+          request.developmentRecordId !== source.developmentRecordId ||
           request.targetBranch !== input.targetBranch ||
           request.targetSha !== input.targetSha || request.changeRef !== input.changeRef ||
           request.policyVersion !== input.policyVersion) continue;

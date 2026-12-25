@@ -68,8 +68,10 @@ test('one task clone is copied into independent stage workspaces', async () => {
       remote: 'https://example.test/team/repo.git', fetchTarget: async cwd => git(cwd, 'rev-parse', 'HEAD') } }, runtime, () => 'repo',
     run => run.stage === 'verify' || run.stage === 'review' ||
       (run.stage === 'develop' && Boolean(run.commitSha)) ? developPath : undefined,
-    run => run.stage === 'develop' && !run.commitSha ? investigatePath : undefined,
-    run => run.stage === 'develop' ? git(investigatePath, 'rev-parse', 'HEAD') : undefined);
+    run => run.stage === 'investigate' && run.iteration === 2 ? developPath
+      : run.stage === 'develop' && !run.commitSha ? investigatePath : undefined,
+    run => run.stage === 'develop' ? git(investigatePath, 'rev-parse', 'HEAD')
+      : run.iteration === 2 ? git(developPath, 'rev-parse', 'HEAD') : undefined);
     const at = new Date().toISOString();
     const investigate = await manager.prepare({ id: 'investigate', taskId: 'task', iteration: 1,
       stage: 'investigate', status: 'running', priority: 0, attempt: 1, createdAt: at });
@@ -94,6 +96,14 @@ test('one task clone is copied into independent stage workspaces', async () => {
       stage: 'verify', status: 'running', priority: 0, attempt: 1, commitSha: developSha, createdAt: at });
     const review = await manager.prepare({ id: 'review', taskId: 'task', iteration: 1,
       stage: 'review', status: 'running', priority: 0, attempt: 1, commitSha: developSha, createdAt: at });
+    const correction = { id: 'correction', taskId: 'task', iteration: 2, stage: 'investigate' as const,
+      status: 'running' as const, priority: 0, attempt: 1, createdAt: at };
+    const corrected = await manager.prepare(correction);
+    assert.equal(readFileSync(join(corrected.path, 'file.txt'), 'utf8'), 'fixed\n');
+    writeFileSync(join(developPath, 'unfinished'), 'keep');
+    await assert.rejects(manager.prepare({ ...correction, id: 'dirty' }), /uncommitted/);
+    assert.equal(readFileSync(join(developPath, 'unfinished'), 'utf8'), 'keep');
+    rmSync(join(developPath, 'unfinished'));
     for (const copy of [verify, review]) {
       assert.notEqual(copy.path, develop.path);
       assert.equal(git(copy.path, 'rev-parse', 'HEAD'), developSha);

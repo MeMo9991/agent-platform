@@ -11,7 +11,11 @@ import type { Task, TaskRecord } from '../src/agent/task/model.js';
 import { createKernelCoordinator as createCoordinator } from '../src/agent/kernel/coordinator.js';
 import { createTaskCandidateFinder } from '../src/agent/router/candidate-finder.js';
 import { submitTaskFeedback } from '../src/agent/kernel/task-feedback.js';
+import { bindingOfRun } from '../src/agent/worker/model.js';
 import { createWorkerManager } from '../src/agent/worker/manager.js';
+import { submitStopCommand } from '../src/agent/kernel/stop-inbox.js';
+import { processStopInbox } from './kernel-fixture.js';
+import { submitLocalTaskCommand } from '../src/agent/kernel/task-control.js';
 import { openDeliveryBranch } from '../src/agent/kernel/delivery-input.js';
 import { resolveReview } from '../src/authorization/policy/config.js';
 
@@ -27,7 +31,7 @@ const png = { mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQA
 test('manual feedback reopens the same task, carries images, replays safely and appears this month', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'task-feedback-'));
   const images = join(directory, 'images');
-  const store = new SqliteStore(':memory:', { 'manual:repo': ['contentDigest'] });
+  const store = new SqliteStore(':memory:', { 'manual:repo': ['contentDigest', 'skills'] });
   let server: Awaited<ReturnType<typeof startLocalApi>> | undefined;
   try {
     store.registerSource('manual:repo', 'manual', 'repo', true);
@@ -37,9 +41,10 @@ test('manual feedback reopens the same task, carries images, replays safely and 
     const coordinator = createKernelCoordinator(store, {}, 'p1', 'test', 'qoder', ['repo']);
     server = await startLocalApi(store, coordinator, { actorId: 'owner', dashboard: {
       actorId: 'owner', repoKeys: ['repo'], projectGroups: { project: { repoKeys: ['repo'], defaultRepoKey: 'repo' } },
+      qoderSkills: async () => [{ name: 'iwork-api', available: true, description: 'Read logs' }],
       imageDirectory: images, attachmentReaders: { 'manual:repo': createManualAttachmentReader('manual:repo', images) } } });
     const root = `http://127.0.0.1:${server.port}`;
-    const input = { projectKey: 'project', repoKey: 'repo', body: 'Regression\nSteps to reproduce', images: [png],
+    const input = { projectKey: 'project', repoKey: 'repo', body: 'Regression\nSteps to reproduce', images: [png], skills: ['iwork-api'],
       expectedVersion: store.taskVersion('old-task'), idempotencyKey: 'feedback-one' };
     const post = (value = input, id = 'old-task') => fetch(`${root}/api/tasks/${id}/reopen`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(value) });
@@ -61,6 +66,7 @@ test('manual feedback reopens the same task, carries images, replays safely and 
     assert.equal(store.getRun(String(run.id))?.status, 'queued');
     assert.ok(store.workerEventLinks(task.id).some(link => link.eventId === result.eventId && link.status === 'pending'));
     assert.equal(store.get(result.eventId)?.body, input.body);
+    assert.deepEqual(store.get(result.eventId)?.metaData.skills, ['iwork-api']);
     assert.equal(store.get(result.eventId)?.status, 'done');
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM kernel_inbox WHERE kind='source_event'").get()?.n, 0);
     assert.equal(store.db.prepare("SELECT status FROM kernel_inbox WHERE kind='task_feedback_requested'").get()?.status, 'done');
@@ -79,7 +85,11 @@ test('manual feedback reopens the same task, carries images, replays safely and 
     assert.equal(readdirSync(images).length, 1);
     const detail = await (await fetch(`${root}/api/tasks/old-task`)).json();
     assert.equal(detail.events[0].body, input.body);
-    assert.ok(detail.records.some((record: { kind: string }) => record.kind === 'manual_reopen'));
+    const feedback = detail.records.find((record: { kind: string }) => record.kind === 'manual_reopen');
+    assert.equal(feedback?.eventId, result.eventId);
+    assert.equal(feedback?.nextIteration, 2);
+    assert.ok(detail.runs.some((run: { stage: string; iteration: number }) =>
+      run.stage === 'investigate' && run.iteration === feedback.nextIteration));
     store.saveRecord({ id: 'new-request', taskId: task.id, kind: 'question', prompt: 'More details?', status: 'open', at: new Date().toISOString() });
     const now = new Date();
     const period = new URLSearchParams({ from: new Date(now.getFullYear(), now.getMonth(), 1).toISOString(),
@@ -104,6 +114,34 @@ test('manual feedback validates terminal states, versions, repository, busy work
       addTask(store, state, state);
       assert.equal(submitTaskFeedback(coordinator.submitInput, command(state)).iteration, 2);
     }
+    addTask(store, 'correction', 'submitting_pr');
+    const sha = 'b'.repeat(40);
+    const at = '2026-01-01T00:00:00.000Z';
+    store.saveRun({ id: 'prior-dev', taskId: 'correction', iteration: 1, stage: 'develop', status: 'succeeded',
+      workspaceRef: '/clones/prior-dev', commitSha: sha, attempt: 1, priority: 0, createdAt: at });
+    store.saveRecord({ id: 'prior-change', taskId: 'correction', runId: 'prior-dev', kind: 'development',
+      baseSha: 'a'.repeat(40), commitSha: sha, diffRef: 'delta', postCheckVerified: true, at });
+    submitStopCommand(store, { taskId: 'correction', expectedVersion: store.taskVersion('correction')!, actorId: 'owner', kind: 'pause', reason: 'Wrong result', idempotencyKey: 'pause' });
+    processStopInbox(store);
+    assert.equal(store.getTask('correction')?.state, 'paused');
+    store.saveRun({ id: 'old-check', taskId: 'correction', iteration: 1, stage: 'verify', status: 'paused',
+      processTerminationUnconfirmed: true, attempt: 1, priority: 0, createdAt: at });
+    store.saveRecord({ id: 'old-question', kind: 'question', taskId: 'correction', prompt: 'Old question', status: 'open', at });
+    const correction = command('correction');
+    submitTaskFeedback(coordinator.submitInput, correction);
+    assert.equal(submitTaskFeedback(coordinator.submitInput, correction).duplicate, true);
+    assert.equal(store.getTask('correction')?.baseRef, sha);
+    assert.equal(store.firstDevelopmentBase('correction'), 'a'.repeat(40));
+    assert.equal(store.pausedFeedbackSource('correction', 2)?.id, 'prior-dev');
+    assert.equal(store.latestTaskFeedback('correction'), undefined);
+    assert.equal(store.hasOpenHumanRequest('correction'), false);
+    assert.equal(store.claimRun('worker', at, at, { maxConcurrentRuns: 1, perRepoConcurrentRuns: 1,
+      perAgentConcurrentRuns: 1, reservedHumanResume: 0 }, ['qoder']), undefined);
+    submitLocalTaskCommand(coordinator.submitInput, { taskId: 'correction', expectedVersion: store.taskVersion('correction')!, actorId: 'owner', kind: 'confirm_termination',
+      reason: 'Process stopped', idempotencyKey: 'confirmed' });
+    assert.equal(store.taskRunAwaitingTermination('correction'), undefined);
+    assert.equal(store.activeTaskRun('correction')?.stage, 'investigate');
+    assert.equal(store.getTask('correction')?.state, 'queued');
     addTask(store, 'active', 'developing');
     assert.throws(() => submitTaskFeedback(coordinator.submitInput, command('active')), /cannot start/);
     addTask(store, 'wrong-repo');
@@ -119,6 +157,37 @@ test('manual feedback validates terminal states, versions, repository, busy work
     assert.equal(store.getTask('rollback')?.state, 'closed');
     assert.equal(store.getTaskFeedbackByKey('rollback'), undefined);
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM source_event WHERE external_id='owner:rollback'").get()?.n, 0);
+  } finally { store.close(); }
+});
+
+test('a no-change follow-up restores the prior state without edit approval or another Run', async () => {
+  const store = new SqliteStore(':memory:', { 'manual:repo': ['contentDigest'] });
+  try {
+    store.registerSource('manual:repo', 'manual', 'repo', true);
+    const coordinator = createKernelCoordinator(store, {}, 'p1', 'test', 'qoder', ['repo']);
+    for (const state of ['paused', 'closed', 'merged', 'released'] as const) {
+      addTask(store, state, state);
+      const feedback = submitTaskFeedback(coordinator.submitInput, { taskId: state,
+        expectedVersion: store.taskVersion(state)!, actorId: 'owner', idempotencyKey: state,
+        event: { sourceId: 'manual:repo', externalId: `owner:${state}`, revision: '1', kind: 'manual_task_feedback',
+          title: 'Confirm behavior', body: 'Is the change already covered?', repoKey: 'repo',
+          attachments: [], metaData: { contentDigest: 'digest' } } });
+      const now = new Date();
+      const run = store.claimRun('worker', now.toISOString(), new Date(now.getTime() + 60_000).toISOString(),
+        { maxConcurrentRuns: 1, perRepoConcurrentRuns: 1, perAgentConcurrentRuns: 1, reservedHumanResume: 0 }, ['qoder'])!;
+      assert.equal(run.taskId, state);
+      store.setEventLinkStatus(state, feedback.eventId, 'pending', 'delivered');
+      await coordinator.onSignal({ kind: 'agent_event', taskId: state, binding: bindingOfRun(run),
+        event: { kind: 'result', runId: run.id, status: 'succeeded', exitCode: 0,
+          resultRef: 'conclusion', investigationVerdict: 'no_change_required' } });
+      assert.equal(store.getTask(state)?.state, state);
+      assert.equal(store.getTask(state)?.iteration, 2);
+      assert.equal(store.getRun(run.id)?.investigationVerdict, 'no_change_required');
+      assert.equal(store.getRun(run.id)?.status, 'succeeded');
+      assert.equal(store.hasOpenHumanRequest(state), false);
+      assert.equal(store.activeTaskRun(state), undefined);
+      if (state === 'paused') assert.equal(store.getTask(state)?.baseRef, 'a'.repeat(40));
+    }
   } finally { store.close(); }
 });
 
@@ -155,7 +224,7 @@ test('manual feedback respects intake policy and queues only after current appro
   }
 });
 
-for (const historyImages of [0, 8]) test(`the new investigation starts with ${historyImages} historical images and two current images`, async () => {
+for (const historyImages of [0, 1, 8]) test(`the new investigation starts with ${historyImages} historical images and two current images`, async () => {
   const root = mkdtempSync(join(tmpdir(), 'feedback-images-'));
   const clone = join(root, 'clone');
   mkdirSync(join(clone, '.git'), { recursive: true });
@@ -164,7 +233,11 @@ for (const historyImages of [0, 8]) test(`the new investigation starts with ${hi
   const store = new SqliteStore(':memory:');
   try {
     store.registerSource('manual:repo', 'manual', 'repo', true);
-    addTask(store);
+    const paused = historyImages === 1;
+    const sha = (paused ? 'a' : 'c').repeat(40);
+    addTask(store, 'old-task', paused ? 'paused' : 'closed');
+    if (paused) store.saveRecord({ id: 'previous-review', taskId: 'old-task', kind: 'review',
+      runId: 'review', iteration: 1, subjectSha: sha, verdict: 'pass', findings: [], at: new Date().toISOString() });
     if (historyImages) {
       store.saveTaskFeedbackEvent('history-event', { sourceId: 'manual:repo', externalId: 'history', revision: '1', kind: 'manual_task',
         title: 'Historical description', body: 'Original defect context', repoKey: 'repo', metaData: { contentDigest: 'historical' },
@@ -177,7 +250,7 @@ for (const historyImages of [0, 8]) test(`the new investigation starts with ${hi
     const receipt = submitTaskFeedback(coordinator.submitInput, { taskId: 'old-task', expectedVersion: store.taskVersion('old-task')!,
       actorId: 'owner', idempotencyKey: 'worker-feedback', event: { sourceId: 'manual:repo', externalId: 'owner:worker-feedback',
         revision: '1', kind: 'manual_task_feedback', title: 'New regression', body: 'The fix fails with empty input',
-        repoKey: 'repo', attachments: [0, 1].map(index => ({ id: `current-${index}`, kind: 'image', sourceRef: `current/${index}` })), metaData: { contentDigest: 'digest' } } });
+        repoKey: 'repo', attachments: [0, 1].map(index => ({ id: `current-${index}`, kind: 'image', sourceRef: `current/${index}` })), metaData: { contentDigest: 'digest', ...(paused ? { skills: ['iwork-api'] } : {}) } } });
     let started = false;
     const manager = createWorkerManager({ store, coordinator, enabledAgents: ['qoder'], runners: { qoder: {
       capabilities: () => ({ start: 'supported', attachments: 'supported' }),
@@ -185,29 +258,34 @@ for (const historyImages of [0, 8]) test(`the new investigation starts with ${hi
         started = true;
         const facts = JSON.parse(request.input.kind === 'task' ? request.input.prompt : '{}');
         assert.equal(facts.iteration, 2);
-        assert.equal(facts.baseSha, 'c'.repeat(40));
+        assert.equal(facts.baseSha, sha);
+        if (paused) {
+          assert.equal(facts.correction.feedbackEventId, receipt.eventId);
+          assert.deepEqual(request.selectedSkills, ['iwork-api']);
+          assert.deepEqual(facts.correction.reviewFindings, []);
+        }
         const current = facts.events.find((event: { eventId: string }) => event.eventId === receipt.eventId);
         assert.equal(current.body, 'The fix fails with empty input');
-        assert.equal(request.attachmentPaths?.length, 2);
+        assert.equal(request.attachmentPaths?.length, paused ? 3 : 2);
         for (const path of request.attachmentPaths ?? []) assert.deepEqual(readFileSync(path), image);
         if (historyImages) {
           const historical = facts.events.find((event: { eventId: string }) => event.eventId === 'history-event');
           assert.equal(historical.body, 'Original defect context');
-          assert.equal(historical.omittedHistoricalImages, historyImages);
-          assert.deepEqual(historical.attachmentRefs, []);
+          assert.equal(historical.omittedHistoricalImages, paused ? undefined : historyImages);
+          assert.equal(historical.attachmentRefs.length, paused ? 1 : 0);
         }
         assert.equal(facts.reopenEvidence, undefined);
         assert.deepEqual(request.mandate.allowedActions, ['investigate']);
         return { sessionId: 'feedback-session' };
       }, async resume() { return { kind: 'unsupported' }; }, async send() { return { kind: 'unsupported' }; },
       async read() { return { kind: 'running', runId: 'unused' }; }, async cancel() { return { kind: 'accepted' }; },
-    } }, workspace: { async prepare() { return { repoKey: 'repo', path: clone, baseSha: 'c'.repeat(40) }; } },
+    } }, workspace: { async prepare() { return { repoKey: 'repo', path: clone, baseSha: sha }; } },
       skills: { async load(ref) { return { ref, content: 'Investigate feedback' }; } },
       boundary: { async attest(value) { return { verified: true, runId: value.runId, repoKey: value.repoKey,
         workspacePath: value.workspacePath, mode: 'read', adapterVersion: 'test', configDigest: 'test' }; } },
       attachmentReaders: { 'manual:repo': { async open(_source, ref) {
         loaded.push(ref.id);
-        assert.ok(ref.id.startsWith('current-'), 'Historical images must not be loaded into the new cycle');
+        assert.ok(paused || ref.id.startsWith('current-'), 'Historical images must not be loaded into the new cycle');
         return new ReadableStream({ start(controller) { controller.enqueue(image); controller.close(); } });
       } } },
       skillRepoPath: 'repo', skillCommitSha: 'c'.repeat(40), maxRunMs: 60_000,
@@ -215,15 +293,15 @@ for (const historyImages of [0, 8]) test(`the new investigation starts with ${hi
     assert.equal(await manager.tick(), true);
     const failure = store.db.prepare("SELECT payload_json FROM task_record WHERE task_id='old-task' AND kind='agent_report' AND status='failed' ORDER BY rowid DESC LIMIT 1").get();
     assert.equal(started, true, failure ? JSON.parse(String(failure.payload_json)).summary : 'CLI did not start');
-    assert.deepEqual(loaded, ['current-0', 'current-1']);
+    assert.deepEqual(loaded, [...(paused ? ['history-0'] : []), 'current-0', 'current-1']);
     store.setEventLinkStatus('old-task', receipt.eventId, 'delivered', 'handled');
     assert.equal(store.workerEventLinks('old-task').find(link => link.eventId === receipt.eventId)?.includeAttachments, true);
     if (historyImages) {
-      assert.equal(store.get('history-event')?.attachments.length, 8);
-      assert.equal(store.workerEventLinks('old-task').find(link => link.eventId === 'history-event')?.includeAttachments, false);
+      assert.equal(store.get('history-event')?.attachments.length, historyImages);
+      assert.equal(store.workerEventLinks('old-task').find(link => link.eventId === 'history-event')?.includeAttachments, paused);
     }
     assert.equal(store.getTask('old-task')?.state, 'investigating');
-    assert.equal(store.getTask('old-task')?.baseRef, 'c'.repeat(40));
+    assert.equal(store.getTask('old-task')?.baseRef, sha);
   } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

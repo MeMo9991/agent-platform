@@ -23,7 +23,7 @@ export interface DeliveryGit {
   fetchTarget(repo: Repository, cwd: string): Promise<string>;
   verifyTargetDiff(repo: Repository, cwd: string, baseSha: string, sourceSha: string, targetSha: string): Promise<void>;
   readDiff(cwd: string, baseSha: string, sourceSha: string): Promise<{ changed: string[]; diff: string }>;
-  pushBranch(repo: Repository, cwd: string, sourceSha: string, branch: string): Promise<void>;
+  pushBranch(repo: Repository, cwd: string, sourceSha: string, branch: string, previousSha?: string): Promise<void>;
 }
 
 export interface DeliveryStore extends DeliveryDispatchStore {
@@ -32,7 +32,9 @@ export interface DeliveryStore extends DeliveryDispatchStore {
   getRun(id: string): Run | undefined;
   hasPolicyWarning(taskId: string, ruleId: string, gate: string): boolean;
   verifiedDevelopment(taskId: string, sha: string): Extract<TaskRecord, { kind: 'development' }> | undefined;
+  pausedFeedbackSource(taskId: string, iteration: number): Run | undefined;
   firstDevelopmentBase(taskId: string): string | undefined;
+  carriedPrVerificationChecks(review: Run): Extract<TaskRecord, { kind: 'check' }>[];
   verificationChecks(taskId: string, iteration: number, sha: string): Extract<TaskRecord, { kind: 'check' }>[];
   get(id: string): SourceFact | undefined;
 }
@@ -54,7 +56,7 @@ export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmit
   hosts: Readonly<Record<string, CodeHost>>, workspace: WorkspaceManager, policyVersion: string,
   git: DeliveryGit, writableRepos: ReadonlySet<string>, reviewPolicy?: ResolvedReview, verificationDisabledRepos: ReadonlySet<string> = new Set()) {
   function evaluateDelivery(current: Awaited<ReturnType<typeof facts>>, action: 'open_pr' | 'merge', changeRef?: string, proposedMandate?: Task['mandate']) {
-    const { repo, review, sourceSha, targetSha, changed, diff, checks } = current;
+    const { repo, review, sourceBinding, sourceSha, targetSha, changed, diff, checks } = current;
     const task = store.getTask(current.task.id);
     if (!task || task.repoKey !== repo.repoKey || task.iteration !== current.task.iteration)
       throw new Error('Task changed before delivery authorization');
@@ -65,8 +67,8 @@ export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmit
     const context = { gate: action === 'merge' ? 'merge' as const : 'openPr' as const,
       repoKey: repo.repoKey, taskId: task.id, iteration: task.iteration, policyVersion,
       baseSha: sourceSha, commitSha: sourceSha, paths: changed, diff, checks,
-      targetBranch: repo.targetBranch, targetSha, reviewRecordId: review.id, changeRef, delivery,
-      review: { verdict: review.verdict, findingsLength: review.findings.length },
+      targetBranch: repo.targetBranch, targetSha, ...sourceBinding, changeRef, delivery,
+      ...(review ? { review: { verdict: review.verdict, findingsLength: review.findings.length } } : {}),
       ...(action === 'open_pr' && task.mandate.authority.kind === 'auto_pr'
         ? { automatic: { event: store.get(task.mandate.sourceEventId) } } : {}) };
     const policy = decide({ ...context, approvals: store.approvedPolicyEvidence(task.id) }, reviewPolicy);
@@ -86,44 +88,62 @@ export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmit
     if (!repositories[repoKey]?.autoPr?.enabled)
       throw new Error('Automatic PR/MR creation is disabled; create it manually');
   }
-  async function facts(taskId: string, requireWrite = false) {
+  async function facts(taskId: string, operation: 'merge' | 'write' | 'prepare' = 'merge') {
     const task = store.getTask(taskId);
-    if (requireWrite && task && !writableRepos.has(task.repoKey))
+    if (operation === 'write' && task && !writableRepos.has(task.repoKey))
       throw new Error('External code-host writes are not enabled for this repository');
     const repo = task && repositories[task.repoKey];
     const host = task && hosts[task.repoKey];
     const review = store.latestReview(taskId);
-    const sourceSha = store.latestReviewedSha(taskId);
-    if (!task || task.state !== 'ready_to_merge' || task.mandate.policyVersion !== policyVersion ||
+    const source = operation === 'merge'
+      ? review && store.latestReviewedSha(taskId) === review.subjectSha
+        ? { reviewRecordId: review.id, developmentRecordId: undefined, subjectSha: review.subjectSha } : undefined
+      : store.openPrSource(taskId);
+    const sourceSha = source?.subjectSha;
+    if (!task || (operation === 'merge' ? task.state !== 'submitted'
+        : !['submitting_pr', 'submitted'].includes(task.state) && !(operation === 'prepare' && store.canPrepareManualPr(taskId))) ||
+        task.mandate.policyVersion !== policyVersion ||
         !repo || !host || host.repoKey !== repo.repoKey || host.provider !== repo.provider ||
         !host.readTarget ||
-        !review || !sourceSha || review.subjectSha !== sourceSha)
+        !source || !sourceSha)
       throw new Error('Task, repository, review or policy is unavailable for opening a change');
+    const sourceBinding = { reviewRecordId: source.reviewRecordId, developmentRecordId: source.developmentRecordId };
     const development = store.verifiedDevelopment(taskId, sourceSha);
     const run = development?.runId && store.getRun(development.runId);
-    if (!development || !run || run.stage !== 'develop' || run.status !== 'succeeded' ||
-        run.iteration !== task.iteration || run.commitSha !== sourceSha || !run.workspaceRef ||
-        !workspace.verifyAfterChecks)
+    if (!development || !run || run.taskId !== taskId || run.stage !== 'develop' || run.status !== 'succeeded' ||
+        (source.developmentRecordId && source.developmentRecordId !== development.id) ||
+        run.commitSha !== sourceSha || !run.workspaceRef || !workspace.verifyAfterChecks)
       throw new Error('Verified development workspace is unavailable');
     await workspace.verifyAfterChecks(run, sourceSha);
-    const checks = verificationDisabledRepos.has(task.repoKey) ? undefined
-      : store.verificationChecks(taskId, task.iteration, sourceSha);
-    if (checks && (!checks.length || checks.some(check => check.result !== 'passed' || check.exitCode !== 0 ||
-        !check.terminationConfirmed))) throw new Error('Fixed-SHA verification is incomplete');
-    const reviewRun = review.runId && store.getRun(review.runId);
-    if (!reviewRun || reviewRun.stage !== 'review' || reviewRun.status !== 'succeeded' ||
-        reviewRun.iteration !== task.iteration || reviewRun.commitSha !== sourceSha)
-      throw new Error('Independent review Run is incomplete');
+    let checks;
+    if (source.reviewRecordId) {
+      if (review?.id !== source.reviewRecordId || review.subjectSha !== sourceSha)
+        throw new Error('Review changed before delivery preflight');
+      const evidenceIteration = review.iteration ?? task.iteration;
+      const reverified = task.baseRef === sourceSha && !verificationDisabledRepos.has(task.repoKey);
+      if (run.iteration !== evidenceIteration && !(reverified && run.iteration < evidenceIteration))
+        throw new Error('Verified development workspace is unavailable');
+      const reviewRun = review.runId && store.getRun(review.runId);
+      if (!reviewRun || reviewRun.stage !== 'review' || reviewRun.status !== 'succeeded' ||
+          reviewRun.iteration !== evidenceIteration || reviewRun.commitSha !== sourceSha)
+        throw new Error('Independent review Run is incomplete');
+      if (!verificationDisabledRepos.has(task.repoKey)) {
+        checks = store.verificationChecks(taskId, evidenceIteration, sourceSha);
+        if (!checks.length && run.iteration < evidenceIteration) checks = store.carriedPrVerificationChecks(reviewRun);
+        if (!checks.length || checks.some(check => check.result !== 'passed' || check.exitCode !== 0 ||
+            !check.terminationConfirmed)) throw new Error('Fixed-SHA verification is incomplete');
+      }
+    }
     const baseSha = store.firstDevelopmentBase(taskId) ?? task.baseRef;
     if (!baseSha) throw new Error('Task has no reviewed base SHA');
     const { changed, diff } = await git.readDiff(run.workspaceRef, baseSha, sourceSha);
     if (!changed.length) throw new Error('Development diff is empty');
     const targetSha = await host.readTarget(repo.targetBranch);
     await git.verifyTargetDiff(repo, run.workspaceRef, baseSha, sourceSha, targetSha);
-    return { task, repo, host, review, sourceSha, targetSha, changed, diff, checks, sourcePath: run.workspaceRef };
+    return { task, repo, host, review: source.reviewRecordId ? review : undefined, sourceBinding, sourceSha, targetSha, changed, diff, checks, sourcePath: run.workspaceRef };
   }
   async function writableFacts(taskId: string) {
-    const current = await facts(taskId, true);
+    const current = await facts(taskId, 'write');
     requireAutomaticCreation(current.repo.repoKey);
     const { host } = current;
     const decision = evaluateDelivery(current, 'open_pr');
@@ -134,11 +154,11 @@ export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmit
     return { ...current, policyDecision: decision.policyRecord, findChangeByBranch: host.findChangeByBranch.bind(host), readBranch: host.readBranch.bind(host) };
   }
   async function submitOpen(taskId: string, expectedVersion: number, retry = true, expectedEffectId?: string) {
-    const { repo, review, sourceSha, targetSha, policyDecision } = await writableFacts(taskId);
+    const { repo, sourceBinding, sourceSha, targetSha, policyDecision } = await writableFacts(taskId);
     const branch = openDeliveryBranch(taskId, store.latestDeliveryEffect(taskId, 'open_pr'), store.latestTaskFeedback(taskId)?.id);
     if (!/^agent-platform\/[A-Za-z0-9_-]+$/.test(branch)) throw new Error('Task branch is invalid');
     const intent = submitDeliveryCommand(submit, { kind: 'open_intent', policyDecision, effectId: randomUUID(), taskId, expectedVersion, expectedEffectId, retry,
-      reviewRecordId: review.id, at: new Date().toISOString(), request: { repoKey: repo.repoKey,
+      ...sourceBinding, at: new Date().toISOString(), request: { repoKey: repo.repoKey,
         sourceBranch: branch, targetBranch: repo.targetBranch, sourceSha, targetSha, policyVersion } });
     if (!intent) throw new Error('Open-change intent is unavailable');
     if (intent.status === 'done') return { kind: 'opened' as const, changeId: intent.receipt?.changeId };
@@ -148,20 +168,22 @@ export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmit
     onWriteAttempt: () => void) {
     const { taskId, request } = intent;
     if (!request?.sourceBranch || work.status !== 'running') throw new Error('Claimed delivery is incomplete');
-    const { expectedVersion, reviewRecordId, reconcile } = work;
+    const { expectedVersion, reviewRecordId, developmentRecordId, reconcile } = work;
     const current = await writableFacts(taskId);
-    const { task, repo, host, review, sourceSha, targetSha, sourcePath, policyDecision, findChangeByBranch, readBranch } = current;
+    const { task, repo, host, sourceBinding, sourceSha, targetSha, sourcePath, policyDecision, findChangeByBranch, readBranch } = current;
     if (policyDecision) recordDeliveryFact(submit, { kind: 'policy_evaluated', taskId, record: policyDecision });
     const branch = request.sourceBranch;
-    if (review.id !== reviewRecordId ||
+    if (sourceBinding.reviewRecordId !== reviewRecordId || sourceBinding.developmentRecordId !== developmentRecordId ||
         !/^agent-platform\/[A-Za-z0-9_-]+$/.test(branch) ||
         !isDeepStrictEqual(request, { repoKey: repo.repoKey, sourceBranch: branch, targetBranch: repo.targetBranch,
           sourceSha, targetSha, policyVersion }))
       throw new Error('Delivery facts changed after the request was queued');
     const approvalId = repo.syncExternalApproval !== false && host.approveChange ? randomUUID() : undefined;
     const checkWrite = () => {
+      const source = store.openPrSource(taskId);
       if (!writableRepos.has(repo.repoKey) || store.taskVersion(taskId) !== expectedVersion ||
-          store.latestReview(taskId)?.id !== reviewRecordId ||
+          source?.subjectSha !== sourceSha || source.reviewRecordId !== reviewRecordId ||
+          source.developmentRecordId !== developmentRecordId ||
           !store.hasActionApproval({ taskId, action: 'open_pr', sourceSha,
             targetBranch: repo.targetBranch, targetSha, policyVersion }))
         throw new Error('Task or approval changed before external action');
@@ -171,6 +193,22 @@ export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmit
     };
     checkWrite();
     const existing = await findChangeByBranch(branch);
+    if (existing && existing.sourceSha !== sourceSha && store.pausedFeedbackSource(taskId, task.iteration)) {
+      const prior = store.latestDeliveryEffect(taskId, 'open_pr', true);
+      if (prior?.receipt?.changeId !== existing.id || prior.request?.sourceBranch !== branch ||
+          prior.request.sourceSha !== existing.sourceSha || prior.request.repoKey !== repo.repoKey ||
+          prior.request.targetBranch !== repo.targetBranch || await readBranch(branch) !== existing.sourceSha)
+        throw new Error('Existing change no longer matches the recorded task branch');
+      await verifyOpenChange(host, existing, existing.sourceSha, targetSha);
+      if (await host.readTarget?.(repo.targetBranch) !== targetSha) throw new Error('Target branch changed before push');
+      checkWrite();
+      onWriteAttempt();
+      await git.pushBranch(repo, sourcePath, sourceSha, branch, existing.sourceSha);
+      const updated = await findChangeByBranch(branch);
+      if (updated?.id !== existing.id) throw new Error('Updated task change could not be confirmed');
+      await verifyOpenChange(host, updated, sourceSha, targetSha);
+      return { change: updated, approvalId };
+    }
     if (existing) {
       await verifyOpenChange(host, existing, sourceSha, targetSha);
       return { change: existing, approvalId };
@@ -182,7 +220,7 @@ export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmit
       if (observedTarget !== targetSha)
         throw new Error('Target branch changed before effect recovery');
       submitDeliveryCommand(submit, { kind: 'open_rearm', taskId, effectId: intent.id, at: new Date().toISOString(),
-        expectedVersion, reviewRecordId: review.id, branchSha, targetSha: observedTarget });
+        expectedVersion, ...sourceBinding, branchSha, targetSha: observedTarget });
     }
     try {
       if (await host.readTarget?.(repo.targetBranch) !== targetSha)
@@ -226,7 +264,7 @@ export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmit
       return Boolean(task && repo && request && task.repoKey === repo.repoKey && writableRepos.has(repo.repoKey) &&
         task.mandate.policyVersion === policyVersion && task.mandate.allowedActions.includes('open_pr') &&
         store.latestDeliveryEffect(task.id, 'open_pr', true)?.id === approval.effectId &&
-        store.latestReviewedSha(task.id) === request.sourceSha &&
+        store.openPrSource(task.id)?.subjectSha === request.sourceSha &&
         store.hasActionApproval({ taskId: task.id, action: 'open_pr', sourceSha: request.sourceSha,
           targetBranch: request.targetBranch, targetSha: request.targetSha, policyVersion }));
     };
@@ -259,8 +297,8 @@ export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmit
   return {
     async prepare(taskId: string, expectedVersion: number): Promise<Result> {
       requireAutomaticCreation(store.getTask(taskId)?.repoKey ?? '');
-      const current = await facts(taskId);
-      const { task, repo, review, sourceSha, targetSha, changed, diff } = current;
+      const current = await facts(taskId, 'prepare');
+      const { task, repo, sourceBinding, sourceSha, targetSha, changed, diff } = current;
       let decision = evaluateDelivery(current, 'open_pr');
       const requestId = randomUUID();
       let proposedMandate: Task['mandate'] | undefined;
@@ -289,9 +327,9 @@ export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmit
         return { kind: 'ready', sourceSha, targetSha };
       }
       submitDeliveryCommand(submit, { kind: 'approval', policyDecision: decision.policyRecord, taskId, expectedVersion,
-        reviewRecordId: review.id, reason: decision.reason, at: new Date().toISOString(),
+        ...sourceBinding, reason: decision.reason, at: new Date().toISOString(),
         request: { kind: 'action', id: requestId, taskId, action: 'open_pr', proposedMandate,
-          sourceSha, reviewRecordId: review.id, iteration: task.iteration,
+          sourceSha, ...sourceBinding, iteration: task.iteration,
           ...(decision.policy?.approval.ruleIds.length ? { policy: decision.policy.approval } : {}),
           targetBranch: repo.targetBranch, targetSha, policyVersion } });
       return { kind: 'action_request', requestId, sourceSha, targetSha };
@@ -376,6 +414,7 @@ export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmit
       if (!ci.ready || ci.state !== 'open') throw new Error('Current source, target or change is not ready');
       const current = await facts(taskId);
       const { task, repo, review, sourceSha, targetSha } = current;
+      if (!review) throw new Error('Manual merge requires an independent review');
       if (ci.subjectSha !== sourceSha || ci.targetSha !== targetSha)
         throw new Error('Merge target changed during preflight');
       const decision = evaluateDelivery(current, 'merge', ci.changeId);
@@ -420,7 +459,7 @@ export function createStage5OpenChange(store: DeliveryStore, submit: InputSubmit
         if (task.state !== 'release_pending') throw new Error('Merge receipt and Task state disagree');
         return 'merged';
       }
-      if (!['pending', 'uncertain'].includes(effect.status) || task.state !== 'ready_to_merge' ||
+      if (!['pending', 'uncertain'].includes(effect.status) || task.state !== 'submitted' ||
           !store.hasActionApproval({ taskId, action: 'merge', sourceSha: effect.request.sourceSha,
             targetBranch: repo.targetBranch, targetSha: effect.request.targetSha,
             changeRef: effect.request.changeId, policyVersion: effect.request.policyVersion }))

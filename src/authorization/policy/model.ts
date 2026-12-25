@@ -12,7 +12,7 @@ export type ReviewFact = { verdict: 'pass' | 'block'; findingsLength: number };
 export type PolicyContext = { gate: Gate; repoKey: string; taskId?: string; runId?: string;
   baseSha?: string; commitSha?: string; paths?: readonly string[]; diff?: string;
   checks?: readonly CheckFact[]; review?: ReviewFact; iteration?: number; policyVersion?: string;
-  targetBranch?: string; targetSha?: string; reviewRecordId?: string; changeRef?: string;
+  targetBranch?: string; targetSha?: string; reviewRecordId?: string; developmentRecordId?: string; changeRef?: string;
   authorization?: { mandate: import('../../agent/task/model.js').TaskMandate; risk: 'low' | 'medium' | 'high' | 'unknown' };
   delivery?: Parameters<typeof import('../stage5-policy.js').evaluateStage5Action>[0];
   automatic?: { event?: import('../../event/model.js').SourceFact }; approvals?: readonly PolicyApproval[] };

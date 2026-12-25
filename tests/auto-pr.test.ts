@@ -146,9 +146,9 @@ for (const authority of ['legacy', 'automatic', 'manual'] as const) test(`verifi
     store.commitRoute(eventId, { ...plan, taskId: 'task', task: { ...plan.task!, id: 'task' },
       investigationApproval: { ...plan.investigationApproval!, taskId: 'task' },
       policyDecision: plan.policyDecision && { ...plan.policyDecision, taskId: 'task' }, subscriptions: [] }, at);
-    const fixture = { ...store.getTask('task')!, state: 'ready_to_merge', baseRef: developmentBase,
+    const fixture = { ...store.getTask('task')!, state: 'submitting_pr', baseRef: developmentBase,
       mandate: authority === 'manual' ? { ...mandate, authority: { kind: 'human_approval', approvalRef: 'scope' } } : mandate };
-    store.db.prepare("UPDATE task SET state='ready_to_merge',base_ref=?,payload_json=? WHERE id='task'")
+    store.db.prepare("UPDATE task SET state='submitting_pr',base_ref=?,payload_json=? WHERE id='task'")
       .run(developmentBase, JSON.stringify(fixture));
     if (authority === 'manual') store.saveRecord({ id: 'previous-development', taskId: 'task', runId: 'previous-develop', kind: 'development',
       baseSha, commitSha: developmentBase, diffRef: 'previous-fixture', postCheckVerified: true,
